@@ -1240,7 +1240,7 @@ class HardwareBridge(
 
         from adapters.exploration import follow_path_goal
 
-        msg = follow_path_goal(route)
+        msg = follow_path_goal(route, reverse=any(plan.reverse))
         fence = bridge_local_fence(self)
         with self._goal_lock:
             if expected_generation != self._goal_generation:
@@ -1472,13 +1472,29 @@ class HardwareBridge(
         super()._on_odom(msg)
         # Where, how fast and when it was measured, for the local motion fence.
         p = msg.pose.pose.position
+        stamp = stamp_seconds(getattr(msg, "header", None))
+        ros_now = ros_clock_seconds(self.node)
+        mono_now = time.monotonic()
         self._local_pose = newer_sample(
             getattr(self, "_local_pose", None),
             (p.x, p.y, odometry_speed(msg)),
-            stamp_seconds(getattr(msg, "header", None)),
-            ros_clock_seconds(self.node),
-            time.monotonic(),
+            stamp,
+            ros_now,
+            mono_now,
         )
+        # Keep 6-DOF roll/pitch from raw odometry so TiltGuard remains live even
+        # when odom_to_tf publishes a flattened planar TF for 2D Nav2 consumers.
+        try:
+            roll, pitch = roll_pitch_of(msg.pose.pose.orientation)
+            self._odom_attitude = newer_sample(
+                getattr(self, "_odom_attitude", None),
+                (float(p.x), float(p.y), float(roll), float(pitch)),
+                stamp,
+                ros_now,
+                mono_now,
+            )
+        except Exception:
+            pass
 
     def _local_motion_sample(self, frame, *, after=None):
         """The odometry position in ``frame``, its speed and age; None if stale.
@@ -2067,8 +2083,13 @@ class HardwareBridge(
     def _attitude_sample(self) -> AttitudeSample | None:
         """Position and attitude of base_frame in the navigation frame, or None.
 
-        The latest transform, never a wait: this runs on the ROS thread.
+        Prefers fresh 6-DOF odometry attitude (so planar TF flattening never
+        blinds TiltGuard), falling back to TF map -> base_frame.
         """
+        odom_att = getattr(self, "_odom_attitude", None)
+        if odom_att is not None and (time.monotonic() - odom_att.measured_at) <= POSE_STALE_S:
+            x, y, roll, pitch = odom_att.value
+            return AttitudeSample(x, y, roll, pitch)
         try:
             tf = self.tf_buffer.lookup_transform(
                 self.navigation_frame, self.base_frame, rclpy.time.Time()

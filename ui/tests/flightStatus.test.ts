@@ -165,8 +165,10 @@ test('a 3D map click sends a drone 1 m above the surface it hit, at the hit', ()
   const ledge = { x: 3, y: 0, z: 2.2 };
   const flying = { online: true, flight: flight({ state: 'flying' }) };
   assert.deepEqual(mapClickGoal(ground, ledge, flying), { x: 3, y: 0, z: 3.2, yaw: 0 });
-  // No displayed surface under the click: no drone goal.
+  // No displayed surface under the click: no drone goal without fallbackZ,
+  // or level flight at fallbackZ when explore-if-unknown supplies drone height.
   assert.equal(mapClickGoal(ground, null, flying), null);
+  assert.deepEqual(mapClickGoal(ground, null, flying, 8.9), { x: 5.28, y: 0, z: 8.9, yaw: 0 });
   // Ground robots keep the ground pick.
   assert.deepEqual(mapClickGoal(ground, ledge, { online: true }), ground);
   assert.deepEqual(mapClickGoal(ground, null, undefined), ground);

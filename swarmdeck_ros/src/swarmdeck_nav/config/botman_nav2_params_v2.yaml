@@ -14,96 +14,69 @@ controller_server:
     failure_tolerance: 0.3
     progress_checker_plugins: [progress_checker]
     goal_checker_plugins: [goal_checker]
-    controller_plugins: [FollowPath]
+    controller_plugins: [FollowPath, FollowReversePath]
     progress_checker:
       plugin: nav2_controller::SimpleProgressChecker
-      required_movement_radius: 0.25
+      required_movement_radius: 0.10
       movement_time_allowance: 15.0
     goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
-      xy_goal_tolerance: 0.5
+      xy_goal_tolerance: 0.15
       yaw_goal_tolerance: 3.2
       stateful: true
-    # MPPI: a local path may turn the robot in place and reverse it along its
-    # own track (MGG's bounded reverse), which RPP cannot do together.
+    # Regulated Pure Pursuit: deterministic turn-on-the-spot for forward paths
+    # and dedicated reverse controller for MGG reverse departures.
     FollowPath:
-      plugin: nav2_mppi_controller::MPPIController
-      motion_model: DiffDrive
-      time_steps: 56
-      model_dt: 0.05
-      batch_size: 1000
-      iteration_count: 1
-      vx_std: 0.2
-      vy_std: 0.0
-      wz_std: 0.3
-      vx_max: 0.4
-      vx_min: -0.2
-      vy_max: 0.0
-      wz_max: 0.45
-      temperature: 0.3
-      gamma: 0.015
-      prune_distance: 1.7
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.80
+      min_lookahead_dist: 0.30
+      max_lookahead_dist: 1.50
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: false
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 0.85
+      rotate_to_heading_min_angle: 0.26
+      max_angular_accel: 3.2
       transform_tolerance: 0.5
-      retry_attempt_limit: 1
-      visualize: false
-      # Drive a reverse segment of the path as reverse, up to its cusp.
-      enforce_path_inversion: true
-      inversion_xy_tolerance: 0.2
-      inversion_yaw_tolerance: 0.4
-      critics: [ConstraintCritic, CostCritic, GoalCritic, PathAlignCritic, PathFollowCritic, PathAngleCritic, PreferForwardCritic]
-      ConstraintCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 4.0
-      # The whole footprint against the costmap, terrain layer included.
-      CostCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 3.81
-        critical_cost: 300.0
-        consider_footprint: true
-        collision_cost: 1000000.0
-        near_goal_distance: 1.0
-        trajectory_point_step: 2
-      GoalCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 1.4
-      PathAlignCritic:
-        enabled: true
-        # Humble has no PathAngle mode 2. Its supported alignment critic
-        # can score the certified body yaw for forward and bounded reverse.
-        use_path_orientations: true
-        cost_power: 1
-        cost_weight: 14.0
-        max_path_occupancy_ratio: 0.05
-        trajectory_point_step: 4
-        threshold_to_consider: 0.5
-        # Local paths sample at <=0.25 m; 20 points exceed the 1.7 m
-        # pruned horizon and disable MPPI alignment. Three need <=0.75 m.
-        offset_from_furthest: 3
-      PathFollowCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        offset_from_furthest: 5
-        threshold_to_consider: 1.4
-      PathAngleCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 2.0
-        offset_from_furthest: 4
-        threshold_to_consider: 0.5
-        max_angle_to_furthest: 1.0
-        # Humble: no directional preference, so a reverse segment is not
-        # turned around.
-        forward_preference: false
-      PreferForwardCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 0.5
+      min_approach_linear_velocity: 0.12
+      approach_velocity_scaling_dist: 1.3
+      # MGG certifies and continuously re-certifies paths against live scans;
+      # RPP polygon collision detection double-inflates inscribed cells and
+      # vetoes unknown terrain cells.
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 1.8
+      regulated_linear_scaling_min_speed: 0.20
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 1.0
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
+      max_robot_pose_search_dist: 10.0
+    FollowReversePath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.80
+      min_lookahead_dist: 0.30
+      max_lookahead_dist: 1.50
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: true
+      use_rotate_to_heading: false
+      max_angular_accel: 3.2
+      transform_tolerance: 0.5
+      min_approach_linear_velocity: 0.12
+      approach_velocity_scaling_dist: 1.3
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 1.8
+      regulated_linear_scaling_min_speed: 0.20
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 1.0
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
+      max_robot_pose_search_dist: 10.0
 local_costmap:
   local_costmap:
     ros__parameters:
@@ -112,8 +85,8 @@ local_costmap:
       global_frame: map
       robot_base_frame: os_lidar
       rolling_window: true
-      width: 8
-      height: 8
+      width: 10
+      height: 10
       resolution: 0.05
       robot_radius: 0.77
       footprint: "[]"
@@ -157,17 +130,17 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.50
+        inflation_radius: 0.55
 velocity_smoother:
   ros__parameters:
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
     scale_velocities: false
     velocity_timeout: 0.5
-    max_velocity: [0.4, 0.0, 0.6]
-    min_velocity: [-0.2, 0.0, -0.6]
-    max_accel: [1.0, 0.0, 0.8]
-    max_decel: [-1.0, 0.0, -0.8]
+    max_velocity: [1.5, 0.0, 1.0]
+    min_velocity: [-1.5, 0.0, -1.0]
+    max_accel: [1.2, 0.0, 2.0]
+    max_decel: [-1.2, 0.0, -2.0]
     deadband_velocity: [0.0, 0.0, 0.0]
     odom_topic: /laser_odometry
     odom_duration: 0.1

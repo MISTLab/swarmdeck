@@ -54,7 +54,7 @@ controller_server:
       # (SubT, 2026-11-12).
       allow_reversing: false
       use_rotate_to_heading: true
-      rotate_to_heading_angular_vel: 0.6
+      rotate_to_heading_angular_vel: 0.85
       rotate_to_heading_min_angle: 0.26
       max_angular_accel: 3.2
       transform_tolerance: 0.2
@@ -64,21 +64,12 @@ controller_server:
       # disagreed with it at a corridor's end and stopped the robot for good.
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      # Bounds the turn rate while driving to desired_linear_vel / 2.5 m =
-      # 0.6 rad/s, MGG's turn rate: inside this radius RPP scales speed by
-      # radius / 2.5 m. Its 0.25 m/s floor would turn faster only below a
-      # 0.42 m radius, which a lookahead point within 15° at 0.25 m or more
-      # never asks for. At 0.5 m it bounded nothing below 3 rad/s; the cost
-      # is speed in bends (1 m radius: 0.6 m/s).
-      regulated_linear_scaling_min_radius: 2.5
+      # Bounds the turn rate while driving to desired_linear_vel / 1.8 m =
+      # 0.83 rad/s <= 0.85 rad/s (aligned with MGG kTurnRateRadps and hardware).
+      regulated_linear_scaling_min_radius: 1.8
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
-      # Slows within 1.2 m of refused terrain, linearly: about 0.7 m/s through
-      # SubT's bending tube. At full speed the Bunker shuttled in the bend and
-      # crossed 1 run in 4; slowed, every run without a stop in the bend
-      # crossed (2026-10-26). The launch's inflation (footprint radius + 0.85 m)
-      # must reach this far, or speed jumps at its edge.
-      cost_scaling_dist: 1.2
+      cost_scaling_dist: 1.0
       cost_scaling_gain: 1.0
       inflation_cost_scaling_factor: 3.0  # the costmap's cost_scaling_factor
       use_fixed_curvature_lookahead: false
@@ -101,10 +92,10 @@ controller_server:
       approach_velocity_scaling_dist: 0.6
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      regulated_linear_scaling_min_radius: 2.5
+      regulated_linear_scaling_min_radius: 1.8
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
-      cost_scaling_dist: 1.2
+      cost_scaling_dist: 1.0
       cost_scaling_gain: 1.0
       inflation_cost_scaling_factor: 3.0
       use_fixed_curvature_lookahead: false

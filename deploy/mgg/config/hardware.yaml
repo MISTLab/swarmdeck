@@ -3,6 +3,7 @@
 # Sensor FOV is a gain-scoring model; mapping uses the actual sensor TF.
 /**/mggplanner_node:
   ros__parameters:
+    communication_range: 0.0
     map:
       resolution: 0.15
       max_range: 20.0
@@ -103,12 +104,12 @@
       GridGraphLocal:
         type: kCuboid
         min_val:
-        - -6.0
-        - -6.0
+        - -7.5
+        - -7.5
         - -0.2
         max_val:
-        - 6.0
-        - 6.0
+        - 7.5
+        - 7.5
         - 0.3
         resolution:
         - 0.4
@@ -167,10 +168,14 @@
       bound_mode: kExtremeBound
       exp_sensor_list:
       - VLP16
+      v_max: 1.5
+      path_clearance_margin: 0.4
+      ground_gain_angular_resolution_deg: 7.5
+      ground_gain_max_range: 10.0
       edge_length_min: 0.05
       edge_length_max: 1.2
       edge_overshoot: 0.0
-      num_vertices_max: 500
+      num_vertices_max: 800
       num_edges_max: 10000
       num_loops_cutoff: 2000
       num_loops_max: 200000

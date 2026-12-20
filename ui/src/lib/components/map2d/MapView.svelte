@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { CanvasViewport, type CanvasView } from './canvasViewport';
+  import {
+    loadNorthRotation,
+    rotation2DFromYaw3D,
+    saveNorthRotation,
+    wrapAngle,
+    yaw3DFromRotation2D
+  } from '../map/viewOrientation';
   import { CanvasInteraction, qualifiedNavigateTargets } from './canvasInteraction';
   import { MAP_POLL_TICK_MS, MapPollScheduler } from './mapPollScheduler';
   import {
@@ -70,8 +77,23 @@
     fitCloud: () => void;
     rotateBy?: (angle: number) => void;
     resetRotation?: () => void;
+    getYaw?: () => number | null;
+    setYaw?: (yaw: number) => void;
   } | null>(null);
-  const view = $state<CanvasView>({ scale: 0.55, tx: 0, ty: 0, rotation: 0, initialised: false });
+  let northRotation = $state(
+    loadNorthRotation(typeof localStorage !== 'undefined' ? localStorage : null)
+  );
+  let pendingYaw3D = $state<number | undefined>(
+    Math.abs(northRotation) > 0.01 ? yaw3DFromRotation2D(northRotation) : undefined
+  );
+  let yaw3D = $state<number>(pendingYaw3D ?? -0.75);
+  const view = $state<CanvasView>({
+    scale: 0.55,
+    tx: 0,
+    ty: 0,
+    rotation: northRotation,
+    initialised: false
+  });
   let follow = $state(true);
   let cursorWorld = $state<{ x: number; y: number } | null>(null);
   let layersOpen = $state(false);
@@ -80,12 +102,33 @@
   let show3D = $state(
     typeof location === 'undefined' || new URLSearchParams(location.search).get('view') !== '2d'
   );
+  function setShow3D(next: boolean) {
+    if (next === show3D) return;
+    if (!next) {
+      const yaw3D = map3D?.getYaw?.();
+      if (typeof yaw3D === 'number' && Number.isFinite(yaw3D)) {
+        const targetRotation = rotation2DFromYaw3D(yaw3D);
+        if (view.initialised && canvas) {
+          const rect = canvas.getBoundingClientRect();
+          viewport.rotateAt(wrapAngle(targetRotation - view.rotation), rect.width / 2, rect.height / 2);
+        } else {
+          view.rotation = targetRotation;
+        }
+      }
+    } else {
+      const targetYaw = yaw3DFromRotation2D(view.rotation);
+      pendingYaw3D = targetYaw;
+      map3D?.setYaw?.(targetYaw);
+    }
+    show3D = next;
+  }
+
   let observedExplicitShowRevision = replicaTactical.explicitShowRevision;
   $effect(() => {
     const revision = replicaTactical.explicitShowRevision;
     if (revision !== observedExplicitShowRevision) {
       observedExplicitShowRevision = revision;
-      show3D = true;
+      setShow3D(true);
     }
   });
   let showGrid = $state(true);
@@ -211,6 +254,9 @@
     const info = mapStore.info;
     if (!info || !host) return;
     viewport.fit(host.clientWidth, host.clientHeight, info);
+    if (view.rotation) {
+      viewport.centreAt(info.width / 2, info.height / 2, host.clientWidth, host.clientHeight);
+    }
     follow = false;
   }
 
@@ -233,14 +279,46 @@
     follow = false;
   }
 
+  const currentRotation = $derived(show3D ? rotation2DFromYaw3D(yaw3D) : view.rotation);
+  const offsetFromNorth = $derived(wrapAngle(currentRotation - northRotation));
+  const rotatedFromNorth = $derived(Math.abs(offsetFromNorth) > 0.01);
+  const hasCustomNorth = $derived(Math.abs(northRotation) > 0.01);
+
+  function setCurrentAsNorth() {
+    northRotation = saveNorthRotation(
+      currentRotation,
+      typeof localStorage !== 'undefined' ? localStorage : null
+    );
+  }
+
   function resetRotation() {
-    if (show3D) {
-      map3D?.resetRotation?.();
+    if (rotatedFromNorth) {
+      if (show3D) {
+        const targetYaw = yaw3DFromRotation2D(northRotation);
+        pendingYaw3D = targetYaw;
+        map3D?.setYaw?.(targetYaw);
+        return;
+      }
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      rotateBy(wrapAngle(northRotation - view.rotation), rect.width / 2, rect.height / 2);
       return;
     }
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    rotateBy(-view.rotation, rect.width / 2, rect.height / 2);
+    if (hasCustomNorth) {
+      northRotation = saveNorthRotation(
+        0,
+        typeof localStorage !== 'undefined' ? localStorage : null
+      );
+      if (show3D) {
+        const targetYaw = yaw3DFromRotation2D(0);
+        pendingYaw3D = targetYaw;
+        map3D?.setYaw?.(targetYaw);
+        return;
+      }
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      rotateBy(wrapAngle(-view.rotation), rect.width / 2, rect.height / 2);
+    }
   }
 
   function toggleFollow() {
@@ -530,7 +608,8 @@
     cancelGoalMode: () => navigation.cancelGoalMode(),
     finishGoal: (world) => navigation.finishGoal(world),
     stopFollowing: () => (follow = false),
-    setCursor: (world) => (cursorWorld = world)
+    setCursor: (world) => (cursorWorld = world),
+    canvasCenter: () => (canvas ? { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 } : null)
   });
 
   function navigateTargets() {
@@ -550,7 +629,7 @@
 
   function onPointerDown(e: PointerEvent) {
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
-    interaction.pointerDown(e.pointerId, { x: e.clientX, y: e.clientY });
+    interaction.pointerDown(e.pointerId, { x: e.clientX, y: e.clientY }, e.button, e.altKey);
   }
 
   function onPointerMove(e: PointerEvent) {
@@ -617,9 +696,11 @@
         {showSensors}
         {showPlans}
         {showNetwork}
+        initialYaw={pendingYaw3D}
         trails={trails.all()}
         onCameraInteraction={() => (follow = false)}
         onCursorChange={(coords) => (cursorWorld = coords)}
+        onYawChange={(y) => (yaw3D = y)}
       />
       {:else}
         <div class="p-4 text-sm text-fg-muted" role="status">{map3DLoadError || 'Loading 3D map…'}</div>
@@ -636,6 +717,7 @@
       onpointerup={onPointerUp}
       onpointercancel={onPointerUp}
       onwheel={onWheel}
+      oncontextmenu={(e) => e.preventDefault()}
     ></canvas>
   </div>
 
@@ -726,7 +808,7 @@
           class="flex h-9 w-full items-center justify-between rounded-[--radius-control] px-1.5 text-fg-muted hover:bg-surface-2"
           aria-pressed={show3D}
           onclick={() => {
-            show3D = !show3D;
+            setShow3D(!show3D);
           }}
         >
           <span class="flex items-center gap-2"><Box class="h-3.5 w-3.5" /> 3D cloud</span>
@@ -907,26 +989,42 @@
       <Minus class="h-4 w-4" />
     </button>
     <button
-      title="Rotate counter-clockwise 45°"
+      title="Rotate counter-clockwise 15° (right-drag or Alt+drag on 2D map to rotate freely)"
       class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-fg-muted transition-colors hover:bg-surface-2"
-      onclick={() => rotateBy(-Math.PI / 4)}
+      onclick={() => rotateBy(-Math.PI / 12)}
     >
       <RotateCcw class="h-4 w-4" />
     </button>
     <button
-      title="Rotate clockwise 45°"
+      title="Rotate clockwise 15° (right-drag or Alt+drag on 2D map to rotate freely)"
       class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-fg-muted transition-colors hover:bg-surface-2"
-      onclick={() => rotateBy(Math.PI / 4)}
+      onclick={() => rotateBy(Math.PI / 12)}
     >
       <RotateCw class="h-4 w-4" />
     </button>
-    {#if Math.abs(view.rotation) > 0.01}
+    <button
+      title={rotatedFromNorth
+        ? `Align to North (${Math.round((wrapAngle(-offsetFromNorth) * 180) / Math.PI)}° off)`
+        : hasCustomNorth
+          ? `Custom North set (${Math.round((northRotation * 180) / Math.PI)}°) — click to reset to map default (0°)`
+          : 'Aligned to North (right-drag on 2D map to choose custom North)'}
+      class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] transition-colors hover:bg-surface-2
+             {rotatedFromNorth ? 'text-accent' : 'text-fg-muted'}"
+      onclick={resetRotation}
+    >
+      <Compass
+        class="h-4 w-4 transition-transform duration-150"
+        style="transform: rotate({-offsetFromNorth * (180 / Math.PI)}deg)"
+      />
+    </button>
+    {#if rotatedFromNorth}
       <button
-        title="Reset North orientation"
-        class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-accent transition-colors hover:bg-surface-2"
-        onclick={resetRotation}
+        title="Set current orientation as North"
+        class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] bg-accent-container
+               text-[11px] font-bold text-accent-container-fg transition-colors hover:opacity-90"
+        onclick={setCurrentAsNorth}
       >
-        <Compass class="h-4 w-4 transition-transform duration-150" style="transform: rotate({-view.rotation * (180 / Math.PI)}deg)" />
+        N
       </button>
     {/if}
     <button
@@ -983,6 +1081,10 @@
            shadow-[0_2px_8px_-5px_rgb(25_32_42/0.35)]"
   >
     <span>{cursorWorld ? `${cursorWorld.x.toFixed(1)}, ${cursorWorld.y.toFixed(1)} m` : 'Move cursor to inspect'}</span>
+    {#if rotatedFromNorth || hasCustomNorth}
+      <span class="h-3 w-px bg-border"></span>
+      <span>{rotatedFromNorth ? `${Math.round((wrapAngle(-offsetFromNorth) * 180) / Math.PI)}°` : 'N'}</span>
+    {/if}
     {#if mapStore.info}
       <span class="h-3 w-px bg-border"></span>
       <span>Grid: {metricGridSpacing(mapStore.info, view)} m</span>

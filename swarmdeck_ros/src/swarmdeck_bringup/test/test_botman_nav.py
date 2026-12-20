@@ -10,15 +10,15 @@ CONFIGS = {
     "botman": (
         REPO / "adapters/adapter_ros2/config/bunker.yaml",
         REPO / "swarmdeck_ros/src/swarmdeck_nav/launch/botman.launch.py",
-        0.77,
-        0.50,
+        0.55,
+        0.55,
         "_BUNKER_FOOTPRINT",
     ),
     "aslan": (
         REPO / "adapters/adapter_ros2/config/aslan_bunker.yaml",
         REPO / "swarmdeck_ros/src/swarmdeck_nav/launch/aslan.launch.py",
-        0.77,
-        0.50,
+        0.55,
+        0.55,
         "_BUNKER_FOOTPRINT",
     ),
     "asimov": (

@@ -184,6 +184,20 @@ def simulation_robot_poses():
     return source
 
 
+def simulation_communication_range_m(config):
+    """MGG peer graph sharing range for a simulation config.
+    Follows simulation.mesh.range_m when set (e.g. 400 m in SubT worlds),
+    or 0.0 (unlimited, matching hardware.yaml) when no mesh range is set."""
+    mesh = (config.get("simulation") or {}).get("mesh") or {}
+    range_m = mesh.get("range_m")
+    if range_m is None:
+        return 0.0
+    value = float(range_m)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("simulation.mesh.range_m must be finite and >= 0")
+    return value
+
+
 def simulation_robot_prefix(fleet):
     prefix = fleet.get("robot_prefix", "robot_")
     if (
@@ -255,6 +269,7 @@ def generate_launch_description():
     params = "/opt/mgg/ros2/src/mgg_ros/config/bistro.yaml"
     names = [f"{prefix}{i}" for i in range(len(platforms))]
     robot_poses = simulation_robot_poses()
+    comm_range_m = simulation_communication_range_m(config)
     # Ground planners ignore frontiers owned by aerial peers (lane
     # mgg-frontier): MGG's wire robot_id is the fleet index + 1.
     aerial_ids = [
@@ -285,6 +300,9 @@ def generate_launch_description():
             overrides.update(
                 viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
             )
+            other_aerial_ids = [aid for aid in aerial_ids if aid != i + 1]
+            if other_aerial_ids:
+                overrides["aerial_peer_robot_ids"] = other_aerial_ids
             # The one clearance budget (adapters/drone_config.py, lane
             # drone-door): the square the footprint circumscribes, with no
             # extension on top; MGG sweeps it exactly on its map's grid.
@@ -349,6 +367,7 @@ def generate_launch_description():
             platform
         )
         overrides["RobotParams.size_extension"] = [size_extension] * 3
+        overrides["communication_range"] = comm_range_m
         nodes += module.robot_nodes(
             robot,
             f"{robot}/odom",

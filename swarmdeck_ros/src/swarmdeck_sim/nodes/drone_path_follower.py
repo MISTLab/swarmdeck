@@ -339,7 +339,10 @@ class MPCPathFollower:
             else:
                 sec_m1 = (1.0 / math.cos(0.5 * theta)) - 1.0
                 r_max = self.max_corner_dev / max(sec_m1, 1e-6)
-                v_corner = min(self.cruise, math.sqrt(self.a_lat * r_max))
+                # Also bound speed by the actual osculating radius of smooth
+                # dense curves so curved 3D splines stay within a_lat.
+                r_curve = 0.5 * (l1 + l2) / max(theta, 1e-6)
+                v_corner = min(self.cruise, math.sqrt(self.a_lat * min(r_max, r_curve)))
             v_env[k] = min(v_env[k], v_corner)
         for k in range(m - 2, -1, -1):
             ds = max(0.0, self.arcs[k + 1] - self.arcs[k])

@@ -34,7 +34,10 @@ from adapters.peer_separation import (
     robot_to_give_way_to,
     yielded_peer,
 )
-from adapters.navigation_result import is_recoverable_controller_failure
+from adapters.navigation_result import (
+    DISCARDED_GOAL,
+    is_recoverable_controller_failure,
+)
 from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
@@ -44,7 +47,7 @@ from adapters.tilt_guard import bridge_tilt_guard
 # MGG's turns on the spot, driven here: Nav2's goal checker ignores heading
 # (yaw_goal_tolerance 3.2), so it would call one reached at once. The
 # tolerance exceeds half a 0.2 s tick's turn.
-TURN_RATE_RADPS = 0.6
+TURN_RATE_RADPS = 0.85
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0
 # A ground robot's route (Navigate, Return Home) has failed once its planner
@@ -124,11 +127,13 @@ class CommandedMotion:
         moved = math.hypot(x - start[3], y - start[4])
         yawed = abs(math.remainder(yaw - start[5], math.tau))
         self.window = (travel, turn, moved, yawed)
-        travelled = abs(
-            travel
-        ) >= BLOCKED_MIN_TRAVEL_M and moved >= BLOCKED_SHARE * abs(travel)
-        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and yawed >= BLOCKED_SHARE * abs(
-            turn
+        travelled = (
+            moved >= BLOCKED_SHARE * BLOCKED_MIN_TRAVEL_M
+            and moved >= BLOCKED_SHARE * abs(travel)
+        )
+        turned = (
+            yawed >= BLOCKED_SHARE * BLOCKED_MIN_TURN_RAD
+            and yawed >= BLOCKED_SHARE * abs(turn)
         )
         commanded = (linear != 0.0 or angular != 0.0) and (
             abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
@@ -246,6 +251,10 @@ class LocalPathExecutor:
         ]
         self.active = False
         self._ambiguity_stop_after = None
+        self._mode_requested_at = 0.0
+        self._mode_retries = 0
+        self._guidance_at = 0.0
+        self._guidance_resync_at = 0.0
         self.session_id = None
         self.request_id = None
         self.last_status = None
@@ -356,6 +365,8 @@ class LocalPathExecutor:
             self._status_stamp = None
             self._guidance_sequence = -1
             self._guidance_target = None
+            self._guidance_at = 0.0
+            self._guidance_resync_at = 0.0
             self._broken = set()
             self._epoch = 0
             self.last_activity = self._seen.seconds
@@ -403,23 +414,25 @@ class LocalPathExecutor:
         ]
         return request
 
+    def _send_mode_to(self, index, session, request_id):
+        client = self.clients[index]
+        if not client.service_is_ready():
+            raise RuntimeError("local/guidance mode service unavailable")
+        future = client.call_async(self._request(session, request_id, self.mode))
+        future.add_done_callback(
+            lambda done, i=index: self._mode_answer(done, session, request_id, i)
+        )
+
     def _request_mode(self):
         self.request_id = str(uuid4())
         self._ready = False
         self._accepted = set()
+        self._mode_requested_at = time.monotonic()
+        self._mode_retries = 0
         session, request_id = self.session_id, self.request_id
         try:
-            for index, client in enumerate(self.clients):
-                if not client.service_is_ready():
-                    raise RuntimeError("local/guidance mode service unavailable")
-                future = client.call_async(
-                    self._request(session, request_id, self.mode)
-                )
-                future.add_done_callback(
-                    lambda done, i=index: self._mode_answer(
-                        done, session, request_id, i
-                    )
-                )
+            for index in range(len(self.clients)):
+                self._send_mode_to(index, session, request_id)
                 if not self.active:
                     break
         except Exception as exc:
@@ -439,7 +452,11 @@ class LocalPathExecutor:
                 if index == 0:
                     self._epoch = response.epoch
                 self._accepted.add(index)
+                was_ready = self._ready
                 self._ready = len(self._accepted) == 2
+                if self._ready and not was_ready:
+                    self._guidance_at = time.monotonic()
+                    self._guidance_resync_at = 0.0
             except Exception as exc:
                 self._fail(f"mode rejected: {exc}")
 
@@ -503,13 +520,29 @@ class LocalPathExecutor:
             local_exec_payload(session, route, phase, length, reason=reason),
         )
 
+    def _clear_terminal_objective(self):
+        if self.mode != "FOLLOW_ROUTE":
+            return
+        with self.bridge._goal_lock:
+            if self.generation != self.bridge._goal_generation:
+                return
+            if getattr(self.bridge, "mode", None) == "nav":
+                self.bridge.mode = "idle"
+            self.bridge.goal = None
+            self.bridge.planned_path = []
+            if hasattr(self.bridge, "_local_planned_path"):
+                self.bridge._local_planned_path = []
+            if hasattr(self.bridge, "_global_planned_path"):
+                self.bridge._global_planned_path = []
+
     def _fail(self, reason):
         if self._owns():
             stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
             if callable(stop_retreat):
                 stop_retreat({self.generation}, reason)
-            self.bridge.set_nav_status_if_current(self.generation, "failed")
-            self.bridge._nav_failure_reason = reason
+            if self.bridge.set_nav_status_if_current(self.generation, "failed"):
+                self.bridge._nav_failure_reason = reason
+                self._clear_terminal_objective()
         self.end(reason, route_phase="failed")
 
     def end(self, reason, *, route_phase="cancelled"):
@@ -658,10 +691,11 @@ class LocalPathExecutor:
             ):
                 return
             self._guidance_sequence = msg.sequence_id
+            self._guidance_at = time.monotonic()
             self._guidance_reason = str(getattr(msg, "reason", "") or "")
             if msg.kind == 1 and self.mode == "EXPLORE":
                 target = (msg.header.frame_id, msg.target.x, msg.target.y, msg.target.z)
-                if self.bridge.robot_type not in AERIAL_ROBOT_TYPES:
+                if ground_robot(self.bridge):
                     # Ground planning reprojects this XY onto observed support;
                     # a changed global height hint is not a new recovery route.
                     # Keep the original XYZ message intact for its consumers.
@@ -734,15 +768,38 @@ class LocalPathExecutor:
             path, self.path = self.path, None
             self.splicer.clear("segment finished")
             now = time.monotonic()
+            collision_veto = bool(
+                isinstance(reason, str)
+                and re.search(
+                    r"\bdetected collision ahead\b|\bcollision ahead\b",
+                    reason,
+                    re.IGNORECASE,
+                )
+            )
+            repeated_unspecified = (
+                reason == DISCARDED_GOAL and self._retry_count >= 1
+            )
             if (
                 status != "succeeded"
                 and path is not None
                 and ground_robot(self.bridge)
                 and isinstance(reason, str)
-                and NO_PROGRESS.search(reason)
+                and (
+                    NO_PROGRESS.search(reason)
+                    or collision_veto
+                    or repeated_unspecified
+                )
             ):
                 # Before IDLE retires the path in MGG.
                 self._report(path, "BLOCKED")
+            if status != "succeeded" and path is not None:
+                logger = getattr(getattr(self.bridge, "node", None), "get_logger", None)
+                if callable(logger):
+                    logger().warn(
+                        f"[{self.bridge.id}] controller finished ({status}) "
+                        f"seq={path.sequence_id} map_rev={path.map_revision} "
+                        f"retry={self._retry_count}: {reason or 'controller failed'}"
+                    )
             self._feedback(now)
             if status != "succeeded":
                 self._start_recovery(reason or "controller failed", now)
@@ -881,7 +938,8 @@ class LocalPathExecutor:
         self._reset_recovery_budget()
         self._end_route("reached", "route reached")
         if self.mode == "FOLLOW_ROUTE":
-            self.bridge.set_nav_status_if_current(self.generation, "succeeded")
+            if self.bridge.set_nav_status_if_current(self.generation, "succeeded"):
+                self._clear_terminal_objective()
             self.end("reached")
         else:
             self._feedback(time.monotonic())
@@ -1074,6 +1132,31 @@ class LocalPathExecutor:
             self._execution_available(now)
             if not self.active:
                 return
+            if not self._ready and (now - self._mode_requested_at) >= 3.0:
+                missing = [
+                    i for i in range(len(self.clients)) if i not in self._accepted
+                ]
+                if missing and self._mode_retries < 3:
+                    if all(self.clients[i].service_is_ready() for i in missing):
+                        self._mode_retries += 1
+                        self._mode_requested_at = now
+                        self.bridge.node.get_logger().warn(
+                            f"[{self.bridge.id}] retrying mode request for client(s) "
+                            f"{missing} (attempt {self._mode_retries}/3)"
+                        )
+                        try:
+                            for index in missing:
+                                self._send_mode_to(
+                                    index, self.session_id, self.request_id
+                                )
+                                if not self.active:
+                                    return
+                        except Exception as exc:
+                            self._fail(f"mode retry failed: {exc}")
+                            return
+                elif missing and (now - self._mode_requested_at) >= 15.0:
+                    self._fail("local/guidance mode request timed out")
+                    return
             turn_rate = 0.0
             if self._turn is not None:
                 turn_rate = self._step_turn(seen)
@@ -1114,5 +1197,26 @@ class LocalPathExecutor:
                     reason += f" ({self._guidance_reason})"
                 self._fail(reason)
                 return
+            if (
+                self._ready
+                and len(self.clients) > 1
+                and (now - self._guidance_at) >= 5.0
+                and (now - self._guidance_resync_at) >= 5.0
+                and self.clients[1].service_is_ready()
+            ):
+                self._guidance_resync_at = now
+                self._guidance_sequence = 0
+                self.bridge.node.get_logger().warn(
+                    f"[{self.bridge.id}] global guidance silent for >=5s; "
+                    "re-syncing mode to guidance planner"
+                )
+                try:
+                    self.clients[1].call_async(
+                        self._request(self.session_id, self.request_id, self.mode)
+                    )
+                except Exception as exc:
+                    self.bridge.node.get_logger().warn(
+                        f"[{self.bridge.id}] guidance mode re-sync failed: {exc}"
+                    )
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)

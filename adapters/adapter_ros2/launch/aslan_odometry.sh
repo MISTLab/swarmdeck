@@ -54,7 +54,7 @@ superodometry)
         calibration_file:="/app/swarmdeck/adapters/adapter_ros2/config/${ASLAN_SUPERODOM_CALIB:-aslan_superodom_calibration.yaml}"
     ;;
 *)
-    echo "ASLAN_ODOMETRY_BACKEND must be fast_livo2 or superodometry," \
+    echo "ASLAN_ODOMETRY_BACKEND must be ultrafusion, fast_livo2 or superodometry," \
         "not '${ASLAN_ODOMETRY_BACKEND:-}'" >&2
     exit 2
     ;;

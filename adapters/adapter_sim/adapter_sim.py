@@ -2624,7 +2624,9 @@ def peer_separation_monitor(
         max_speed_mps=RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"],
         stop_distance_m=config.get("peer_stop_distance_m"),
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
-        brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
+        brake_decel_mps2=config.get(
+            "peer_brake_decel_mps2", RobotBridge.LOCAL_FENCE_LIMITS["deceleration_mps2"]
+        ),
         robot_id=robot_id,
         settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
         aerial_peer_ids=aerial_peer_ids,

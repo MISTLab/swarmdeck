@@ -24,6 +24,15 @@ REPO = HERE.parents[3]
 
 
 @dataclass(frozen=True)
+class Patrol:
+    """A moving obstacle's bottom-centre path in arena metres."""
+
+    start: tuple[float, float, float]
+    end: tuple[float, float, float]
+    speed_mps: float
+
+
+@dataclass(frozen=True)
 class MeshWorld:
     name: str
     title: str
@@ -68,6 +77,7 @@ class MeshWorld:
     # its start (walkable.py) instead of using `target_placements`: one in the
     # far end of the network, none near the start.
     scatter_targets: bool = False
+    patrols: tuple[Patrol, ...] = ()
 
     def assets_dir(self, custom_path: Path | str | None = None) -> Path:
         candidates: list[Path] = []
@@ -264,8 +274,63 @@ SUBT_CAVE = MeshWorld(
     scatter_targets=True,
 )
 
+SUBT_URBAN = MeshWorld(
+    name="subt_urban",
+    title="DARPA SubT Urban Circuit Practice 01",
+    env_vars=("SWARMDECK_SUBT_URBAN_DIR",),
+    candidates=(
+        REPO.parent
+        / "argos3"
+        / "src"
+        / "plugins"
+        / "simulator"
+        / "photorealism"
+        / "environments"
+        / "urban_circuit_practice_01",
+        REPO / "argos" / "assets" / "urban_circuit_practice_01",
+        Path("/app/argos3-environments/urban_circuit_practice_01"),
+    ),
+    visual_glb="urban_circuit_practice_01.glb",
+    collision_glb="urban_circuit_practice_01.collision.glb",
+    lights_file="urban_circuit_practice_01.lights.xml",
+    ibl_file=None,
+    z_offset=0.0,
+    arena_size="302.2,263.4,59.1",
+    arena_center="-0.8,-84.2,-1.5",
+    sky_color="0,0,0",
+    sky_lux=0.0,
+    sun_direction="0,0,-1",
+    sun_lux=0.0,
+    aperture=2.0,
+    shutter=0.04,
+    iso=400.0,
+    ground_material_prefix=None,
+    ground_below_z=None,
+    default_start_poses={
+        f"robot_{i}": {"x": x, "y": y, "z": 7.66, "yaw": 0.0}
+        for i, (x, y) in enumerate(
+            ((11, 28), (11, 26), (9, 28), (9, 26), (7, 28), (7, 26))
+        )
+    },
+    target_placements=(),
+    viewer_position="5,27,10",
+    viewer_look_at="17.5,27,8.5",
+    viewer_far="300",
+    viewer_flashlight=True,
+    robot_floodlights=True,
+    scatter_targets=True,
+    # Cross the platform exit, junction approach, west and east corridors.
+    # Clear the local floor by ~2 cm so MoveTo checks traffic, not the slab.
+    patrols=(
+        Patrol((15.5, 30, 7.53), (15.5, 24, 7.53), 0.85),
+        Patrol((-17.25, -5, 1.02), (-14.75, -5, 1.02), 0.6),
+        Patrol((-26, -19, 1.02), (-26, -13, 1.02), 1.0),
+        Patrol((42, -14.5, 1.02), (42, -17.5, 1.02), 0.75),
+    ),
+)
+
 MESH_WORLDS: dict[str, MeshWorld] = {
-    w.name: w for w in (BISTRO, SUBT_FINALS, SUBT_CAVE)
+    w.name: w for w in (BISTRO, SUBT_FINALS, SUBT_CAVE, SUBT_URBAN)
 }
 
 

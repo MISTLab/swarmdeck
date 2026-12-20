@@ -112,15 +112,24 @@ export function droneGoal<T extends { z: number }>(goal: T, robot: FlightRobot |
 /**
  * A 3D map click as a goal for this robot. A drone flies
  * DRONE_GOAL_ABOVE_SURFACE_M above the displayed surface the click hit, at
- * the hit (null when it hit none); any other robot goes to the ground pick.
+ * the hit; when the click lands in unknown space (no surface) and a finite
+ * `fallbackZ` is supplied (explore-if-unknown mode), the drone flies level at
+ * `fallbackZ` toward the ground pick; otherwise null. Any other robot goes to
+ * the ground pick.
  */
 export function mapClickGoal<T extends { x: number; y: number; z: number; yaw: number }>(
   ground: T,
   surface: { x: number; y: number; z: number } | null,
-  robot: FlightRobot | undefined
+  robot: FlightRobot | undefined,
+  fallbackZ?: number
 ): T | { x: number; y: number; z: number; yaw: number } | null {
   if (!robot?.flight) return ground;
-  if (!surface) return null;
+  if (!surface) {
+    if (fallbackZ !== undefined && Number.isFinite(fallbackZ)) {
+      return { x: ground.x, y: ground.y, z: fallbackZ, yaw: ground.yaw };
+    }
+    return null;
+  }
   return droneGoal({ x: surface.x, y: surface.y, z: surface.z, yaw: ground.yaw }, robot);
 }
 

@@ -50,6 +50,7 @@ public:
    virtual ~CSwarmdeckBridgeLoopFunctions() {}
 
    virtual void Init(TConfigurationNode& t_tree) override;
+   virtual void PreStep() override;
    virtual void PostStep() override;
    virtual void Reset() override;
    virtual void Destroy() override;
@@ -84,6 +85,15 @@ private:
     * from the video or crawls behind it. */
    Real m_fRealtimeFactor = 1.0;
    swarmdeck::RealtimePacer m_cPacer;
+
+   struct SPatrol {
+      CEmbodiedEntity* Body;
+      CVector3 Start;
+      CVector3 Delta;
+      Real Step;
+      Real Fraction = 0.0;
+   };
+   std::vector<SPatrol> m_vecPatrols;
 
    std::vector<std::string> m_vecRobotIds;
    std::vector<CSwarmdeckRobotController*> m_vecControllers;

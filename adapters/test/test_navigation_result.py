@@ -17,7 +17,11 @@ def test_an_abort_with_an_empty_result_is_a_discarded_goal_and_retried():
     empty = NS(error_msg="", error_code=0, FAILED_TO_MAKE_PROGRESS=105)
     reason = navigation_failure_reason(empty, aborted=True)
     assert reason == DISCARDED_GOAL
+    assert "discarded the goal unrun" not in reason
     assert is_recoverable_controller_failure(reason)
+    assert is_recoverable_controller_failure(
+        "RegulatedPurePursuitController detected collision ahead!"
+    )
     assert is_recoverable_controller_failure(f"controller recovery exhausted: {reason}")
     assert not is_physical_no_progress_failure(reason)
     assert navigation_failure_reason(empty) is None

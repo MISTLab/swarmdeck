@@ -19,8 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-jazzy-rclpy \
     ros-jazzy-tf2-geometry-msgs ros-jazzy-rosidl-default-generators \
     && rm -rf /var/lib/apt/lists/*
+COPY deploy/docker/mgg_local_planner_guidance.patch /tmp/mgg_local_planner_guidance.patch
 RUN git clone --branch ros2 https://github.com/MISTLab/MGGPlanner.git /opt/mgg \
-    && git -C /opt/mgg checkout "$MGG_REV"
+    && git -C /opt/mgg checkout "$MGG_REV" \
+    && git -C /opt/mgg apply /tmp/mgg_local_planner_guidance.patch \
+    && rm -f /tmp/mgg_local_planner_guidance.patch
 WORKDIR /opt/mgg/ros2
 RUN source /opt/ros/jazzy/setup.bash && \
     CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --packages-up-to mgg_ros mgg_pci \

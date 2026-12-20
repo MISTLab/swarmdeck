@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { padExclusionRings } from '../map/padExclusions';
 import { decalPose, mapFrameZ, routePositions, type MapPoint3D } from './mapFrames';
-import { overlayFrameOnGlobalGrid } from '../map/overlayFrame';
+import { resolveNetworkOverlayFrame } from '../map/overlayFrame';
+import type { Pose } from '$lib/types/protocol';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
@@ -131,6 +132,7 @@ export class Map3DLayers {
     showPlans: boolean;
     showSensors: boolean;
     showNetwork: boolean;
+    networkTransforms?: Record<string, Pose>;
     time: number;
     getGroundZ?: (x: number, y: number) => number;
   }) {
@@ -162,7 +164,12 @@ export class Map3DLayers {
       this.updateDetections(options.time, options.getGroundZ);
     if (changed('loops', loopDependencies(robots, options.showPlans, mapStore.slamGraphs)))
       this.updateLoopClosures(options.showPlans);
-    this.updateNetworkDecal(options.showNetwork, robots, options.getGroundZ);
+    this.updateNetworkDecal(
+      options.showNetwork,
+      robots,
+      options.getGroundZ,
+      options.networkTransforms
+    );
   }
 
   private updatePads(robots: MapRobot[], getGroundZ?: (x: number, y: number) => number) {
@@ -473,7 +480,8 @@ export class Map3DLayers {
   private updateNetworkDecal(
     showNetwork: boolean,
     robots: MapRobot[],
-    getGroundZ?: (x: number, y: number) => number
+    getGroundZ?: (x: number, y: number) => number,
+    networkTransforms?: Record<string, Pose>
   ) {
     if (!showNetwork) {
       this.networkGroup.visible = false;
@@ -484,10 +492,18 @@ export class Map3DLayers {
     const layers = isLocal
       ? (mapStore.networkLayer ? [mapStore.networkLayer] : [])
       : mapStore.networkLayers.filter((layer) => fleet.isEnabled(layer.robotId));
+    const frameTransforms = networkTransforms ?? mapStore.info?.transforms;
     const activeIds = new Set<string>();
 
     for (const networkLayer of layers) {
       if (!networkLayer.canvas) continue;
+      const { placed, transform: tf } = resolveNetworkOverlayFrame(
+        networkLayer.robotId,
+        frameTransforms,
+        fleet.get(networkLayer.robotId)?.navigation_transform,
+        isLocal
+      );
+      if (!placed) continue;
       activeIds.add(networkLayer.robotId);
       let entry = this.networkMeshes.get(networkLayer.robotId);
       if (!entry) {
@@ -520,16 +536,14 @@ export class Map3DLayers {
         material.map.needsUpdate = true;
       }
 
-      const tf = isLocal
-        ? undefined
-        : (overlayFrameOnGlobalGrid(networkLayer.robotId, mapStore.info?.transforms) ??
-          fleet.get(networkLayer.robotId)?.navigation_transform);
       const pose = decalPose(networkLayer.info, tf);
       const robot = robots.find((r) => r.robot_id === networkLayer.robotId);
       const baseZ =
         robot && typeof robot.pose.z === 'number' && Number.isFinite(robot.pose.z)
           ? robot.pose.z
-          : (getGroundZ?.(pose.x, pose.y) ?? 0);
+          : (tf && typeof tf.z === 'number' && Number.isFinite(tf.z)
+              ? tf.z
+              : (getGroundZ?.(pose.x, pose.y) ?? 0));
       entry.mesh.scale.set(pose.width, pose.height, 1);
       entry.mesh.rotation.z = pose.yaw;
       entry.mesh.position.set(pose.x, pose.y, baseZ + 0.12);

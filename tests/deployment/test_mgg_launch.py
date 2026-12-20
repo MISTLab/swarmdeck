@@ -673,6 +673,455 @@ def test_hardware_footprint_limits_and_reverse_are_optional(launch_module):
     assert settings["PlanningParams.departure_reverse_allowed"] is False
 
 
+def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_module):
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_aslan", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    config = yaml.safe_load(
+        (repo / "adapters/adapter_ros2/config/aslan_bunker.yaml").read_text()
+    )
+    settings = hardware.hardware_settings(config)
+    assert settings["PlanningParams.robot_height"] == pytest.approx(0.25)
+    assert settings["RobotParams.size"] == pytest.approx([0.68, 0.60, 0.25])
+    assert settings["PlanningParams.max_ground_height"] == pytest.approx(0.63)
+    assert settings["RobotParams.center_offset"] == pytest.approx([-0.12, 0.0, 0.0])
+    assert hardware._odom_z_offset(config) == pytest.approx(-0.505)
+    assert settings["SensorParams.VLP16.mount_height"] == pytest.approx(0.63)
+    assert settings["PlanningParams.max_step_height"] == pytest.approx(0.18)
+    assert settings["PlanningParams.min_observed_ground_fraction"] == pytest.approx(0.50)
+    assert settings["hanging_root_edge_length_max"] == pytest.approx(1.6)
+    assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
+    assert settings["local_map.resolution"] == pytest.approx(0.15)
+    assert settings["local_map.window_size_m"] == pytest.approx([16.0, 16.0, 4.0])
+    assert settings["local_map.max_step_height"] == pytest.approx(0.17)
+    assert settings["PlanningParams.v_max"] == pytest.approx(1.5)
+    assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.4)
+    assert settings["PlanningParams.max_footprint_tilt"] == pytest.approx(
+        math.radians(20.0)
+    )
+    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
+    assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.16)
+    assert settings["RobotParams.size_extension"] == pytest.approx([0.04, 0.04, 0.05])
+    assert settings["PlanningParams.departure_reverse_allowed"] is True
+    assert settings["ground_recheck_s"] == pytest.approx(0.05)
+    assert settings["PlanningParams.max_inclination"] == pytest.approx(0.5236)
+    assert settings["PlanningParams.max_cross_slope"] == pytest.approx(
+        math.radians(25.0)
+    )
+    assert settings["allow_unknown_lattice_body"] is True
+    assert settings["BoundedSpaceParams.Local.min_val"][2] < -1.0
+    assert settings["BoundedSpaceParams.GridGraphLocal.min_val"][2] < -0.9
+
+
+def test_hardware_launch_wires_shifted_odom_for_aslan(launch_module, monkeypatch):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_aslan_odom", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG",
+        str(repo / "adapters/adapter_ros2/config/aslan_bunker.yaml"),
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "platform_0")
+    nodes = hardware.generate_launch_description()
+    shim = next(
+        node
+        for node in nodes
+        if getattr(node, "name", "") == "platform_0_cloud_filter_sync"
+    )
+    assert "--odom-z-offset=-0.5050" in shim.cmd
+    assert "/platform_0/mgg/odom" in shim.cmd
+    assert "--self-box=-0.520,0.280,-0.360,0.360,-0.530,0.350" in shim.cmd
+    assert "--stride=4" in shim.cmd
+    assert "--min-period-s=0.20" in shim.cmd
+    assert "--veil-jump-m=0.15" in shim.cmd
+    assert "--level-cloud" in shim.cmd
+    for exe in ("mggplanner_node", "mgg_local_planner_node"):
+        node = next(n for n in nodes if getattr(n, "executable", "") == exe)
+        assert ("odometry", "/platform_0/mgg/odom") in node.remappings
+
+    low_lidar = {
+        "lidar_height_m": 0.30,
+        "exploration": {"planner": {"body_height_m": 0.20}},
+    }
+    assert hardware._odom_z_offset(low_lidar) == pytest.approx(-0.20)
+
+
+def test_hardware_launch_wires_shifted_odom_for_botman(launch_module, monkeypatch):
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_botman_odom", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    config_path = repo / "adapters/adapter_ros2/config/bunker.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    settings = hardware.hardware_settings(config)
+    assert hardware._odom_z_offset(config) == pytest.approx(-0.505)
+    assert settings["PlanningParams.robot_height"] == pytest.approx(0.25)
+    assert settings["PlanningParams.max_ground_height"] == pytest.approx(0.63)
+    assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
+    assert settings["BoundedSpaceParams.GridGraphLocal.min_val"][2] < -0.9
+    assert settings["BoundedSpaceParams.Local.min_val"][2] < -1.0
+
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(config_path))
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "botman_0")
+    nodes = hardware.generate_launch_description()
+    shim = next(
+        node
+        for node in nodes
+        if getattr(node, "name", "") == "botman_0_cloud_filter_sync"
+    )
+    assert "--odom-z-offset=-0.5050" in shim.cmd
+    assert "--self-box=-0.520,0.280,-0.360,0.360,-0.530,0.350" in shim.cmd
+    local = next(
+        n for n in nodes if getattr(n, "executable", "") == "mgg_local_planner_node"
+    )
+    assert local.parameters[-1]["PlanningParams.num_vertices_max"] == 350
+    assert local.parameters[-1]["BoundedSpaceParams.GridGraphLocal.max_val"] == [
+        4.0,
+        4.0,
+        0.3,
+    ]
+
+
+def test_robot_poses_cross_domain_helpers_and_thread_safety():
+    import numpy as np
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_robot_poses_under_test", repo / "deploy/mgg/robot_poses.py"
+    )
+    rp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rp)
+
+    assert rp.peer_domain_id({"ROS_DOMAIN_ID": "49", "SWARMDECK_PEER_DOMAIN_ID": "60"}) == 60
+    assert rp.peer_domain_id({"ROS_DOMAIN_ID": "60", "SWARMDECK_PEER_DOMAIN_ID": "60"}) is None
+    assert rp.peer_domain_id({"ROS_DOMAIN_ID": "49"}) is None
+
+    assert rp.peer_robot_id_map(
+        "aslan_0", ["botman_0"], {"SWARMDECK_PEER_NAMES": '["aslan_0", "botman_0"]'}
+    ) == {"aslan_0": 1, "botman_0": 2}
+    assert rp.peer_robot_id_map("aslan_0", ["botman_0"], {}) is None
+
+    assert rp.qualified_peer_frame("botman_0", "map", True) == "botman_0/map"
+    assert rp.qualified_peer_frame("botman_0", "botman_0/map", True) == "botman_0/map"
+    assert rp.qualified_peer_frame("botman_0", "/map", False) == "map"
+
+    now = [100.0]
+    poses = rp.CslamPoses(clock=lambda: now[0])
+    t_a = np.eye(4).tolist()
+    t_b = np.eye(4)
+    t_b[0, 3] = 2.5
+    poses.update(
+        "aslan_0",
+        {
+            "robot_id": "aslan_0",
+            "component_id": "c1",
+            "planning_frame": "map",
+            "T_component_planning": t_a,
+        },
+    )
+    poses.update(
+        "botman_0",
+        {
+            "robot_id": "botman_0",
+            "component_id": "c1",
+            "planning_frame": "map",
+            "T_component_planning": t_b.tolist(),
+        },
+    )
+    frame, placed = poses.transforms("aslan_0")
+    assert frame == "map"
+    assert "botman_0" in placed
+    peer_frame, t_rel = placed["botman_0"]
+    assert peer_frame == "map"
+    assert t_rel[0, 3] == pytest.approx(2.5)
+
+
+def test_cloud_filter_level_rotmat_removes_pitch_and_roll(monkeypatch):
+    import math
+    import types
+    import numpy as np
+
+    # Stub ROS 2 imports so cloud_filter_sync.py can be imported without rclpy.
+    for mod_name in (
+        "nav_msgs",
+        "nav_msgs.msg",
+        "rclpy",
+        "rclpy.duration",
+        "rclpy.node",
+        "rclpy.qos",
+        "rclpy.time",
+        "sensor_msgs",
+        "sensor_msgs.msg",
+        "std_msgs",
+        "std_msgs.msg",
+        "tf2_ros",
+    ):
+        if mod_name not in sys.modules:
+            stub = types.ModuleType(mod_name)
+            for attr in (
+                "Odometry",
+                "Duration",
+                "Node",
+                "qos_profile_sensor_data",
+                "Time",
+                "PointCloud2",
+                "PointField",
+                "Header",
+                "String",
+                "Buffer",
+                "TransformException",
+                "TransformListener",
+            ):
+                setattr(
+                    stub,
+                    attr,
+                    type(attr, (), {"FLOAT32": 7, "__init__": lambda self, **kw: None}),
+                )
+            monkeypatch.setitem(sys.modules, mod_name, stub)
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "cloud_filter_sync_test", repo / "deploy/mgg/cloud_filter_sync.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    roll = math.radians(0.40)
+    pitch = math.radians(1.78)
+    yaw = math.radians(-24.0)
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    qw = cr * cp * cy + sr * sp * sy
+    qx = sr * cp * cy - cr * sp * sy
+    qy = cr * sp * cy + sr * cp * sy
+    qz = cr * cp * sy - sr * sp * cy
+
+    r_level = mod._level_rotmat_from_quat(qx, qy, qz, qw)
+    r_odom = mod._quat_to_rotmat(qx, qy, qz, qw)
+    # Build points on a flat world floor z = -0.62, transform into body frame,
+    # then level them back: resulting z must be constant -0.62 and yaw unchanged.
+    world_pts = np.array(
+        [[0.0, 0.0, -0.62], [3.0, 0.0, -0.62], [0.0, 3.0, -0.62], [-2.0, 1.5, -0.62]],
+        dtype=np.float32,
+    )
+    c, s = math.cos(yaw), math.sin(yaw)
+    r_yaw = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    planar_pts = world_pts @ r_yaw
+    body_pts = world_pts @ r_odom
+    leveled = body_pts @ r_level.T
+    assert np.allclose(leveled, planar_pts, atol=1e-4)
+
+
+def test_cloud_filter_on_odom_clamps_planar_z_when_level_cloud(monkeypatch):
+    import types
+
+    class _FakeOdometry:
+        def __init__(self):
+            self.header = None
+            self.child_frame_id = ""
+            self.pose = SimpleNamespace(
+                pose=SimpleNamespace(
+                    position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                    orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                ),
+                covariance=[],
+            )
+            self.twist = None
+
+    for mod_name in (
+        "nav_msgs",
+        "nav_msgs.msg",
+        "rclpy",
+        "rclpy.duration",
+        "rclpy.node",
+        "rclpy.qos",
+        "rclpy.time",
+        "sensor_msgs",
+        "sensor_msgs.msg",
+        "std_msgs",
+        "std_msgs.msg",
+        "tf2_ros",
+    ):
+        if mod_name not in sys.modules:
+            stub = types.ModuleType(mod_name)
+            for attr in (
+                "Odometry",
+                "Duration",
+                "Node",
+                "qos_profile_sensor_data",
+                "Time",
+                "PointCloud2",
+                "PointField",
+                "Header",
+                "String",
+                "Buffer",
+                "TransformException",
+                "TransformListener",
+            ):
+                cls = (
+                    _FakeOdometry
+                    if attr == "Odometry"
+                    else type(
+                        attr, (), {"FLOAT32": 7, "__init__": lambda self, **kw: None}
+                    )
+                )
+                setattr(stub, attr, cls)
+            monkeypatch.setitem(sys.modules, mod_name, stub)
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "cloud_filter_sync_odom_test", repo / "deploy/mgg/cloud_filter_sync.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "Odometry", _FakeOdometry)
+
+    incoming = _FakeOdometry()
+    incoming.pose.pose.position.x = 14.5
+    incoming.pose.pose.position.y = 2.2
+    incoming.pose.pose.position.z = 0.08
+
+    published = []
+    node = mod.CloudFilterSyncNode.__new__(mod.CloudFilterSyncNode)
+    node.odom_z_offset = -0.505
+    node.odom_pub = SimpleNamespace(publish=published.append)
+
+    node.level_cloud = True
+    node._on_odom(incoming)
+    assert published[-1].pose.pose.position.z == pytest.approx(-0.505)
+
+    node.level_cloud = False
+    node._on_odom(incoming)
+    assert published[-1].pose.pose.position.z == pytest.approx(-0.425)
+
+
+def _load_cloud_filter_sync_module(monkeypatch, module_name: str):
+    import types
+
+    for mod_name in (
+        "nav_msgs",
+        "nav_msgs.msg",
+        "rclpy",
+        "rclpy.duration",
+        "rclpy.node",
+        "rclpy.qos",
+        "rclpy.time",
+        "sensor_msgs",
+        "sensor_msgs.msg",
+        "std_msgs",
+        "std_msgs.msg",
+        "tf2_ros",
+    ):
+        if mod_name not in sys.modules:
+            stub = types.ModuleType(mod_name)
+            for attr in (
+                "Odometry",
+                "Duration",
+                "Node",
+                "qos_profile_sensor_data",
+                "Time",
+                "PointCloud2",
+                "PointField",
+                "Header",
+                "String",
+                "Buffer",
+                "TransformException",
+                "TransformListener",
+            ):
+                setattr(
+                    stub,
+                    attr,
+                    type(attr, (), {"FLOAT32": 7, "__init__": lambda self, **kw: None}),
+                )
+            monkeypatch.setitem(sys.modules, mod_name, stub)
+
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        module_name, repo / "deploy/mgg/cloud_filter_sync.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cloud_filter_veil_mask_removes_mixed_pixels_and_keeps_structures(monkeypatch):
+    import numpy as np
+
+    mod = _load_cloud_filter_sync_module(monkeypatch, "cloud_filter_sync_veil_test")
+
+    # (8 rings, 16 azimuth cols, 3) organized range image along +X for clean range values.
+    pts = np.zeros((8, 16, 3), dtype=np.float32)
+    # Background at r = 5.0 m everywhere.
+    pts[:, :, 0] = 5.0
+    # Flat floor band at rings 6..7 (r = 1.20 m).
+    pts[6:8, :, 0] = 1.20
+    # Thin vertical pole: 1 col wide (col 2), 4 rings tall (rings 1..4) at r = 2.00 m.
+    pts[1:5, 2, 0] = 2.00
+    # Horizontal bar: 1 ring tall (ring 2), 4 cols wide (cols 6..9) at r = 2.00 m.
+    pts[2, 6:10, 0] = 2.00
+    # Chassis region at ring 5 (r = 0.35 m) above floor (r = 1.20 m), with:
+    # - isolated 1-pixel mixed-pixel veil point at (5, 4) -> r = 0.55 m
+    # - 2-pixel horizontal veil pair at (5, 11..12) -> r = 0.55 m
+    pts[5, :, 0] = 0.35
+    pts[5, 4, 0] = 0.55
+    pts[5, 11:13, 0] = 0.55
+    # No-return (0, 0, 0) pixel at (0, 0).
+    pts[0, 0, :] = 0.0
+
+    valid, veil = mod._veil_mask_organized(pts, max_jump_m=0.15)
+
+    assert not valid[0, 0]
+    assert not veil[0, 0]
+    # Floor band is kept.
+    assert np.all(valid[6:8, :])
+    assert not np.any(veil[6:8, :])
+    # Thin vertical pole interior rings (u_ok & d_ok -> nb_ok == 2) are kept.
+    assert not veil[2, 2]
+    assert not veil[3, 2]
+    # Horizontal bar interior cols (l_ok & r_ok) are kept.
+    assert not veil[2, 7]
+    assert not veil[2, 8]
+    # Isolated 1-pixel veil point is removed.
+    assert valid[5, 4] and veil[5, 4]
+    # 2-pixel horizontal veil pair is completely removed.
+    assert valid[5, 11] and veil[5, 11]
+    assert valid[5, 12] and veil[5, 12]
+
+
+def test_cloud_filter_deck_shadow_mask(monkeypatch):
+    import numpy as np
+
+    mod = _load_cloud_filter_sync_module(monkeypatch, "cloud_filter_sync_shadow_test")
+    self_box = (-0.530, 0.290, -0.370, 0.370, -0.530, 0.350)
+    origin = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+    pts = np.array(
+        [
+            [0.45, 0.10, -0.40],  # phantom in lower deck shadow -> removed
+            [0.70, 0.00, -0.63],  # floor (z < zmin) -> kept
+            [0.50, 0.00, 0.00],  # real obstacle above deck -> kept
+            [1.00, 0.00, -0.40],  # real obstacle outside range -> kept
+            [0.60, 0.00, -0.40],  # real low brick outside deck shadow -> kept
+        ],
+        dtype=np.float32,
+    )
+    mask = mod._deck_shadow_mask(pts, origin, self_box, max_range_m=0.78)
+    assert mask.tolist() == [True, False, False, False, False]
+
+
 def test_hardware_launch_uses_the_same_fast_planning_root(launch_module, monkeypatch):
     repo = Path(__file__).parents[2]
     spec = importlib.util.spec_from_file_location(
@@ -1324,6 +1773,7 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     assert local.parameters[-1] == {
         "depth.enabled": True,
         "depth.frame_convention": "body",
+        "scan_min_period_s": 0.25,
     }
     assert ("depth_image", "/robot_0/camera/depth_image") in remaps
     assert ("camera_info", "/robot_0/camera/camera_info") in remaps
@@ -1346,10 +1796,25 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
     description = hardware.generate_launch_description()
     (hw_local,) = _executables(description, "mgg_local_planner_node")
-    hw_cloud = dict(hw_local.remappings)["pointcloud"]
-    assert hw_cloud == "/ouster/points"
-    assert hw_local.parameters[-1]["depth.enabled"] is False
+    hw_remaps = dict(hw_local.remappings)
+    assert hw_remaps["pointcloud"] == "/botman_0/mgg/filtered_points"
+    assert hw_local.parameters[-1]["depth.enabled"] is True
+    assert hw_local.parameters[-1]["depth.frame_convention"] == "optical"
+    assert hw_remaps["depth_image"] == "/oak/stereo/image_raw"
+    assert hw_remaps["camera_info"] == "/oak/stereo/camera_info"
     assert hw_local.namespace == "botman_0/mgg/local_planner"
+
+    # Without camera_depth configured, hardware local planner keeps depth disabled.
+    no_depth_config = dict(config)
+    no_depth_config["topics"] = {
+        k: v for k, v in config["topics"].items() if k != "camera_depth"
+    }
+    no_depth_path = tmp_path / "bunker_no_depth.yaml"
+    no_depth_path.write_text(yaml.safe_dump(no_depth_config))
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(no_depth_path))
+    no_depth_desc = hardware.generate_launch_description()
+    (no_depth_local,) = _executables(no_depth_desc, "mgg_local_planner_node")
+    assert no_depth_local.parameters[-1]["depth.enabled"] is False
 
 
 def test_v2_acceptance_config():
@@ -1579,3 +2044,180 @@ def test_a_drone_planned_by_mgg_runs_the_local_planner(
         drone = locals_[1].parameters
         assert drone[2]["RobotParams.type"] == "kAerialRobot"
         assert drone[3]["depth.enabled"] is False
+
+
+def test_hardware_launch_wires_clean_cloud_and_provenance(launch_module, monkeypatch):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "clean_cloud_hardware", repo / "deploy/mgg/hardware.launch.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG",
+        str(repo / "adapters/adapter_ros2/config/aslan_bunker.yaml"),
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "aslan_0")
+    nodes = module.generate_launch_description()
+    filter_procs = [
+        node for node in nodes if getattr(node, "name", "") == "aslan_0_cloud_filter_sync"
+    ]
+    assert len(filter_procs) == 1
+    cmd = filter_procs[0].cmd
+    assert "--clean-output" in cmd
+    assert "/aslan_0/mgg/clean_points" in cmd
+    assert "--provenance-output" in cmd
+    assert "/aslan_0/mgg/clean_points/capture_provenance" in cmd
+
+
+def test_cloud_filter_sync_provenance_matches_capture_provider_contract():
+    import hashlib
+    import sys
+    import types
+    import numpy as np
+    from autonomy.capture_providers import RawCaptureMetadata
+
+    repo = Path(__file__).parents[2]
+    # Stub ROS2 imports so cloud_filter_sync helpers can be tested without rclpy.
+    saved = {}
+    for mod in (
+        "rclpy",
+        "rclpy.duration",
+        "rclpy.node",
+        "rclpy.qos",
+        "rclpy.time",
+        "nav_msgs",
+        "nav_msgs.msg",
+        "sensor_msgs",
+        "sensor_msgs.msg",
+        "std_msgs",
+        "std_msgs.msg",
+        "tf2_ros",
+    ):
+        if mod in sys.modules:
+            saved[mod] = sys.modules[mod]
+        stub = types.ModuleType(mod)
+        if mod == "sensor_msgs.msg":
+            class _PF:
+                FLOAT32 = 7
+                def __init__(self, **kw):
+                    self.__dict__.update(kw)
+            stub.PointField = _PF
+            stub.PointCloud2 = object
+        elif mod == "std_msgs.msg":
+            stub.Header = object
+            stub.String = object
+        elif mod == "nav_msgs.msg":
+            stub.Odometry = object
+        elif mod == "rclpy.node":
+            stub.Node = object
+        elif mod == "rclpy.duration":
+            stub.Duration = object
+        elif mod == "rclpy.qos":
+            stub.QoSProfile = object
+            stub.ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1)
+            stub.qos_profile_sensor_data = object()
+        elif mod == "rclpy.time":
+            stub.Time = object
+        elif mod == "tf2_ros":
+            stub.Buffer = object
+            stub.TransformException = Exception
+            stub.TransformListener = object
+        sys.modules[mod] = stub
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "cloud_filter_sync_test", repo / "deploy/mgg/cloud_filter_sync.py"
+        )
+        cfs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cfs)
+    finally:
+        for mod in list(sys.modules):
+            if mod in saved:
+                sys.modules[mod] = saved[mod]
+
+    pts = np.array([[1.25, -0.5, 0.1], [3.0, 2.0, -0.63]], dtype="<f4")
+    pid1 = cfs._producer_id_for_topic("/aslan_0/mgg/clean_points")
+    pid2 = cfs._producer_id_for_topic("/aslan_0/mgg/clean_points")
+    assert pid1 == pid2 and len(pid1) == 32
+    payload = cfs._build_capture_provenance(
+        pts, stamp_ns=1797458000123456789, frame_id="os_lidar", producer_id=pid1
+    )
+    meta = RawCaptureMetadata.from_json(payload)
+    expected_sha = hashlib.sha256(
+        np.ascontiguousarray(pts, dtype="<f4").tobytes()
+    ).hexdigest()
+    assert meta.provider == "ouster_filtered"
+    assert meta.frame_id == "os_lidar"
+    assert meta.point_count == 2
+    assert meta.points_sha256 == expected_sha
+
+
+def test_jazzy_humble_interop_dds_profile_isolates_ros_discovery_info():
+    import xml.etree.ElementTree as ET
+
+    repo = Path(__file__).parents[2]
+    xml_path = repo / "deploy/dds/fastdds_jazzy_humble_interop.xml"
+    assert xml_path.is_file()
+    root = ET.fromstring(xml_path.read_text())
+    ns = {"f": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
+    writers = root.findall(".//f:data_writer[@profile_name='ros_discovery_info']", ns)
+    readers = root.findall(".//f:data_reader[@profile_name='ros_discovery_info']", ns)
+    assert len(writers) == 1 and len(readers) == 1
+    assert writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns) == "jazzy_discovery"
+    assert readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns) == "jazzy_discovery"
+
+    aslan_compose = (repo / "deploy/compose/docker-compose.robot-aslan.yml").read_text()
+    botman_compose = (repo / "deploy/compose/docker-compose.robot-botman.yml").read_text()
+    peer_compose = (repo / "deploy/compose/docker-compose.robot-peer.yml").read_text()
+    assert "fastdds_jazzy_humble_interop.xml" in aslan_compose
+    assert "fastdds_jazzy_humble_interop.xml" in botman_compose
+    assert "fastdds_jazzy_humble_interop.xml" in peer_compose
+    assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in aslan_compose
+    assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in botman_compose
+
+
+def test_sim_fleet_communication_range_and_multi_drone_sharing(
+    launch_module, monkeypatch, tmp_path
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(repo / "configs/6robot_subt_urban.yaml"))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_subt_urban_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    assert len(planners) == 6
+    assert all(p.parameters[-1]["communication_range"] == 400.0 for p in planners)
+
+    # Without simulation.mesh.range_m, sim matches hardware.yaml unlimited sharing (0.0),
+    # and multi-drone fleets receive each other's aerial_peer_robot_ids for 3D graph sharing.
+    cfg = tmp_path / "two_drones.yaml"
+    cfg.write_text("""fleet:
+  robot_count: 3
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+    robot_2: drone
+  lidar:
+    profile: os1_32
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(cfg))
+    planners2 = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    assert all(p.parameters[-1]["communication_range"] == 0.0 for p in planners2)
+    assert planners2[0].parameters[-1]["aerial_peer_robot_ids"] == [2, 3]
+    assert planners2[1].parameters[-1]["aerial_peer_robot_ids"] == [3]
+    assert planners2[2].parameters[-1]["aerial_peer_robot_ids"] == [2]
+
+
+

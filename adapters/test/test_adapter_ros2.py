@@ -2133,7 +2133,8 @@ def test_hardware_default_fence_halves_the_v2_controller_speed(mod):
             REPO / "swarmdeck_ros/src/swarmdeck_nav/config/botman_nav2_params_v2.yaml"
         ).read_text()
     )
-    vx_max = params["controller_server"]["ros__parameters"]["FollowPath"]["vx_max"]
+    follow = params["controller_server"]["ros__parameters"]["FollowPath"]
+    vx_max = follow.get("vx_max", follow["desired_linear_vel"])
     bridge = _bridge(mod, {"actions": {"follow_path": "follow_path"}})
     assert "local_motion_fence" not in bridge.cfg
     fence = bridge_local_fence(bridge)
@@ -2229,3 +2230,71 @@ def test_splice_stale_result_after_many_replacements_is_ignored(
     )
     assert bridge.nav_status != "active"
     bridge.exploration.controller_finished.assert_called_once_with()
+
+
+def test_hardware_attitude_sample_prefers_6dof_odom_over_planar_tf(mod, monkeypatch):
+    """TiltGuard must read 6-DOF roll/pitch from raw odometry even when TF is planar."""
+    import math
+    import time
+
+    from adapters.test.test_local_motion_fence import set_ros_clock
+
+    bridge, _ = _local_hardware(mod, monkeypatch)
+    set_ros_clock(bridge.node, 100.0)
+    # Planar TF reports zero roll/pitch even on a slope.
+    flat_tf = SimpleNamespace(
+        transform=SimpleNamespace(
+            translation=SimpleNamespace(x=1.0, y=2.0, z=0.0),
+            rotation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+        )
+    )
+    bridge.tf_buffer.lookup_transform = MagicMock(return_value=flat_tf)
+
+    # Without odometry attitude yet, fallback uses TF.
+    sample_tf = bridge._attitude_sample()
+    assert sample_tf is not None
+    assert sample_tf.roll == pytest.approx(0.0, abs=1e-6)
+    assert sample_tf.pitch == pytest.approx(0.0, abs=1e-6)
+
+    # Fresh 6-DOF odometry carrying 20 deg pitch overrides planar TF.
+    pitch_rad = math.radians(20.0)
+    odom_msg = SimpleNamespace(
+        header=SimpleNamespace(
+            frame_id="r0/odom",
+            stamp=SimpleNamespace(sec=100, nanosec=0),
+        ),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=3.5, y=-1.2, z=0.4),
+                orientation=SimpleNamespace(
+                    x=0.0,
+                    y=math.sin(pitch_rad / 2.0),
+                    z=0.0,
+                    w=math.cos(pitch_rad / 2.0),
+                ),
+            )
+        ),
+        twist=SimpleNamespace(
+            twist=SimpleNamespace(
+                linear=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                angular=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+            )
+        ),
+    )
+    bridge._on_odom(odom_msg)
+    sample_odom = bridge._attitude_sample()
+    assert sample_odom is not None
+    assert sample_odom.x == pytest.approx(3.5)
+    assert sample_odom.y == pytest.approx(-1.2)
+    assert sample_odom.pitch == pytest.approx(pitch_rad, abs=1e-5)
+
+    # Once odometry attitude becomes stale, fallback returns to TF.
+    bridge._odom_attitude = SimpleNamespace(
+        value=bridge._odom_attitude.value,
+        stamp_s=bridge._odom_attitude.stamp_s,
+        measured_at=time.monotonic() - 10.0,
+    )
+    sample_stale = bridge._attitude_sample()
+    assert sample_stale is not None
+    assert sample_stale.x == pytest.approx(1.0)
+    assert sample_stale.pitch == pytest.approx(0.0, abs=1e-6)

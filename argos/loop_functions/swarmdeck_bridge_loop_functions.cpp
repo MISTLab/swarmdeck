@@ -57,6 +57,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <poll.h>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -203,6 +204,26 @@ void CSwarmdeckBridgeLoopFunctions::Init(TConfigurationNode& t_tree) {
       }
    }
 
+   m_vecPatrols.clear();
+   TConfigurationNodeIterator it("patrol");
+   for(it = it.begin(&t_tree); it != it.end(); ++it) {
+      std::string strId;
+      CVector3 cEnd;
+      Real fSpeed;
+      GetNodeAttribute(*it, "entity", strId);
+      GetNodeAttribute(*it, "end", cEnd);
+      GetNodeAttribute(*it, "speed", fSpeed);
+      auto& cEntity = dynamic_cast<CComposableEntity&>(GetSpace().GetEntity(strId));
+      auto& cBody = cEntity.GetComponent<CEmbodiedEntity>("body");
+      const CVector3& cStart = cBody.GetOriginAnchor().Position;
+      CVector3 cDelta = cEnd - cStart;
+      Real fLength = cDelta.Length();
+      if(fLength <= 0 || fSpeed <= 0 || !std::isfinite(fSpeed)) {
+         THROW_ARGOSEXCEPTION("Invalid patrol length or speed for " << strId);
+      }
+      m_vecPatrols.push_back({&cBody, cStart, cDelta, fSpeed / (fLength * m_unTicksPerSecond)});
+   }
+
    m_vecPrevPositions = m_vecInitialPositions;
    m_vecPrevOrientations = m_vecInitialOrientations;
    m_bHavePrevPose = false;
@@ -325,6 +346,19 @@ void CSwarmdeckBridgeLoopFunctions::PaceRealTime() {
    Real fWait = m_cPacer.Wait(fSimSeconds, m_fRealtimeFactor, fNow);
    if(fWait > 0.0) {
       std::this_thread::sleep_for(std::chrono::duration<Real>(fWait));
+   }
+}
+
+void CSwarmdeckBridgeLoopFunctions::PreStep() {
+   /* Advance in simulation time, independently of sensor exchanges. Reverse
+    * on contact rather than stepping through a robot or catching up later. */
+   for(auto& s : m_vecPatrols) {
+      Real fNext = std::clamp(s.Fraction + s.Step, Real(0), Real(1));
+      bool bMoved = s.Body->MoveTo(s.Start + s.Delta * fNext, s.Body->GetInitOriginOrientation());
+      if(bMoved) s.Fraction = fNext;
+      if(!bMoved || fNext == 0 || fNext == 1) {
+         s.Step = -s.Step;
+      }
    }
 }
 
@@ -712,6 +746,11 @@ void CSwarmdeckBridgeLoopFunctions::TeleportRobot(size_t un_index,
 void CSwarmdeckBridgeLoopFunctions::ResetAllRobots() {
    for(size_t i = 0; i < m_vecEmbodiedEntities.size(); ++i) {
       TeleportRobot(i, m_vecInitialPositions[i], m_vecInitialOrientations[i]);
+   }
+   for(auto& s : m_vecPatrols) {
+      s.Body->MoveTo(s.Start, s.Body->GetInitOriginOrientation());
+      s.Fraction = 0;
+      s.Step = std::abs(s.Step);
    }
 }
 

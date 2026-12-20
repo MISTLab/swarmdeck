@@ -1388,3 +1388,56 @@ def test_no_png_is_encoded_on_the_event_loop(fleet, monkeypatch):
     loop_thread, evicted = asyncio.run(request())
     assert evicted.body == after.body
     assert threads and loop_thread not in threads
+
+
+def test_raster_tiles_ignores_ceiling_above_origin():
+    from swarmdeck_server.api import raster_tiles
+
+    ceiling = np.array(
+        [[1.1, 1.1, 1.4], [1.1, 1.1, 1.4], [1.1, 1.1, 2.0], [1.1, 1.1, 2.0]],
+        dtype=np.float64,
+    )
+    wall = np.array(
+        [[2.1, 1.1, 0.0]] * 5 + [[2.1, 1.1, 0.5]] * 5,
+        dtype=np.float64,
+    )
+    points = np.vstack([ceiling, wall])
+    origins = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    spans = np.array([[0, len(points)]], dtype=np.int64)
+    item = raster_tiles.contribution(points, origins, spans)
+    grid = raster_tiles.ScopeGrid()
+    for tile, counts in item.tiles.items():
+        grid.write(tile, raster_tiles.classify(counts))
+    meta, cells, _ = grid.snapshot()
+    assert cell_at(meta, cells, 1.1, 1.1) != raster_tiles.OCCUPIED
+    assert cell_at(meta, cells, 2.1, 1.1) == raster_tiles.OCCUPIED
+
+
+def test_raster_tiles_clears_transient_obstacle_in_heavily_swept_cell():
+    from swarmdeck_server.api import raster_tiles
+
+    cell_idx = 0
+    z_floor = int(np.floor(0.0 / raster_tiles.ZBIN_M)) + raster_tiles.Z_OFFSET
+    z_obs = int(np.floor(0.5 / raster_tiles.ZBIN_M)) + raster_tiles.Z_OFFSET
+    keys = np.array(
+        [
+            cell_idx * raster_tiles.Z_RANGE + z_floor,
+            cell_idx * raster_tiles.Z_RANGE + z_obs,
+        ],
+        dtype=np.int64,
+    )
+    transient = raster_tiles.TileCounts(
+        keys=keys,
+        counts=np.array([10, 1], dtype=np.int64),
+        rays=np.array([cell_idx], dtype=np.int64),
+        ray_counts=np.array([10], dtype=np.int64),
+    )
+    assert raster_tiles.classify(transient)[0, 0] == raster_tiles.FREE
+
+    persistent = raster_tiles.TileCounts(
+        keys=keys,
+        counts=np.array([10, 6], dtype=np.int64),
+        rays=np.array([cell_idx], dtype=np.int64),
+        ray_counts=np.array([10], dtype=np.int64),
+    )
+    assert raster_tiles.classify(persistent)[0, 0] == raster_tiles.OCCUPIED

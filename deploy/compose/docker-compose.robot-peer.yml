@@ -14,12 +14,13 @@ services:
     environment:
       PYTHONPATH: /cslam_ws/src/swarmdeck_peer:/app
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_jazzy_humble_interop.xml
       ROS_DOMAIN_ID: "${SWARMDECK_PEER_DOMAIN_ID:-${ROS_DOMAIN_ID:?Set the robot-local ROS domain}}"
       SWARMDECK_SENSOR_DOMAIN_ID: "${ROS_DOMAIN_ID:?Set the robot-local ROS domain}"
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
       SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:?Set the ordered JSON fleet robot names}"
       SWARMDECK_PEER_INDEX: "${SWARMDECK_PEER_INDEX:?Set this robot's zero-based index}"
+      SWARMDECK_INTER_ROBOT_CLOSURES: "${SWARMDECK_INTER_ROBOT_CLOSURES:-false}"
       SWARMDECK_SENSOR_NAMESPACE: "${SWARMDECK_SENSOR_NAMESPACE:-}"
       SWARMDECK_CLOUD_TOPIC: "${SWARMDECK_CLOUD_TOPIC:?Set the sensor-frame cloud topic}"
       SWARMDECK_BASE_FRAME: "${SWARMDECK_BASE_FRAME:?Set the physical base frame}"
@@ -46,8 +47,12 @@ services:
       SWARMDECK_MISSION_GC_KEEP_RECENT: "${SWARMDECK_MISSION_GC_KEEP_RECENT:-3}"
       SWARMDECK_MISSION_GC_DRY_RUN: "${SWARMDECK_MISSION_GC_DRY_RUN:-false}"
       SWARMDECK_SIM_RESET_DIR: "${SWARMDECK_SIM_RESET_DIR:-/maps/reset}"
+      SWARMDECK_SELF_MASK_BOX: "${SWARMDECK_SELF_MASK_BOX:-}"
+      SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
+      SWARMDECK_CAPTURE_PROVENANCE_TOPIC: "${SWARMDECK_CAPTURE_PROVENANCE_TOPIC:-}"
     volumes:
       - ../../autonomy:/app/autonomy:ro
+      - ../../deploy/dds:/app/deploy/dds:ro
       - ../../swarmdeck_ros/src/swarmdeck_peer:/cslam_ws/src/swarmdeck_peer:ro
       - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py:/cslam_ws/install/swarmdeck_peer/lib/swarmdeck_peer/cslam_bridge.py:ro
       - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/colorize.py:/cslam_ws/install/swarmdeck_peer/lib/python3.12/site-packages/swarmdeck_peer/colorize.py:ro

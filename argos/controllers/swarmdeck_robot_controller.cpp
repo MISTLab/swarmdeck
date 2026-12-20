@@ -120,9 +120,13 @@ void CSwarmdeckRobotController::ControlStep() {
    Real fLeft_cm_s = fLeft_m_s * 100.0;
    Real fRight_cm_s = fRight_m_s * 100.0;
 
-   /* Clamp to max speed */
-   fLeft_cm_s = std::max(-m_fMaxSpeed, std::min(m_fMaxSpeed, fLeft_cm_s));
-   fRight_cm_s = std::max(-m_fMaxSpeed, std::min(m_fMaxSpeed, fRight_cm_s));
+   /* Proportionally desaturate so turning curvature is preserved at max speed */
+   const Real fPeak_cm_s = std::max(std::abs(fLeft_cm_s), std::abs(fRight_cm_s));
+   if(fPeak_cm_s > m_fMaxSpeed && fPeak_cm_s > 1e-6) {
+      const Real fScale = m_fMaxSpeed / fPeak_cm_s;
+      fLeft_cm_s *= fScale;
+      fRight_cm_s *= fScale;
+   }
 
    m_fLastLeftSpeed = fLeft_cm_s;
    m_fLastRightSpeed = fRight_cm_s;

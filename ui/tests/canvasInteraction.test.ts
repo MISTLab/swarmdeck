@@ -4,6 +4,7 @@ import {
   CanvasInteraction,
   pickRobot,
   qualifiedNavigateTargets,
+  ROTATE_GAIN,
   type CanvasInteractionHost,
   type ReviewedObjectHit
 } from '../src/lib/components/map2d/canvasInteraction.ts';
@@ -154,4 +155,42 @@ test('goal qualification needs navigation and a raster frame for a transformed r
     { placed: { x: 1, y: 2, yaw: 0 } }
   );
   assert.deepEqual(targets, ['plain', 'placed', 'unknown']);
+});
+
+test('right-drag rotates the 2D map about the canvas centre, stops following and never clicks', () => {
+  const { calls, interaction, viewport } = harness({
+    canvasCenter: () => ({ x: 400, y: 300 })
+  });
+  const beforeCenter = viewport.gridOf(400, 300);
+  interaction.pointerDown(1, { x: 200, y: 200 }, 2, false);
+  interaction.pointerMove(1, { x: 250, y: 200 }, origin);
+  interaction.pointerUp(1, { x: 250, y: 200 }, origin, false);
+  assert.deepEqual(calls, ['stop following']);
+  assert.ok(Math.abs(viewport.view.rotation - -50 * ROTATE_GAIN) < 1e-12);
+  const afterCenter = viewport.screenOf(beforeCenter.gx, beforeCenter.gy);
+  assert.ok(Math.abs(afterCenter.sx - 400) < 1e-9);
+  assert.ok(Math.abs(afterCenter.sy - 300) < 1e-9);
+});
+
+test('Alt+left-drag rotates the 2D map about the canvas centre', () => {
+  const { calls, interaction, viewport } = harness({
+    canvasCenter: () => ({ x: 300, y: 200 })
+  });
+  interaction.pointerDown(1, { x: 200, y: 200 }, 0, true);
+  interaction.pointerMove(1, { x: 160, y: 200 }, origin);
+  interaction.pointerUp(1, { x: 160, y: 200 }, origin, false);
+  assert.deepEqual(calls, ['stop following']);
+  assert.ok(Math.abs(viewport.view.rotation - 40 * ROTATE_GAIN) < 1e-12);
+});
+
+test('a right-click without dragging does not select a robot or send a goal', () => {
+  const normal = harness();
+  normal.interaction.pointerDown(1, { x: 10 + 100, y: 20 + 100 }, 2, false);
+  normal.interaction.pointerUp(1, { x: 10 + 100, y: 20 + 100 }, origin, false);
+  assert.deepEqual(normal.calls, []);
+
+  const goal = harness({ goalMode: true });
+  goal.interaction.pointerDown(1, { x: 60, y: 80 }, 2, false);
+  goal.interaction.pointerUp(1, { x: 60, y: 80 }, origin, false);
+  assert.deepEqual(goal.calls, []);
 });

@@ -134,8 +134,17 @@ export class CanvasViewport {
 
   /** Put raster cell `gx, gy` at the centre of a canvas this many CSS px across. */
   centreAt(gx: number, gy: number, cssWidth: number, cssHeight: number) {
-    this.view.tx = cssWidth / 2 - gx * this.view.scale;
-    this.view.ty = cssHeight / 2 - gy * this.view.scale;
+    const sx = gx * this.view.scale;
+    const sy = gy * this.view.scale;
+    if (!this.view.rotation) {
+      this.view.tx = cssWidth / 2 - sx;
+      this.view.ty = cssHeight / 2 - sy;
+      return;
+    }
+    const c = Math.cos(this.view.rotation);
+    const s = Math.sin(this.view.rotation);
+    this.view.tx = cssWidth / 2 - (sx * c - sy * s);
+    this.view.ty = cssHeight / 2 - (sx * s + sy * c);
   }
 
   /**

@@ -176,6 +176,17 @@ CAPTURE_PROVIDER_SPECS = {
         "fast_livo2.input_lidar.first_returns.v1",
         "fast_livo2.feats_undistort.registered.v1",
     ),
+    # Organized Ouster first-return scan with chassis mixed-pixel ("veil")
+    # filtering for low-speed ground platforms (<= 0.5 m/s vs 0.20 m planning
+    # voxels, <= 4.5 cm within-scan motion).
+    "ouster_filtered": CaptureProviderSpec(
+        "ouster_filtered",
+        CaptureClock.ROS_TIME,
+        ResetSemantics.NEW_MISSION,
+        CovarianceProvenance.UNKNOWN,
+        DeskewStatus.NOT_REQUIRED,
+        "ouster.os0_64.veil_filtered.first_returns.v1",
+    ),
 }
 
 

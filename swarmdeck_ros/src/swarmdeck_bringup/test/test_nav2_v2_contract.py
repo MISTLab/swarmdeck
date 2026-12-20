@@ -25,8 +25,8 @@ SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 
 # (params, (vx max, vx min, yaw rate max)).
 V2_PARAMS = {
-    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (1.5, -1.5, 1.2)),
-    "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (0.4, -0.2, 0.45)),
+    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (1.5, -1.5, 0.85)),
+    "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (1.5, -1.5, 0.85)),
 }
 
 # nav2_costmap_2d cost values.
@@ -109,7 +109,7 @@ def test_v2_controller_contract(target):
         assert follow["allow_reversing"] is False
         assert follow["use_rotate_to_heading"] is True
         turn_rate = follow["rotate_to_heading_angular_vel"]
-        assert turn_rate == 0.6
+        assert turn_rate == wz_max
         # FollowPath turns on the spot until the path is nearly ahead, and
         # never turns faster than that rate while driving (RPP 1.3.12:
         # angular = linear * curvature; inside min_radius linear scales by
@@ -142,24 +142,33 @@ def test_v2_controller_contract(target):
         assert follow["use_collision_detection"] is False
         # Slows near obstacles, so its speed-scaled lookahead shortens there.
         assert follow["use_cost_regulated_linear_velocity_scaling"] is True
-    else:  # Humble supports body-yaw scoring in PathAlign, not PathAngle.
-        assert controller["controller_plugins"] == ["FollowPath"]
-        assert plugin == "nav2_mppi_controller::MPPIController"
-        assert follow["motion_model"] == "DiffDrive"
-        assert (follow["vx_max"], follow["vx_min"], follow["wz_max"]) == (
-            vx_max,
-            vx_min,
-            wz_max,
+    else:  # Hardware uses Humble Regulated Pure Pursuit for deterministic turns and reverse.
+        assert controller["controller_plugins"] == ["FollowPath", "FollowReversePath"]
+        assert plugin == (
+            "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
         )
-        assert follow["vy_max"] == 0.0
-        # Reverse segments of a path are driven as reverse, not turned around.
-        assert follow["enforce_path_inversion"] is True
-        assert "mode" not in follow["PathAngleCritic"]
-        assert follow["PathAlignCritic"]["use_path_orientations"] is True
-        assert follow["PathAngleCritic"]["forward_preference"] is False
-        assert follow["vx_min"] < 0  # Explicit certified reverse remains possible.
-        assert "CostCritic" in follow["critics"]
-        assert follow["CostCritic"]["consider_footprint"] is True
+        assert follow["desired_linear_vel"] == vx_max == -vx_min
+        assert follow["allow_reversing"] is False
+        assert follow["use_rotate_to_heading"] is True
+        assert follow["rotate_to_heading_angular_vel"] == wz_max
+        assert follow["rotate_to_heading_min_angle"] <= math.radians(15.0)
+        assert (
+            follow["desired_linear_vel"] / follow["regulated_linear_scaling_min_radius"]
+            <= wz_max + 1e-9
+        )
+        assert follow["use_collision_detection"] is False
+        assert follow["use_cost_regulated_linear_velocity_scaling"] is True
+        reverse = controller["FollowReversePath"]
+        assert reverse["allow_reversing"] is True
+        assert reverse["use_rotate_to_heading"] is False
+        direction = {"allow_reversing", "use_rotate_to_heading"}
+        assert {k: v for k, v in reverse.items() if k not in direction} == {
+            k: v
+            for k, v in follow.items()
+            if k
+            not in direction
+            | {"rotate_to_heading_angular_vel", "rotate_to_heading_min_angle"}
+        }
     # The smoother after the controller never clips its envelope.
     smoother = document["velocity_smoother"]["ros__parameters"]
     assert smoother["max_velocity"][0] >= vx_max
@@ -167,21 +176,16 @@ def test_v2_controller_contract(target):
     assert smoother["max_velocity"][2] >= wz_max
 
 
-def test_path_alignment_can_activate_with_local_planner_sampling():
-    follow = _document(V2_PARAMS["hardware"][0])["controller_server"][
+def test_hardware_rpp_lookahead_and_tolerance_bounds():
+    controller = _document(V2_PARAMS["hardware"][0])["controller_server"][
         "ros__parameters"
-    ]["FollowPath"]
-    # MGG appendDrivingSegment emits at most 0.25 m between poses. MPPI
-    # 1.3.x trims at prune_distance and skips PathAlign entirely until the
-    # furthest sampled rollout reaches offset_from_furthest path points.
-    # Leave half the retained horizon to score alignment, rather than using
-    # the dense-global-plan default (20 points), which never activates here.
-    max_pose_spacing_m = 0.25
-    alignment_distance = (
-        follow["PathAlignCritic"]["offset_from_furthest"] * max_pose_spacing_m
-    )
-    assert follow["PathAlignCritic"]["enabled"] is True
-    assert 0 < alignment_distance <= follow["prune_distance"] / 2
+    ]
+    follow = controller["FollowPath"]
+    goal_tol = controller["goal_checker"]["xy_goal_tolerance"]
+    prog_rad = controller["progress_checker"]["required_movement_radius"]
+    assert 0.0 < prog_rad < goal_tol <= 0.25
+    assert 0.0 < follow["min_lookahead_dist"] <= follow["lookahead_dist"]
+    assert follow["lookahead_dist"] <= follow["max_lookahead_dist"]
 
 
 @pytest.mark.parametrize("target", V2_PARAMS)
