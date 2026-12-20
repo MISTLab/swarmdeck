@@ -54,7 +54,7 @@ import numpy as np
 import rclpy
 import websockets
 from geometry_msgs.msg import Point, Pose, PoseStamped, Quaternion, Twist
-from nav_msgs.msg import Odometry, Path as NavPath
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -98,6 +98,13 @@ from adapters.runtime import (
     load_yaml_profile,
     stamp_seconds,
     yaw_of,
+)
+from adapters.cbf_avoidance import (
+    GroundCbfConfig,
+    GroundCbfFilter,
+    StaticGridBarrier,
+    apply_ground_cbf,
+    body_twist_to_world_velocity,
 )
 from adapters.local_motion_fence import (
     POSE_STALE_S,
@@ -378,6 +385,31 @@ class HardwareBridge(
             node.create_subscription(
                 Twist, topics["nav_cmd_vel"], self._on_nav_cmd_vel, 10
             )
+        # Phase 3: reciprocal shifted-point CBF-QP multi-robot collision avoidance
+        # matching simulation (uses C-SLAM component-frame peer kinematics when
+        # maps merge, plus MGG's local traversability grid for static walls).
+        self.cbf_radius_m = max(0.35, float(cfg.get("footprint_radius") or 0.48))
+        self._world_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._last_cbf_result = None
+        fence_cfg = cfg.get("local_motion_fence") or {}
+        self._ground_cbf: GroundCbfFilter | None = GroundCbfFilter(
+            GroundCbfConfig(
+                ego_radius_m=self.cbf_radius_m,
+                max_linear_mps=float(fence_cfg.get("max_speed_mps", 1.5)),
+                max_angular_radps=0.9,
+            )
+        )
+        self._cbf_static_grid: StaticGridBarrier | None = StaticGridBarrier()
+        node.create_subscription(
+            OccupancyGrid,
+            f"/{self.id}/mgg/local_planner/traversability",
+            self._on_traversability_grid,
+            QoSProfile(
+                depth=1,
+                reliability=QoSReliabilityPolicy.RELIABLE,
+                durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
 
         self.pub_cmd = (
             node.create_publisher(Twist, topics["cmd_vel"], 10)
@@ -1459,19 +1491,55 @@ class HardwareBridge(
                     pass
             self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
 
+    def _on_traversability_grid(self, msg: OccupancyGrid) -> None:
+        grid = getattr(self, "_cbf_static_grid", None)
+        if grid is None:
+            return
+        info = msg.info
+        grid.update(
+            msg.data,
+            int(info.width),
+            int(info.height),
+            float(info.resolution),
+            float(info.origin.position.x),
+            float(info.origin.position.y),
+            frame_id=getattr(msg.header, "frame_id", ""),
+            stamp_s=time.monotonic(),
+        )
+
+    def linear_velocity(self) -> tuple[float, float, float]:
+        """Current odometry-frame linear velocity (vx, vy, vz) in m/s."""
+        return getattr(self, "_world_velocity", (0.0, 0.0, 0.0))
+
+    def is_cooperative_autonomy(self) -> bool:
+        """True while autonomously executing a route (shares 50/50 CBF responsibility)."""
+        return bool(
+            getattr(self, "_nav_execution_enabled", False)
+            and getattr(self, "nav_status", None) == "active"
+        )
+
     def _on_nav_cmd_vel(self, msg) -> None:
-        """Relay Nav2's smoothed command, capped by the local motion fence."""
+        """Relay Nav2's smoothed command through reciprocal CBF-QP and the local motion fence."""
         if not self._nav_execution_enabled:
             return
         with goal_lock_if_free(self) as held:
             if not held or not self._nav_execution_enabled:
                 return
-            super()._on_nav_cmd_vel(local_fence_command(self, msg))
+            filtered = apply_ground_cbf(self, msg, time.monotonic())
+            super()._on_nav_cmd_vel(local_fence_command(self, filtered))
 
     def _on_odom(self, msg) -> None:
         super()._on_odom(msg)
         # Where, how fast and when it was measured, for the local motion fence.
         p = msg.pose.pose.position
+        try:
+            yaw = yaw_of(msg.pose.pose.orientation)
+            lin = msg.twist.twist.linear
+            self._world_velocity = body_twist_to_world_velocity(
+                yaw, float(lin.x), float(lin.y), float(lin.z)
+            )
+        except Exception:
+            pass
         stamp = stamp_seconds(getattr(msg, "header", None))
         ros_now = ros_clock_seconds(self.node)
         mono_now = time.monotonic()
@@ -2087,7 +2155,10 @@ class HardwareBridge(
         blinds TiltGuard), falling back to TF map -> base_frame.
         """
         odom_att = getattr(self, "_odom_attitude", None)
-        if odom_att is not None and (time.monotonic() - odom_att.measured_at) <= POSE_STALE_S:
+        if (
+            odom_att is not None
+            and (time.monotonic() - odom_att.measured_at) <= POSE_STALE_S
+        ):
             x, y, roll, pitch = odom_att.value
             return AttitudeSample(x, y, roll, pitch)
         try:

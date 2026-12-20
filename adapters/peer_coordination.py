@@ -14,6 +14,7 @@ from autonomy.coordination import (
     Intention,
     LeaseArbiter,
 )
+from adapters.cbf_avoidance import PeerKinematics
 from adapters.mapping_authority import (
     accepts_authority_update,
     authority_for_frame,
@@ -147,21 +148,37 @@ class PeerCoordinator:
         self.authority_subscription = shared_subscription(
             bridge.node, String, f"/{bridge.id}/map_authority", self.on_authority, 5
         )
-        # Peer poses serve the separation monitor, tilt retreat and landing safety.
+        # Peer poses serve the separation monitor, CBF-QP, tilt retreat and landing safety.
         self.peer_positions = {}
         # Each peer's base_link height in the deployment frame, lifted by
         # its start pose's z (deployment_transform has none), when reported.
         self.peer_heights = {}
+        # Full kinematics stored in the received frame (deployment or component):
+        # robot_id -> dict(x, y, z, vx, vy, vz, yaw, radius_m, is_aerial,
+        #                  cooperative, seen, frame, component_id)
+        self.peer_kinematics_raw = {}
+        self.peer_component_positions = {}
         self.deployment_z = deployment_z(config.get("deployment_start_pose"))
         self.peer_pose_at = 0.0
-        self.peer_pose_publisher = self.peer_pose_subscription = None
-        if self.deployment_from_map is not None:
-            self.peer_pose_publisher = transport.create_publisher(
-                String, "peer_poses", 20
-            )
-            self.peer_pose_subscription = transport.create_subscription(
-                String, "peer_poses", self.receive_peer_pose, 20
-            )
+        # Always subscribe/publish peer_poses: uses deployment frame when a
+        # surveyed deployment_start_pose exists (sim), else shared C-SLAM
+        # component frame once map authority is available (real hardware).
+        self.peer_pose_publisher = transport.create_publisher(String, "peer_poses", 20)
+        self.peer_pose_subscription = transport.create_subscription(
+            String, "peer_poses", self.receive_peer_pose, 20
+        )
+        # Local-odom-frame 3D peer kinematics stream (10 Hz JSON) for
+        # out-of-process motion followers such as drone_path_follower.py.
+        self.peer_kinematics_publisher = bridge.node.create_publisher(
+            String, f"/{bridge.id}/mgg/peer_kinematics", 10
+        )
+        # Keep peer kinematics streaming at 10 Hz regardless of exploration timer cadence.
+        create_timer = getattr(bridge.node, "create_timer", None)
+        self._peer_kinematics_timer = (
+            create_timer(0.1, self._kinematics_timer_tick)
+            if callable(create_timer)
+            else None
+        )
 
     def publish(self, intention):
         if intention is not None:
@@ -398,7 +415,7 @@ class PeerCoordinator:
 
     def receive_peer_pose(self, msg):
         try:
-            if len(msg.data) > 512:
+            if len(msg.data) > 1024:
                 return
             value = json.loads(msg.data)
             robot, x, y = str(value["robot_id"]), float(value["x"]), float(value["y"])
@@ -410,20 +427,113 @@ class PeerCoordinator:
                 or not (math.isfinite(x) and math.isfinite(y))
             ):
                 return
-            self.peer_positions[robot] = (x, y, self.clock())
-            z = value.get("z")
-            if isinstance(z, (int, float)) and math.isfinite(z):
-                self.peer_heights[robot] = float(z)
+            now = self.clock()
+            frame_kind = str(value.get("frame") or "deployment")
+            comp_id = value.get("component_id")
+            z_raw = value.get("z")
+            z_val = (
+                float(z_raw)
+                if isinstance(z_raw, (int, float)) and math.isfinite(z_raw)
+                else None
+            )
+            if frame_kind == "component":
+                if not comp_id or comp_id != self.raw_authority.get("component_id"):
+                    return
+                if not hasattr(self, "peer_component_positions"):
+                    self.peer_component_positions = {}
+                self.peer_component_positions[robot] = (
+                    x,
+                    y,
+                    0.0 if z_val is None else z_val,
+                    now,
+                    str(comp_id),
+                )
             else:
-                self.peer_heights.pop(robot, None)
+                self.peer_positions[robot] = (x, y, now)
+                if z_val is not None:
+                    self.peer_heights[robot] = z_val
+                else:
+                    self.peer_heights.pop(robot, None)
+
+            if not hasattr(self, "peer_kinematics_raw"):
+                self.peer_kinematics_raw = {}
+            prev = self.peer_kinematics_raw.get(robot)
+
+            def _opt_float(key, default=0.0):
+                v = value.get(key)
+                if isinstance(v, (int, float)) and math.isfinite(v):
+                    return float(v)
+                return default
+
+            has_vel = (
+                isinstance(value.get("vx"), (int, float))
+                and isinstance(value.get("vy"), (int, float))
+                and math.isfinite(value["vx"])
+                and math.isfinite(value["vy"])
+            )
+            if has_vel:
+                vx = float(value["vx"])
+                vy = float(value["vy"])
+                vz = _opt_float("vz", 0.0)
+            elif (
+                prev is not None
+                and prev.get("frame") == frame_kind
+                and 0.05 <= (now - prev["seen"]) <= 1.0
+            ):
+                dt = now - prev["seen"]
+                vx = (x - prev["x"]) / dt
+                vy = (y - prev["y"]) / dt
+                vz = (
+                    ((z_val - prev["z"]) / dt)
+                    if (z_val is not None and prev.get("z") is not None)
+                    else 0.0
+                )
+            else:
+                vx, vy, vz = 0.0, 0.0, 0.0
+
+            radius = _opt_float("radius", 0.48)
+            if radius <= 0.05 or radius > 3.0:
+                radius = 0.48
+            self.peer_kinematics_raw[robot] = {
+                "x": x,
+                "y": y,
+                "z": z_val,
+                "vx": vx,
+                "vy": vy,
+                "vz": vz,
+                "yaw": _opt_float("yaw", 0.0),
+                "radius_m": radius,
+                "is_aerial": bool(value.get("is_aerial", False)),
+                "cooperative": bool(value.get("cooperative", False)),
+                "seen": now,
+                "frame": frame_kind,
+                "component_id": str(comp_id) if comp_id else "",
+            }
         except (ValueError, KeyError, TypeError):
             return
+
+    def _component_from_map(self):
+        raw = getattr(self, "raw_authority", None)
+        if not raw or self.clock() - getattr(self, "received_at", 0.0) > 3.0:
+            return None, None
+        mat = raw.get("T_component_navigation")
+        comp = raw.get("component_id")
+        if mat is None or not comp:
+            return None, None
+        try:
+            arr = np.asarray(mat, dtype=float)
+            if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
+                return None, None
+            return arr, str(comp)
+        except (TypeError, ValueError):
+            return None, None
 
     def peer_positions_in_map(self):
         """Fresh peer positions in this robot's ``map_pose`` frame, as (x, y).
 
         The tilt retreat (adapters/tilt_retreat.py) stops for a peer near its
-        track. Empty without a surveyed deployment transform.
+        track. Empty without a surveyed deployment transform or shared C-SLAM
+        component.
         """
         return [(x, y) for x, y, _seen in self.peer_poses_in_map().values()]
 
@@ -432,72 +542,305 @@ class PeerCoordinator:
 
         Each value is (x, y, received_at) on this coordinator's monotonic
         clock; the peer separation monitor (adapters/peer_separation.py)
-        stops a route for them. Empty without a surveyed deployment transform.
+        stops a route for them. Uses the surveyed deployment transform when
+        present, otherwise falls back to the shared C-SLAM component frame.
         """
-        if self.deployment_from_map is None:
-            return {}
-        map_from_deployment = np.linalg.inv(self.deployment_from_map)
+        now = self.clock()
         peers = {}
-        for robot, (x, y, seen) in list(self.peer_positions.items()):
-            if self.clock() - seen > 3.0:
+        if self.deployment_from_map is not None:
+            map_from_deployment = np.linalg.inv(self.deployment_from_map)
+            for robot, (x, y, seen) in list(self.peer_positions.items()):
+                if now - seen > 3.0:
+                    continue
+                here = map_from_deployment @ np.array([x, y, 0.0, 1.0])
+                peers[robot] = (float(here[0]), float(here[1]), float(seen))
+            return peers
+
+        comp_positions = getattr(self, "peer_component_positions", None)
+        if not comp_positions:
+            return peers
+        t_comp_map, my_comp = self._component_from_map()
+        if t_comp_map is None:
+            return peers
+        map_from_comp = np.linalg.inv(t_comp_map)
+        for robot, (x, y, z, seen, comp_id) in list(comp_positions.items()):
+            if now - seen > 3.0 or comp_id != my_comp:
                 continue
-            here = map_from_deployment @ np.array([x, y, 0.0, 1.0])
+            here = map_from_comp @ np.array([x, y, z, 1.0])
             peers[robot] = (float(here[0]), float(here[1]), float(seen))
         return peers
 
+    def peer_kinematics_in_map(self) -> dict[str, PeerKinematics]:
+        """Fresh 3D peer kinematics in ego's ``map_pose``/``odom`` frame.
+
+        Positions are forward-propagated by ``clamp(now - seen, 0, 0.5 s)``
+        using each peer's transformed velocity vector for zero-lag CBF-QP.
+        """
+        now = self.clock()
+        raw_map = getattr(self, "peer_kinematics_raw", None)
+        result: dict[str, PeerKinematics] = {}
+
+        map_from_dep = (
+            np.linalg.inv(self.deployment_from_map)
+            if self.deployment_from_map is not None
+            else None
+        )
+        t_comp_map, my_comp = self._component_from_map()
+        map_from_comp = np.linalg.inv(t_comp_map) if t_comp_map is not None else None
+        dep_z = float(getattr(self, "deployment_z", 0.0))
+
+        if raw_map:
+            for robot, item in list(raw_map.items()):
+                age = now - float(item["seen"])
+                if age > 3.0 or age < -0.5:
+                    continue
+                frame_kind = item.get("frame", "deployment")
+                if frame_kind == "deployment":
+                    if map_from_dep is None:
+                        continue
+                    tf_mat = map_from_dep
+                    z_src = 0.0 if item["z"] is None else float(item["z"]) - dep_z
+                    p_local = tf_mat @ np.array([item["x"], item["y"], 0.0, 1.0])
+                    z_local = z_src
+                elif frame_kind == "component":
+                    if map_from_comp is None or item.get("component_id") != my_comp:
+                        continue
+                    tf_mat = map_from_comp
+                    z_src = 0.0 if item["z"] is None else float(item["z"])
+                    p_local = tf_mat @ np.array([item["x"], item["y"], z_src, 1.0])
+                    z_local = float(p_local[2])
+                else:
+                    continue
+                rot = tf_mat[:3, :3]
+                v_local = rot @ np.array(
+                    [item["vx"], item["vy"], item["vz"]], dtype=float
+                )
+                yaw_off = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+                yaw_local = math.atan2(
+                    math.sin(float(item["yaw"]) + yaw_off),
+                    math.cos(float(item["yaw"]) + yaw_off),
+                )
+                lead = max(0.0, min(0.5, age))
+                result[robot] = PeerKinematics(
+                    robot_id=robot,
+                    x=float(p_local[0]) + float(v_local[0]) * lead,
+                    y=float(p_local[1]) + float(v_local[1]) * lead,
+                    z=z_local + float(v_local[2]) * lead,
+                    vx=float(v_local[0]),
+                    vy=float(v_local[1]),
+                    vz=float(v_local[2]),
+                    yaw=yaw_local,
+                    radius_m=float(item["radius_m"]),
+                    is_aerial=bool(item["is_aerial"]),
+                    cooperative=bool(item["cooperative"]),
+                    stamp_s=float(item["seen"]),
+                )
+        else:
+            # Fallback if a unit test directly populated coordinator.peer_positions.
+            heights = getattr(self, "peer_heights", {})
+            for robot, (x, y, seen) in self.peer_poses_in_map().items():
+                z_val = heights.get(robot)
+                result[robot] = PeerKinematics(
+                    robot_id=robot,
+                    x=x,
+                    y=y,
+                    z=(float(z_val) - dep_z) if z_val is not None else 0.0,
+                    stamp_s=seen,
+                )
+        return result
+
+    def _ego_kinematics_metadata(self, pose):
+        """Return ``(vx, vy, vz, yaw, radius_m, is_aerial, cooperative)`` in ego map frame."""
+        yaw = float(pose.get("yaw", 0.0)) if isinstance(pose, dict) else 0.0
+        if not math.isfinite(yaw):
+            yaw = 0.0
+        vx = vy = vz = 0.0
+        vel_fn = getattr(self.bridge, "linear_velocity", None)
+        if callable(vel_fn):
+            try:
+                vel = vel_fn()
+                if vel is not None and len(vel) >= 2:
+                    vx, vy = float(vel[0]), float(vel[1])
+                    vz = float(vel[2]) if len(vel) >= 3 else 0.0
+            except Exception:
+                vx = vy = vz = 0.0
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+            vx = vy = vz = 0.0
+
+        radius = getattr(self.bridge, "cbf_radius_m", None)
+        if not (
+            isinstance(radius, (int, float)) and math.isfinite(radius) and radius > 0.05
+        ):
+            cfg_r = (getattr(self.bridge, "cfg", None) or {}).get("footprint_radius")
+            if (
+                isinstance(cfg_r, (int, float))
+                and math.isfinite(cfg_r)
+                and cfg_r > 0.05
+            ):
+                radius = float(cfg_r)
+            else:
+                radius = 0.48
+        else:
+            radius = float(radius)
+
+        rtype = str(
+            getattr(self.bridge, "robot_type", None)
+            or (getattr(self.bridge, "cfg", None) or {}).get("robot_type")
+            or ""
+        ).lower()
+        is_aerial = bool(getattr(self.bridge, "is_aerial", False)) or (
+            rtype in {"drone", "quadrotor", "uav", "aerial"}
+        )
+        coop_fn = getattr(self.bridge, "is_cooperative_autonomy", None)
+        if callable(coop_fn):
+            cooperative = bool(coop_fn())
+        else:
+            cooperative = getattr(self.bridge, "nav_status", None) == "active"
+        return vx, vy, vz, yaw, radius, is_aerial, cooperative
+
     def publish_peer_pose(self):
-        """Broadcast this robot's position for the fleet's safety consumers."""
+        """Broadcast this robot's position & velocity for the fleet's safety consumers."""
         self.peer_pose_at = self.clock()
-        if self.peer_pose_publisher is None or not self.authority:
+        if self.peer_pose_publisher is None or not self.raw_authority:
             return
         fresh = self.clock() - self.received_at <= 3.0
         pose = getattr(self.bridge, "map_pose", None)
         try:
             pose = pose() if callable(pose) else None
-            if fresh and pose is not None:
-                here = self.deployment_from_map @ np.array(
-                    [float(pose["x"]), float(pose["y"]), 0.0, 1.0]
+            if not (fresh and pose is not None):
+                return
+            vx, vy, vz, yaw, radius, is_aerial, cooperative = (
+                self._ego_kinematics_metadata(pose)
+            )
+            z_raw = pose.get("z")
+            has_z = isinstance(z_raw, (int, float)) and math.isfinite(z_raw)
+            z_local = float(z_raw) if has_z else 0.0
+
+            if self.deployment_from_map is not None:
+                tf_mat = self.deployment_from_map
+                here = tf_mat @ np.array([float(pose["x"]), float(pose["y"]), 0.0, 1.0])
+                if not np.all(np.isfinite(here)):
+                    return
+                rot = tf_mat[:3, :3]
+                v_pub = rot @ np.array([vx, vy, vz], dtype=float)
+                yaw_off = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+                report = {
+                    "robot_id": self.bridge.id,
+                    "session_id": self.raw_authority["mission_id"],
+                    "frame": "deployment",
+                    "x": round(float(here[0]), 4),
+                    "y": round(float(here[1]), 4),
+                    "vx": round(float(v_pub[0]), 3),
+                    "vy": round(float(v_pub[1]), 3),
+                    "vz": round(float(v_pub[2]), 3),
+                    "yaw": round(
+                        math.atan2(math.sin(yaw + yaw_off), math.cos(yaw + yaw_off)), 4
+                    ),
+                    "radius": round(radius, 3),
+                    "is_aerial": is_aerial,
+                    "cooperative": cooperative,
+                }
+                if has_z:
+                    report["z"] = round(z_local + self.deployment_z, 4)
+            else:
+                t_comp_map, comp_id = self._component_from_map()
+                if t_comp_map is None:
+                    return
+                here = t_comp_map @ np.array(
+                    [float(pose["x"]), float(pose["y"]), z_local, 1.0]
                 )
-                if np.all(np.isfinite(here)):
-                    report = {
-                        "robot_id": self.bridge.id,
-                        "session_id": self.raw_authority["mission_id"],
-                        "x": float(here[0]),
-                        "y": float(here[1]),
-                    }
-                    z = pose.get("z")
-                    if isinstance(z, (int, float)) and math.isfinite(z):
-                        report["z"] = float(z) + self.deployment_z
-                    self.peer_pose_publisher.publish(
-                        self.msg_type(data=json.dumps(report))
-                    )
+                if not np.all(np.isfinite(here)):
+                    return
+                rot = t_comp_map[:3, :3]
+                v_pub = rot @ np.array([vx, vy, vz], dtype=float)
+                yaw_off = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+                report = {
+                    "robot_id": self.bridge.id,
+                    "session_id": self.raw_authority["mission_id"],
+                    "frame": "component",
+                    "component_id": comp_id,
+                    "x": round(float(here[0]), 4),
+                    "y": round(float(here[1]), 4),
+                    "z": round(float(here[2]), 4),
+                    "vx": round(float(v_pub[0]), 3),
+                    "vy": round(float(v_pub[1]), 3),
+                    "vz": round(float(v_pub[2]), 3),
+                    "yaw": round(
+                        math.atan2(math.sin(yaw + yaw_off), math.cos(yaw + yaw_off)), 4
+                    ),
+                    "radius": round(radius, 3),
+                    "is_aerial": is_aerial,
+                    "cooperative": cooperative,
+                }
+            self.peer_pose_publisher.publish(
+                self.msg_type(data=json.dumps(report, separators=(",", ":")))
+            )
         except (KeyError, TypeError, ValueError):
             pass
 
     def publish_peer_positions(self):
-        """The other robots' fresh positions, base height included, in this
-        robot's odometry frame (its MGG frame), for MGG's local map. A peer
-        with no reported height is left out."""
+        """Publish other robots' fresh positions for MGG's local map AND local 3D
+        kinematics for out-of-process CBF-QP followers (e.g. drone_path_follower)."""
         message = self.exclusions_type()
         message.header.frame_id = f"{self.bridge.id}/odom"
-        for robot, (x, y, _seen) in self.peer_poses_in_map().items():
-            z = self.peer_heights.get(robot)
-            if z is None:
-                continue
-            pose = self.pose_type()
-            pose.position.x, pose.position.y = x, y
-            pose.position.z = z - self.deployment_z
-            pose.orientation.w = 1.0
-            message.poses.append(pose)
+        kin_peers = self.peer_kinematics_in_map()
+        if kin_peers:
+            for peer in kin_peers.values():
+                pose = self.pose_type()
+                pose.position.x, pose.position.y, pose.position.z = (
+                    peer.x,
+                    peer.y,
+                    peer.z,
+                )
+                pose.orientation.w = 1.0
+                message.poses.append(pose)
+        else:
+            for robot, (x, y, _seen) in self.peer_poses_in_map().items():
+                z = self.peer_heights.get(robot)
+                if z is None:
+                    continue
+                pose = self.pose_type()
+                pose.position.x, pose.position.y = x, y
+                pose.position.z = z - self.deployment_z
+                pose.orientation.w = 1.0
+                message.poses.append(pose)
         self.peer_positions_publisher.publish(message)
+
+        kin_pub = getattr(self, "peer_kinematics_publisher", None)
+        if kin_pub is not None:
+            payload = {
+                "frame_id": self.frame,
+                "peers": [
+                    {
+                        "robot_id": p.robot_id,
+                        "x": round(p.x, 4),
+                        "y": round(p.y, 4),
+                        "z": round(p.z, 4),
+                        "vx": round(p.vx, 3),
+                        "vy": round(p.vy, 3),
+                        "vz": round(p.vz, 3),
+                        "yaw": round(p.yaw, 4),
+                        "radius": round(p.radius_m, 3),
+                        "is_aerial": p.is_aerial,
+                        "cooperative": p.cooperative,
+                    }
+                    for p in kin_peers.values()
+                ],
+            }
+            kin_pub.publish(
+                self.msg_type(data=json.dumps(payload, separators=(",", ":")))
+            )
+
+    def _kinematics_timer_tick(self):
+        if self.clock() - self.peer_pose_at >= 0.095:
+            self.publish_peer_pose()
+            self.publish_peer_positions()
 
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:
             self.report_progress()
-        # The exploration timer runs every 0.2 s. A 0.5 s period rounds
-        # up to 0.6 s before transport jitter, exhausting the safety
-        # monitor's 0.6 s freshness window even for a parked peer.
-        if self.clock() - self.peer_pose_at >= 0.2:
+        # 10 Hz peer kinematics stream for reciprocal CBF-QP and local map ghost clearing.
+        if self.clock() - self.peer_pose_at >= 0.1:
             self.publish_peer_pose()
             self.publish_peer_positions()
         if self.clock() - self.exclusions_at >= 0.5:

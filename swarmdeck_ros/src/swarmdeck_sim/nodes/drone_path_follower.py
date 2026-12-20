@@ -19,13 +19,26 @@ The setpoint relay forwards the command as sent (drone_setpoint.py).
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+from pathlib import Path
 import sys
 import threading
 import time
 
 import numpy as np
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[4])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters.cbf_avoidance import (  # noqa: E402
+    AerialCbfConfig,
+    AerialCbfFilter,
+    PeerKinematics,
+    StaticPointCloudBarrier3D,
+)
 
 
 class PathFollower:
@@ -197,6 +210,8 @@ class MPCPathFollower:
         z_kp: float = 5.0,
         z_kd: float = 6.0,
         mass_kg: float = 0.812,
+        cbf_filter: AerialCbfFilter | None = None,
+        robot_id: str = "",
     ) -> None:
         self.cruise = float(cruise_mps)
         self.accel = float(accel_mps2)
@@ -269,6 +284,9 @@ class MPCPathFollower:
         self.last_velocity = (0.0, 0.0, 0.0)
         self.last_acceleration = (0.0, 0.0, 0.0)
         self.last_yaw_dot = 0.0
+        self.cbf: AerialCbfFilter | None = cbf_filter
+        self.robot_id = str(robot_id or "")
+        self.last_cbf_active: bool = False
 
         self._prev_pose: np.ndarray | None = None
         self._v_est = np.zeros(3, dtype=float)
@@ -457,7 +475,15 @@ class MPCPathFollower:
             t_k = t_next
         return acc
 
-    def step(self, pose, dt: float, velocity=None):
+    def step(
+        self,
+        pose,
+        dt: float,
+        velocity=None,
+        *,
+        peers=(),
+        static_obstacles=(),
+    ):
         """Solve one receding-horizon MPC tick: returns (setpoint, yaw, arrived)."""
         p0 = np.array(pose, dtype=float)
         if velocity is not None:
@@ -538,6 +564,35 @@ class MPCPathFollower:
             scale = self.cruise / v_xy
             v_next[0] *= scale
             v_next[1] *= scale
+
+        # Phase 3: Full 3D reciprocal CBF-QP multi-robot collision avoidance.
+        self.last_cbf_active = False
+        if self.cbf is not None and peers:
+            cbf_res = self.cbf.filter(
+                p0,
+                v0,
+                v_next,
+                peers,
+                static_obstacles,
+                dt_s=dt_step,
+                max_speed_xy_mps=self.cruise,
+                max_speed_z_mps=min(1.5, self.cruise),
+            )
+            if cbf_res.active:
+                self.last_cbf_active = True
+                self._stall_s = 0.0
+                v_next = np.array(cbf_res.velocity, dtype=float)
+                a_raw = (v_next - v0) / dt_step
+                a_xy_norm = math.hypot(a_raw[0], a_raw[1])
+                if a_xy_norm > self.a_max_xy:
+                    s_a = self.a_max_xy / a_xy_norm
+                    a_raw[0] *= s_a
+                    a_raw[1] *= s_a
+                a_raw[2] = float(np.clip(a_raw[2], -self.a_max_z, self.a_max_z))
+                a0 = a_raw
+                self._a_prev = a0.copy()
+                p_next = p0 + dt_step * v0 + 0.5 * dt_step * dt_step * a0
+
         self.speed = float(np.linalg.norm(v_next))
 
         # Exact inverse-dynamics setpoint for ARGoS CJoltDroneModel.
@@ -606,6 +661,7 @@ class MPCPathFollower:
         self.last_velocity = (0.0, 0.0, 0.0)
         self.last_acceleration = (0.0, 0.0, 0.0)
         self.last_yaw_dot = 0.0
+        self.last_cbf_active = False
         return tuple(map(float, pose))
 
 
@@ -626,6 +682,7 @@ def main(argv=None) -> int:
         default=os.environ.get("SWARMDECK_DRONE_CONTROLLER") or "mpc",
     )
     ap.add_argument("--max-yaw-rate", type=float, default=1.5)
+    ap.add_argument("--no-cbf", action="store_true", default=False)
     args = ap.parse_args(argv)
 
     import rclpy
@@ -635,17 +692,34 @@ def main(argv=None) -> int:
     from rclpy.action import ActionServer, CancelResponse, GoalResponse
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import PointCloud2
+    from std_msgs.msg import String
 
     rclpy.init()
     node = rclpy.create_node(f"{args.robot}_path_follower")
     group = ReentrantCallbackGroup()
     use_mpc = args.controller == "mpc"
+    cbf_filter = (
+        None
+        if args.no_cbf
+        else AerialCbfFilter(
+            AerialCbfConfig(
+                max_speed_xy_mps=float(args.cruise_mps),
+                max_accel_mps2=max(2.0, float(args.accel_mps2)),
+            ),
+            ego_id=args.robot,
+        )
+    )
+    static_cloud = StaticPointCloudBarrier3D()
     follower = (
         MPCPathFollower(
             args.cruise_mps,
             args.accel_mps2,
             args.lead_s,
             max_yaw_rate_rps=args.max_yaw_rate,
+            cbf_filter=cbf_filter,
+            robot_id=args.robot,
         )
         if use_mpc
         else PathFollower(args.cruise_mps, args.accel_mps2, args.lead_s)
@@ -660,6 +734,8 @@ def main(argv=None) -> int:
         "hold": None,
         "arrived": False,
         "tick": None,
+        "peers": [],
+        "peers_at": 0.0,
     }
     # Above any id an earlier process used: the relay flies only goals newer
     # than those it saw before switching to the follower.
@@ -712,6 +788,83 @@ def main(argv=None) -> int:
             state["odom_stamp"] = stamp_s
             state["frame"] = msg.header.frame_id
 
+    def on_peer_kinematics(msg) -> None:
+        try:
+            payload = json.loads(msg.data)
+            raw_peers = payload.get("peers") or []
+            now_m = time.monotonic()
+            parsed: list[PeerKinematics] = []
+            for p in raw_peers:
+                rid = str(p.get("robot_id") or "")
+                if not rid or rid == args.robot:
+                    continue
+                x = float(p["x"])
+                y = float(p["y"])
+                z = float(p.get("z", 0.0))
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    continue
+                parsed.append(
+                    PeerKinematics(
+                        robot_id=rid,
+                        x=x,
+                        y=y,
+                        z=z,
+                        vx=float(p.get("vx", 0.0)),
+                        vy=float(p.get("vy", 0.0)),
+                        vz=float(p.get("vz", 0.0)),
+                        yaw=float(p.get("yaw", 0.0)),
+                        radius_m=float(p.get("radius", 0.48)),
+                        is_aerial=bool(p.get("is_aerial", False)),
+                        cooperative=bool(p.get("cooperative", False)),
+                        stamp_s=now_m,
+                    )
+                )
+            with lock:
+                state["peers"] = parsed
+                state["peers_at"] = now_m
+        except Exception:
+            return
+
+    def on_scan_odom(msg) -> None:
+        if cbf_filter is None:
+            return
+        now_m = time.monotonic()
+        with lock:
+            has_peers = bool(state["peers"]) and (now_m - state["peers_at"] <= 2.0)
+        if not has_peers:
+            return
+        try:
+            n_pts = int(msg.width) * int(msg.height)
+            step = int(msg.point_step)
+            if n_pts <= 0 or step < 12:
+                return
+            offsets = {f.name: int(f.offset) for f in msg.fields}
+            if not {"x", "y", "z"}.issubset(offsets):
+                return
+            ox, oy, oz = offsets["x"], offsets["y"], offsets["z"]
+            endian = ">" if msg.is_bigendian else "<"
+            raw = memoryview(msg.data)
+            n_avail = min(n_pts, len(raw) // step)
+            if n_avail <= 0:
+                return
+            dtype = np.dtype(
+                {
+                    "names": ["x", "y", "z"],
+                    "formats": [f"{endian}f4", f"{endian}f4", f"{endian}f4"],
+                    "offsets": [ox, oy, oz],
+                    "itemsize": step,
+                }
+            )
+            arr = np.frombuffer(raw, dtype=dtype, count=n_avail)[::4]
+            xyz = np.column_stack((arr["x"], arr["y"], arr["z"])).astype(
+                np.float64, copy=False
+            )
+            finite = np.all(np.isfinite(xyz), axis=1)
+            if np.any(finite):
+                static_cloud.update(xyz[finite], stamp_s=now_m)
+        except Exception:
+            return
+
     def tick() -> None:
         now = time.monotonic()
         with lock:
@@ -719,8 +872,40 @@ def main(argv=None) -> int:
             state["tick"] = now
             if state["goal"] is not None and state["pose"] is not None:
                 if use_mpc:
+                    active_peers: list[PeerKinematics] = []
+                    if state["peers"] and (now - state["peers_at"] <= 2.0):
+                        lead = max(0.0, min(0.5, now - state["peers_at"]))
+                        for p in state["peers"]:
+                            px, py, pz = p.predicted_position(lead)
+                            active_peers.append(
+                                PeerKinematics(
+                                    robot_id=p.robot_id,
+                                    x=px,
+                                    y=py,
+                                    z=pz,
+                                    vx=p.vx,
+                                    vy=p.vy,
+                                    vz=p.vz,
+                                    yaw=p.yaw,
+                                    radius_m=p.radius_m,
+                                    is_aerial=p.is_aerial,
+                                    cooperative=p.cooperative,
+                                    stamp_s=p.stamp_s,
+                                )
+                            )
+                    static_obs = (
+                        static_cloud.nearest_obstacles(
+                            state["pose"], peers=active_peers, now_s=now
+                        )
+                        if active_peers
+                        else ()
+                    )
                     carrot, yaw, arrived = follower.step(
-                        state["pose"], dt, velocity=state["vel"]
+                        state["pose"],
+                        dt,
+                        velocity=state["vel"],
+                        peers=active_peers,
+                        static_obstacles=static_obs,
                     )
                     state["hold"] = (
                         carrot,
@@ -793,6 +978,20 @@ def main(argv=None) -> int:
 
     node.create_subscription(
         Odometry, f"/{args.robot}/odom", on_odom, 10, callback_group=group
+    )
+    node.create_subscription(
+        String,
+        f"/{args.robot}/mgg/peer_kinematics",
+        on_peer_kinematics,
+        10,
+        callback_group=group,
+    )
+    node.create_subscription(
+        PointCloud2,
+        f"/{args.robot}/scan/points_odom",
+        on_scan_odom,
+        qos_profile_sensor_data,
+        callback_group=group,
     )
     ActionServer(
         node,

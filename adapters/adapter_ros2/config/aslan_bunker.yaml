@@ -96,6 +96,7 @@ planning:
 # Nominal body envelope and local site bounds: adjust before a new deployment.
 exploration:
   enabled: true
+  peer_coordination: true
   planner:
     cloud_topic: /ouster/points
     body_height_m: 0.4
