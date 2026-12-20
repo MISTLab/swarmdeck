@@ -28,6 +28,7 @@ from adapters.perception.catalog import CATALOG, CLASS_NAMES, prompt_bindings, r
 from adapters.perception.object_detector import (
     Detection,
     ObjectDetector,
+    detector_timeout_seconds,
     default_class_floors,
     format_class_floors,
     intersection_over_union,
@@ -35,6 +36,23 @@ from adapters.perception.object_detector import (
     suppress_overlaps,
     track_ids,
 )
+
+
+def test_detector_timeout_is_configurable_and_bounded(monkeypatch):
+    monkeypatch.delenv("SWARMDECK_DETECTOR_TIMEOUT_S", raising=False)
+    assert detector_timeout_seconds() == pytest.approx(1.5)
+
+    monkeypatch.setenv("SWARMDECK_DETECTOR_TIMEOUT_S", "4.0")
+    assert detector_timeout_seconds() == pytest.approx(4.0)
+
+    monkeypatch.setenv("SWARMDECK_DETECTOR_TIMEOUT_S", "not-a-number")
+    assert detector_timeout_seconds() == pytest.approx(1.5)
+    assert detector_timeout_seconds(120.0) == pytest.approx(60.0)
+
+    monkeypatch.setenv("SWARMDECK_DETECTOR_TIMEOUT_S", "4.0")
+    assert ObjectDetector(endpoint="http://detector:8091").timeout_s == pytest.approx(
+        4.0
+    )
 
 
 class Response:
