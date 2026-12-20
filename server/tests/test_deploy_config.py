@@ -77,9 +77,7 @@ def test_profile_override_keys_have_a_robot_side_consumer():
             extends = service.get("extends") or {}
             if isinstance(extends, dict) and extends.get("file"):
                 included.append(
-                    compose_source_with_includes(
-                        path.parent / extends["file"], visited
-                    )
+                    compose_source_with_includes(path.parent / extends["file"], visited)
                 )
         return "\n".join([source, *included])
 
