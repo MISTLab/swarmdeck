@@ -380,7 +380,15 @@ class PeerSeparationMonitor:
         return self.contact_m(peer_id) + self.margin_m
 
     def observe(
-        self, now, pose, peers, *, path=None, active=True, certified_route=False
+        self,
+        now,
+        pose,
+        peers,
+        *,
+        path=None,
+        active=True,
+        certified_route=False,
+        cbf_active=False,
     ):
         """A ``PeerYield`` for the peer predicted to come closest, or None.
 
@@ -389,7 +397,9 @@ class PeerSeparationMonitor:
         given, is the executing route in that same frame. Peers received more
         than ``PEER_FRESH_S`` before ``now`` are ignored. With
         ``certified_route``, a peer standing still stops nothing (see the
-        module docstring).
+        module docstring). When ``cbf_active`` is True, continuous reciprocal
+        CBF-QP handles nominal avoidance and this monitor acts only as an
+        emergency physical-separation backstop.
         """
         here = _xy(pose)
         if here is None:
@@ -442,25 +452,42 @@ class PeerSeparationMonitor:
                 # MGG certified the route around this peer's observed body:
                 # neither a yield nor a departure-priority wait.
                 continue
-            stop = (predicted < required and closing) or into_contact
-            wait = None
-            if current < required + self.close_band_m:
-                intent = self._intent_since.setdefault(robot, now)
-                if at_rest:
-                    if not self._outranks(robot):
-                        since = self._stationary_since.get(robot)
-                        settled = (
-                            None
-                            if not still or since is None
-                            else max(since, intent, self._gated_at.get(robot, since))
-                            + self.settle_s
-                        )
-                        if settled is None or now < settled:
-                            wait = self.settle_s if settled is None else settled - now
-                    elif not still:
-                        stop = stop or predicted < required
+            if cbf_active:
+                # Reciprocal CBF-QP smoothly steers/slows around moving peers;
+                # only emergency-cancel if physical separation drops to the
+                # hard floor while still closing.
+                emergency_gap = contact + 0.15
+                if not (
+                    (current <= emergency_gap and closing)
+                    or (current <= contact + 0.25 and into_contact)
+                ):
+                    continue
+                stop = True
+                wait = None
             else:
-                self._intent_since.pop(robot, None)
+                stop = (predicted < required and closing) or into_contact
+                wait = None
+                if current < required + self.close_band_m:
+                    intent = self._intent_since.setdefault(robot, now)
+                    if at_rest:
+                        if not self._outranks(robot):
+                            since = self._stationary_since.get(robot)
+                            settled = (
+                                None
+                                if not still or since is None
+                                else max(
+                                    since, intent, self._gated_at.get(robot, since)
+                                )
+                                + self.settle_s
+                            )
+                            if settled is None or now < settled:
+                                wait = (
+                                    self.settle_s if settled is None else settled - now
+                                )
+                        elif not still:
+                            stop = stop or predicted < required
+                else:
+                    self._intent_since.pop(robot, None)
             if stop:
                 wait = None  # predicted contact: a yield, not a wait
             elif wait is None:

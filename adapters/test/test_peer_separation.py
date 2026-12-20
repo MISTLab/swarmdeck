@@ -886,7 +886,11 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     default = sim_module.peer_separation_monitor(scout, fleet, {})
     # Both half-lengths (0.856 m) and the 0.1 m margin.
     assert default.required_gap_m("robot_1") == pytest.approx(0.956)
-    assert default.brake_decel_mps2 == 0.5
+    assert (
+        default.brake_decel_mps2
+        == sim_module.RobotBridge.LOCAL_FENCE_LIMITS["deceleration_mps2"]
+    )
+    assert default.brake_decel_mps2 == 1.5
     # The fastest a robot drives is the platforms' own limit, which is what
     # Nav2 drives them at: the monitor's 0.6 m/s stayed when they went to 1.5.
     assert default.max_speed_mps == 1.5
@@ -899,7 +903,7 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
         / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
     ).read_text()
     assert set(re.findall(r"desired_linear_vel: ([0-9.]+)", nav2)) == {"1.5"}
-    assert default.close_band_m == pytest.approx(1.5 * (0.6 + 0.1) + 1.5**2 / (2 * 0.5))
+    assert default.close_band_m == pytest.approx(1.5 * (0.6 + 0.1) + 1.5**2 / (2 * 1.5))
     tuned = sim_module.peer_separation_monitor(
         scout,
         fleet,

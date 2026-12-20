@@ -91,11 +91,9 @@ def colorize_points(
     visible = camera[idx, 2] <= nearest[flat] + tolerance
     if depth is not None:
         observed = np.asarray(depth)[pixels[:, 1], pixels[:, 0]]
-        visible &= (
-            np.isfinite(observed)
-            & (observed > 0)
-            & (np.abs(camera[idx, 2] - observed) <= tolerance)
-        )
+        has_depth = np.isfinite(observed) & (observed > 0)
+        tol = np.maximum(tolerance, 0.12 * camera[idx, 2])
+        visible &= (~has_depth) | (np.abs(camera[idx, 2] - observed) <= tol)
     colors = np.full((len(points), 3), 148, dtype=np.uint8)
     mask = np.zeros(len(points), dtype=bool)
     mask[idx[visible]] = True

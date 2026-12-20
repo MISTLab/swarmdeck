@@ -245,3 +245,26 @@ def test_mpc_snag_recovery_pulls_back_to_certified_path():
     assert (
         target[1] < pinned[1]
     ), f"snag recovery should pull back toward y=0 certified path, got y={target[1]:.3f}"
+
+
+def test_mpc_dense_smooth_3d_curve_respects_lateral_accel_and_stays_tight():
+    """A dense 0.4 m smooth 3D curve (R = 0.9 m + climb) must bound corner speed
+    by its true osculating radius so the drone never overshoots into outer walls."""
+    pts = [(0.0, 0.0, 1.5), (3.0, 0.0, 1.5)]
+    # 90-degree smooth circular fillet of radius R = 0.9 m around (3.0, 0.9),
+    # sampled every ~0.35 m while climbing smoothly.
+    r = 0.9
+    steps = 8
+    for k in range(1, steps + 1):
+        ang = -0.5 * math.pi + (0.5 * math.pi) * (k / steps)
+        pts.append(
+            (3.0 + r * math.cos(ang), 0.9 + r * math.sin(ang), 1.5 + 0.5 * (k / steps))
+        )
+    pts.append((3.0 + r, 5.0, 2.5))
+    follower = MPCPathFollower(cruise_mps=3.5, accel_mps2=3.2)
+    res = _simulate_course(follower, pts, max_steps=1500)
+    assert res["arrived"]
+    assert (
+        res["max_dev"] < 0.16
+    ), f"dense curve overshoot {res['max_dev']:.3f} m >= 0.16 m"
+    assert res["max_speed"] >= 2.2, f"dense curve too slow {res['max_speed']:.2f} m/s"

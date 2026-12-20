@@ -119,6 +119,43 @@ from autonomy.replication import ReplicaClient
 
 DEFAULT_STORED_RAW_CAPTURE_POINTS = 4_096
 
+
+def _parse_self_mask_box(
+    raw: str,
+) -> tuple[float, float, float, float, float, float] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    parts = [float(item.strip()) for item in text.split(",")]
+    if len(parts) != 6 or not all(np.isfinite(parts)):
+        raise ValueError(
+            "SWARMDECK_SELF_MASK_BOX must be 6 finite comma-separated floats: xmin,xmax,ymin,ymax,zmin,zmax"
+        )
+    xmin, xmax, ymin, ymax, zmin, zmax = parts
+    if xmin > xmax or ymin > ymax or zmin > zmax:
+        raise ValueError("SWARMDECK_SELF_MASK_BOX bounds must satisfy min <= max")
+    return (xmin, xmax, ymin, ymax, zmin, zmax)
+
+
+def _apply_self_mask_box(
+    xyz: np.ndarray, box: tuple[float, float, float, float, float, float]
+) -> np.ndarray:
+    if xyz.size == 0:
+        return xyz
+    xmin, xmax, ymin, ymax, zmin, zmax = box
+    inside = (
+        (xyz[:, 0] >= xmin)
+        & (xyz[:, 0] <= xmax)
+        & (xyz[:, 1] >= ymin)
+        & (xyz[:, 1] <= ymax)
+        & (xyz[:, 2] >= zmin)
+        & (xyz[:, 2] <= zmax)
+    )
+    if not np.any(inside):
+        return xyz
+    return xyz[~inside]
+
+
 _STOCK_CREATE_CLOUD_XYZ32 = point_cloud2.create_cloud_xyz32
 _XYZ32_FIELDS = None
 
@@ -610,6 +647,9 @@ class Bridge(Node):
         remove_stale_unique_temporaries(root, BRIDGE_WRITTEN_FILES)
         reset_root = os.environ.get("SWARMDECK_SIM_RESET_DIR", "")
         self.reset_root = Path(reset_root) if reset_root else None
+        self.self_mask_box = _parse_self_mask_box(
+            os.environ.get("SWARMDECK_SELF_MASK_BOX", "")
+        )
         record = read_map_epoch(root)
         if record is None or record["run_id"] != run_id:
             raise ValueError("peer launch must durably claim the map epoch")
@@ -1378,6 +1418,8 @@ class Bridge(Node):
         ]
         T = np.asarray(pose_matrix(transform_pose(mount.transform)))
         xyz = xyz @ T[:3, :3].T + T[:3, 3]
+        if self.self_mask_box is not None:
+            xyz = _apply_self_mask_box(xyz, self.self_mask_box)
         stamp_ns = cloud.header.stamp.sec * 1_000_000_000 + cloud.header.stamp.nanosec
         # Before anything downstream sees the capture: the normalized topic
         # Swarm-SLAM keyframes from, the cached raw capture that carries
@@ -1743,8 +1785,12 @@ class Bridge(Node):
         """Read the supervisor's real source-reset ACK, never infer from a launch."""
         if self.core.map_epoch == 0:
             return {}
+        hardware_boot_ack = os.environ.get(
+            "SWARMDECK_HARDWARE_BOOT_ACK", ""
+        ).strip().lower() in {"1", "true", "yes"}
+        boot_stamp = {"sec": 0, "nanosec": 0}
         if self.reset_root is None:
-            return None
+            return boot_stamp if hardware_boot_ack else None
         try:
             status = json.loads(
                 (
@@ -1759,10 +1805,10 @@ class Bridge(Node):
                 or stamp["sec"] < 0
                 or not 0 <= stamp["nanosec"] < 1_000_000_000
             ):
-                return None
+                return boot_stamp if hardware_boot_ack else None
             return stamp
         except (OSError, ValueError, KeyError, TypeError):
-            return None
+            return boot_stamp if hardware_boot_ack else None
 
     def _log_authority_gap(self, reason):
         """Called from the heartbeat thread: the actual publish interval

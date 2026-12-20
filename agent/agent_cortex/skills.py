@@ -23,7 +23,7 @@ BUILTIN_SKILLS: List[CortexSkill] = [
     CortexSkill(
         command="/see",
         name="Visual Inspection",
-        description="Inspect what a robot is currently seeing through its camera, including detections and proposals",
+        description="Capture and visually inspect what a robot currently sees in its live camera feed, along with recent detections and proposals",
         usage="/see [@robot_id]",
         examples=["/see @aslan_0", "/see @botman_0"],
         category="Perception",

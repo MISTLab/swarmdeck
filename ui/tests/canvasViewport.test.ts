@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CanvasViewport, type CanvasView } from '../src/lib/components/map2d/canvasViewport.ts';
+import {
+  loadNorthRotation,
+  NORTH_ROTATION_STORAGE_KEY,
+  rotation2DFromYaw3D,
+  saveNorthRotation,
+  wrapAngle,
+  yaw3DFromRotation2D
+} from '../src/lib/components/map/viewOrientation.ts';
 
 /*
  * The 2D viewport logic moved out of MapView.svelte. Each case runs the
@@ -247,4 +255,49 @@ test('the viewport initialises once for the first raster with robots and rebases
     assert.equal(viewport.view.initialised, expected.initialised);
     close(viewport.view, expected);
   }
+});
+
+test('centring puts a cell in the middle of the canvas at any rotation', () => {
+  for (const rotation of [0, 0.82, -Math.PI / 2, Math.PI, -2.3]) {
+    const viewport = new CanvasViewport({ ...start(), rotation });
+    viewport.centreAt(42, 77, 800, 600);
+    const screen = viewport.screenOf(42, 77);
+    assert.ok(Math.abs(screen.sx - 400) < 1e-9, `sx=${screen.sx} at rot=${rotation}`);
+    assert.ok(Math.abs(screen.sy - 300) < 1e-9, `sy=${screen.sy} at rot=${rotation}`);
+  }
+});
+
+test('3D yaw and 2D rotation map the same world heading to screen-up and round-trip', () => {
+  const cases: [number, number][] = [
+    [-Math.PI / 2, 0],          // North (+Y) up
+    [-Math.PI, -Math.PI / 2],   // East (+X) up
+    [Math.PI / 2, Math.PI],     // South (-Y) up
+    [0, Math.PI / 2],           // West (-X) up
+    [-0.75, wrapAngle(-0.75 + Math.PI / 2)] // Default 3D isometric
+  ];
+  for (const [yaw3D, expectedRot2D] of cases) {
+    const rot2D = rotation2DFromYaw3D(yaw3D);
+    assert.ok(Math.abs(wrapAngle(rot2D - expectedRot2D)) < 1e-9);
+    const backYaw = yaw3DFromRotation2D(rot2D);
+    assert.ok(Math.abs(wrapAngle(backYaw - yaw3D)) < 1e-9);
+    // 3D camera looks from target + (cos yaw, sin yaw) toward target:
+    // horizontal screen-up world vector is (-cos yaw, -sin yaw).
+    // 2D screen-up world vector is (-sin rot, cos rot).
+    assert.ok(Math.abs(-Math.cos(yaw3D) - (-Math.sin(rot2D))) < 1e-9);
+    assert.ok(Math.abs(-Math.sin(yaw3D) - Math.cos(rot2D)) < 1e-9);
+  }
+});
+
+test('custom North rotation persists and wraps cleanly', () => {
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); }
+  };
+  assert.equal(loadNorthRotation(storage), 0);
+  const saved = saveNorthRotation(Math.PI * 2 + 0.75, storage);
+  assert.ok(Math.abs(saved - 0.75) < 1e-12);
+  assert.ok(Math.abs(loadNorthRotation(storage) - 0.75) < 1e-12);
+  store.set(NORTH_ROTATION_STORAGE_KEY, 'not-a-number');
+  assert.equal(loadNorthRotation(storage), 0);
 });

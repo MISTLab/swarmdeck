@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Fast DDS profile for ROS 2 Jazzy containers (mgg, peer_mapping) sharing a
+  ROS_DOMAIN_ID with ROS 2 Humble containers (adapter, nav2, lidar, slam, etc.).
+
+  WHY THIS IS NEEDED. rmw_dds_common/msg/Gid.msg changed from char[24] in Humble
+  to char[16] in Jazzy. When Jazzy nodes publish ParticipantEntitiesInfo on the
+  internal ros_discovery_info topic, every Humble participant tries to deserialize
+  24-byte GIDs from Jazzy's 16-byte buffer and floods stderr with:
+      sequence size exceeds remaining buffer
+
+  Isolating ONLY ros_discovery_info into the "jazzy_discovery" DDS partition keeps
+  Jazzy-to-Jazzy node discovery intact and Humble-to-Humble node discovery intact,
+  while preventing cross-distro ParticipantEntitiesInfo deserialization errors.
+  All regular ROS topics, services, actions, and TF stay in the default partition
+  and interoperate normally across Humble and Jazzy.
+
+  UDPv4-only transport matches FASTDDS_BUILTIN_TRANSPORTS=UDPv4 for non-ipc:host
+  containers so they do not create host /dev/shm segments.
+-->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>swarmdeck_udp</transport_id>
+        <type>UDPv4</type>
+      </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="swarmdeck_jazzy_humble_interop" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>swarmdeck_udp</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+
+    <data_writer profile_name="ros_discovery_info">
+      <qos>
+        <durability>
+          <kind>TRANSIENT_LOCAL</kind>
+        </durability>
+        <reliability>
+          <kind>RELIABLE</kind>
+        </reliability>
+        <partition>
+          <names>
+            <name>jazzy_discovery</name>
+          </names>
+        </partition>
+      </qos>
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_writer>
+
+    <data_reader profile_name="ros_discovery_info">
+      <qos>
+        <durability>
+          <kind>TRANSIENT_LOCAL</kind>
+        </durability>
+        <reliability>
+          <kind>RELIABLE</kind>
+        </reliability>
+        <partition>
+          <names>
+            <name>jazzy_discovery</name>
+          </names>
+        </partition>
+      </qos>
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_reader>
+  </profiles>
+</dds>

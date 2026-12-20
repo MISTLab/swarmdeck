@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 
 import numpy as np
@@ -108,11 +109,20 @@ def rigid_transform(value):
 
 
 class CslamPoses:
-    """Planning frames placed in C-SLAM map components, from map authorities."""
+    """Planning frames placed in C-SLAM map components, from map authorities.
+
+    When two robots are in the same C-SLAM component, their relative transform
+    comes directly from C-SLAM (`T_component_planning`). When they are still in
+    separate C-SLAM components but both have a valid placement in the same
+    surveyed deployment frame (from `/<robot>/mgg/mapping_snapshot`), fall back
+    to the deployment-frame transform so peer roadmaps can merge immediately.
+    """
 
     def __init__(self, clock=time.monotonic):
         self.placements = {}
+        self.deployment_placements = {}
         self.clock = clock
+        self._lock = threading.Lock()
 
     def update(self, robot, authority):
         """Record `robot`'s map authority (a parsed JSON dict)."""
@@ -128,31 +138,75 @@ class CslamPoses:
             if isinstance(component, str) and component and frame:
                 if transform is not None:
                     placement = (component, frame, transform, self.clock())
-        if placement is None:
-            self.placements.pop(robot, None)
-        else:
-            self.placements[robot] = placement
+        with self._lock:
+            if placement is None:
+                self.placements.pop(robot, None)
+            else:
+                self.placements[robot] = placement
+
+    def update_deployment(
+        self, robot, deployment_frame, component_id, t_deployment_component
+    ):
+        """Record `robot`'s deployment-frame placement from MappingSnapshot."""
+        dep = None
+        if (
+            isinstance(deployment_frame, str)
+            and deployment_frame
+            and isinstance(component_id, str)
+            and component_id
+        ):
+            transform = rigid_transform(t_deployment_component)
+            if transform is not None:
+                dep = (deployment_frame, component_id, transform)
+        with self._lock:
+            if dep is None:
+                self.deployment_placements.pop(robot, None)
+            else:
+                self.deployment_placements[robot] = dep
 
     def transforms(self, robot):
         """(own frame, {peer: (peer frame, T_ours_theirs)}) for peers in
-        `robot`'s component, each refreshed within SOURCE_TTL_S."""
+        `robot`'s component (or sharing `robot`'s deployment frame), each
+        refreshed within SOURCE_TTL_S."""
         now = self.clock()
-        fresh = {
-            name: placement
-            for name, placement in self.placements.items()
-            if now - placement[3] <= SOURCE_TTL_S
-        }
+        with self._lock:
+            fresh = {
+                name: placement
+                for name, placement in self.placements.items()
+                if now - placement[3] <= SOURCE_TTL_S
+            }
+            deployments = dict(self.deployment_placements)
         own = fresh.get(robot)
         if own is None:
             return None, {}
         component, frame, t_component_ours, _ = own
         ours_component = np.linalg.inv(t_component_ours)
+        own_dep = deployments.get(robot)
+        own_dep_valid = own_dep is not None and own_dep[1] == component
+        ours_deployment = (
+            np.linalg.inv(own_dep[2] @ t_component_ours) if own_dep_valid else None
+        )
         result = {}
         for peer, (peer_component, peer_frame, t_component_theirs, _) in sorted(
             fresh.items()
         ):
-            if peer != robot and peer_component == component:
+            if peer == robot:
+                continue
+            if peer_component == component:
                 result[peer] = (peer_frame, ours_component @ t_component_theirs)
+                continue
+            if not own_dep_valid:
+                continue
+            peer_dep = deployments.get(peer)
+            if (
+                peer_dep is not None
+                and peer_dep[0] == own_dep[0]
+                and peer_dep[1] == peer_component
+            ):
+                result[peer] = (
+                    peer_frame,
+                    ours_deployment @ (peer_dep[2] @ t_component_theirs),
+                )
         return frame, result
 
 
@@ -218,6 +272,52 @@ def selected_source(value=None):
     return source
 
 
+def peer_domain_id(env=None):
+    """Return the cross-robot peer ROS_DOMAIN_ID when it differs from local."""
+    source = os.environ if env is None else env
+    raw_peer = (source.get("SWARMDECK_PEER_DOMAIN_ID") or "").strip()
+    if not raw_peer:
+        return None
+    try:
+        peer_id = int(raw_peer)
+    except ValueError as exc:
+        raise ValueError(
+            f"SWARMDECK_PEER_DOMAIN_ID must be an integer, not {raw_peer!r}"
+        ) from exc
+    raw_local = (source.get("ROS_DOMAIN_ID") or "0").strip()
+    try:
+        local_id = int(raw_local) if raw_local else 0
+    except ValueError:
+        local_id = 0
+    return peer_id if peer_id != local_id else None
+
+
+def peer_robot_id_map(robot, peers, env=None):
+    """Return {robot_name: 1-based MGG robot_id} from SWARMDECK_PEER_NAMES, or None."""
+    source = os.environ if env is None else env
+    raw = (source.get("SWARMDECK_PEER_NAMES") or "").strip()
+    if not raw:
+        return None
+    try:
+        names = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(names, list) or robot not in names:
+        return None
+    if not all(isinstance(n, str) and n for n in names):
+        return None
+    return {name: idx + 1 for idx, name in enumerate(names)}
+
+
+def qualified_peer_frame(peer, frame, cross_domain):
+    """Disambiguate a peer's planning frame when bridging across ROS domains."""
+    clean = str(frame or "").lstrip("/")
+    if not cross_domain or not clean:
+        return clean
+    prefix = f"{peer}/"
+    return clean if clean.startswith(prefix) else f"{prefix}{clean}"
+
+
 class Announcements:
     """Logs once when a neighbour has no transform and once when it gains one."""
 
@@ -264,7 +364,7 @@ def transform_message(frame, peer_frame, transform, stamp):
 
 def run(robot, peers, source):
     import rclpy
-    from rclpy.executors import ExternalShutdownException
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
     from nav_msgs.msg import Odometry
     from std_msgs.msg import String
     from tf2_msgs.msg import TFMessage
@@ -275,10 +375,16 @@ def run(robot, peers, source):
         TFMessage, f"/{robot}/mgg/neighbour_transforms", 10
     )
     announcements = Announcements(robot, source, node.get_logger().info)
+    peer_domain = peer_domain_id() if source == "cslam" else None
+    peer_ctx = None
+    peer_node = None
+    peer_executor = None
+    peer_thread = None
+
     if source == "cslam":
         poses = CslamPoses()
 
-        def on_authority(peer):
+        def on_authority(peer, relay_pub=None):
             def handle(message):
                 if len(message.data) > MAX_AUTHORITY_BYTES:
                     return
@@ -286,13 +392,126 @@ def run(robot, peers, source):
                     poses.update(peer, json.loads(message.data))
                 except ValueError:
                     poses.update(peer, None)
+                if relay_pub is not None:
+                    relay_pub.publish(message)
 
             return handle
 
-        for peer in [robot, *peers]:
-            node.create_subscription(
-                String, f"/{peer}/map_authority", on_authority(peer), 5
+        if peer_domain is not None:
+            peer_ctx = rclpy.Context()
+            peer_ctx.init(domain_id=peer_domain)
+            peer_node = rclpy.create_node(
+                "robot_poses_peer", namespace=f"/{robot}/mgg", context=peer_ctx
             )
+            own_authority_peer_pub = peer_node.create_publisher(
+                String, f"/{robot}/map_authority", 5
+            )
+            node.create_subscription(
+                String,
+                f"/{robot}/map_authority",
+                on_authority(robot, relay_pub=own_authority_peer_pub),
+                5,
+            )
+            for peer in peers:
+                peer_node.create_subscription(
+                    String, f"/{peer}/map_authority", on_authority(peer), 5
+                )
+
+            id_map = peer_robot_id_map(robot, peers)
+            own_id = id_map.get(robot) if id_map else None
+            if own_id is not None:
+                try:
+                    from mgg_msgs.msg import Graph
+                except ImportError:
+                    node.get_logger().warning(
+                        "mgg_msgs unavailable; skipping cross-domain /mgg/graphs relay"
+                    )
+                else:
+                    peer_graph_pub = peer_node.create_publisher(
+                        Graph, "/mgg/graphs", 10
+                    )
+                    local_graph_pub = node.create_publisher(Graph, "/mgg/graphs", 10)
+
+                    def on_local_graph(msg):
+                        if not msg.vertices or msg.vertices[0].robot_id != own_id:
+                            return
+                        msg.header.frame_id = qualified_peer_frame(
+                            robot, msg.header.frame_id, True
+                        )
+                        peer_graph_pub.publish(msg)
+
+                    def on_peer_graph(msg):
+                        if not msg.vertices or msg.vertices[0].robot_id == own_id:
+                            return
+                        local_graph_pub.publish(msg)
+
+                    node.create_subscription(Graph, "/mgg/graphs", on_local_graph, 10)
+                    peer_node.create_subscription(
+                        Graph, "/mgg/graphs", on_peer_graph, 10
+                    )
+                    node.get_logger().info(
+                        f"{robot}: bridging map_authority and /mgg/graphs "
+                        f"(robot_id={own_id}) across peer domain {peer_domain}"
+                    )
+
+            peer_executor = SingleThreadedExecutor(context=peer_ctx)
+            peer_executor.add_node(peer_node)
+
+            def _spin_peer():
+                try:
+                    peer_executor.spin()
+                except (KeyboardInterrupt, ExternalShutdownException):
+                    pass
+                except Exception:
+                    if peer_ctx.ok():
+                        node.get_logger().error("peer domain spin stopped unexpectedly")
+
+            peer_thread = threading.Thread(
+                target=_spin_peer, name="robot_poses_peer_spin", daemon=True
+            )
+            peer_thread.start()
+        else:
+            for peer in [robot, *peers]:
+                node.create_subscription(
+                    String, f"/{peer}/map_authority", on_authority(peer), 5
+                )
+            try:
+                from mgg_msgs.msg import MappingSnapshot
+                from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+            except ImportError:
+                pass
+            else:
+                snap_qos = QoSProfile(
+                    depth=1,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                )
+
+                def on_snapshot(peer):
+                    def handle(msg):
+                        if not msg.deployment_transform_available:
+                            poses.update_deployment(peer, None, None, None)
+                            return
+                        tf = msg.deployment_from_component
+                        t, q = tf.translation, tf.rotation
+                        try:
+                            mat = pose_matrix((t.x, t.y, t.z), (q.x, q.y, q.z, q.w))
+                        except ValueError:
+                            poses.update_deployment(peer, None, None, None)
+                            return
+                        poses.update_deployment(
+                            peer, msg.deployment_frame, msg.component_id, mat
+                        )
+
+                    return handle
+
+                for peer in [robot, *peers]:
+                    node.create_subscription(
+                        MappingSnapshot,
+                        f"/{peer}/mgg/mapping_snapshot",
+                        on_snapshot(peer),
+                        snap_qos,
+                    )
     else:
         poses = GroundTruthPoses()
 
@@ -320,6 +539,8 @@ def run(robot, peers, source):
             )
             node.create_subscription(Odometry, f"/{peer}/odom", on_odometry(peer), 10)
 
+    cross_domain = peer_domain is not None
+
     def publish():
         frame, placed = poses.transforms(robot)
         announcements.update(peers, placed if frame else {})
@@ -329,8 +550,13 @@ def run(robot, peers, source):
         publisher.publish(
             TFMessage(
                 transforms=[
-                    transform_message(frame, peer_frame, transform, stamp)
-                    for peer_frame, transform in placed.values()
+                    transform_message(
+                        frame,
+                        qualified_peer_frame(peer, peer_frame, cross_domain),
+                        transform,
+                        stamp,
+                    )
+                    for peer, (peer_frame, transform) in placed.items()
                 ]
             )
         )
@@ -346,6 +572,14 @@ def run(robot, peers, source):
         if rclpy.ok():
             raise
     finally:
+        if peer_executor is not None:
+            peer_executor.shutdown()
+        if peer_ctx is not None:
+            peer_ctx.try_shutdown()
+        if peer_thread is not None:
+            peer_thread.join(timeout=2.0)
+        if peer_node is not None:
+            peer_node.destroy_node()
         node.destroy_node()
         rclpy.try_shutdown()
 

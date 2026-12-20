@@ -18,7 +18,8 @@ from launch.events import Shutdown
 _REPO = Path(__file__).resolve().parents[3]
 IDENTITY_CONFIG = _REPO / "deploy/docker/ultrafusion/aslan_lidar_identity.yaml"
 ODOM_TO_BASE = _REPO / "adapters/adapter_ros2/fastlivo_odom_to_base.py"
-_MODE = os.environ.get("ASLAN_ULTRAFUSION_MODE", "lio").strip().lower()
+LOST_WATCHDOG = _REPO / "adapters/adapter_ros2/launch/uf_lost_watchdog.py"
+_MODE = os.environ.get("ASLAN_ULTRAFUSION_MODE", "lvwio").strip().lower()
 if _MODE not in {"lio", "lwio", "lvio", "lvwio"}:
     raise ValueError(
         f"Unsupported ASLAN_ULTRAFUSION_MODE={_MODE!r}; use lio|lwio|lvio|lvwio"
@@ -60,10 +61,15 @@ def generate_launch_description() -> LaunchDescription:
         ],
         output="screen",
     )
+    watchdog = ExecuteProcess(
+        cmd=["python3", str(LOST_WATCHDOG)],
+        output="screen",
+    )
     return LaunchDescription(
         [
             estimator,
             bridge,
+            watchdog,
             *(
                 RegisterEventHandler(
                     OnProcessExit(

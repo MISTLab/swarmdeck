@@ -10,18 +10,19 @@ robot_type: agilex_bunker
 ros_distro: humble
 network_iface: auto
 
-# Bunker is 1.023 x 0.778 m. `base_frame` is a physical-forward frame at the
-# lidar origin. The sensor is mounted at the front, 0.160 m ahead of centre
-# (tape measured 2026-09-03 on both Bunkers; aslan.launch.py's _LIDAR_X), so
-# the far rear corners are 0.7765 m away. The registered-cloud map path reuses
-# this radius to reject chassis self-returns.
-footprint_radius: 0.78
+# Aslan is an AgileX Bunker Mini (0.674 x 0.596 x 0.288 m), padded outward to
+# 0.700 x 0.620 m for deck cables. `base_frame` is a physical-forward frame at
+# the lidar origin, mounted 0.120 m ahead of chassis center (matching live
+# Ouster chassis returns x in [-0.48, +0.22], y in [-0.367, +0.316]), so the
+# far rear corners are hypot(0.470, 0.310) = 0.563 m away. The registered-cloud
+# map path reuses this radius to reject chassis self-returns.
+footprint_radius: 0.55
 footprint:
-  # Same physical rectangle and lidar-frame origin as Botman, rounded outward.
-  - [0.352, 0.389]
-  - [0.352, -0.389]
-  - [-0.672, -0.389]
-  - [-0.672, 0.389]
+  # Bunker Mini physical rectangle (0.674 x 0.596 m) around lidar-frame origin.
+  - [0.220, 0.300]
+  - [0.220, -0.300]
+  - [-0.460, -0.300]
+  - [-0.460, 0.300]
 
 navigation_frame: map
 # /laser_odometry says its child is os_lidar, but live comparison against
@@ -73,12 +74,21 @@ rates:
   camera_period_s: 0.2
 
 drive_timeout_s: 0.45
+# Aslan's 8S LiFePO4 pack rests at ~26.1 V under idle load when 100% charged
+# (29.2 V is only the active charger cutoff, which capped the UI at ~50%).
 battery_voltage_min: 23.0
-battery_voltage_max: 29.2
+battery_voltage_max: 26.1
+
+local_motion_fence:
+  qualified: true
+  max_speed_mps: 1.5
+  deceleration_mps2: 1.2
+  latency_s: 0.15
 
 # Objective planning via onboard MGG for navigate and return-home goals.
 planning:
   backend: mgg
+  goal_tolerance_m: 0.15
   planar_tolerance_m: 0.10
   max_inclination_rad: 0.5236
 
@@ -86,8 +96,21 @@ planning:
 # Nominal body envelope and local site bounds: adjust before a new deployment.
 exploration:
   enabled: true
+  peer_coordination: true
   planner:
     cloud_topic: /ouster/points
     body_height_m: 0.4
+    allow_unknown_lattice_body: true
+    local_map_resolution_m: 0.15
+    local_map_window_size_m: [16.0, 16.0, 4.0]
+    max_step_height_m: 0.18
+    path_clearance_margin_m: 0.4
+    max_footprint_tilt_deg: 20.0
+    max_footprint_step_m: 0.12
+    max_footprint_cell_rise_m: 0.16
+    min_observed_ground_fraction: 0.50
+    size_extension_m: 0.04
+    departure_reverse_allowed: true
+    max_cross_slope_deg: 25.0
     bounds_min: [-60.0, -60.0, -3.0]
     bounds_max: [60.0, 60.0, 3.0]

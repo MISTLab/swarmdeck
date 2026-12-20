@@ -32,11 +32,11 @@ _SCAN_TOPIC = "/botman_nav_scan"
 # nav.launch.py's RewrittenYaml always overwrites robot_radius / footprint /
 # inflation_radius. Omitting them here silently installs the Scout-sized
 # 0.422 m default, which is how this stack ended up reverse-only.
-_BUNKER_HALF_L = 1.023 / 2.0
-_BUNKER_HALF_W = 0.778 / 2.0
-# Tape measured 2026-09-03 and confirmed identical on both Bunkers.
-# Was 0.150, which understated the rear overhang by 10 mm.
-_LIDAR_X = 0.160
+_BUNKER_HALF_L = 0.680 / 2.0
+_BUNKER_HALF_W = 0.600 / 2.0
+# Lidar sits 0.120 m ahead of the Bunker Mini chassis center (front +0.230 m,
+# rear -0.470 m, matching Aslan's Bunker Mini and bunker.yaml).
+_LIDAR_X = 0.120
 _FRONT = _BUNKER_HALF_L - _LIDAR_X
 _REAR = -_BUNKER_HALF_L - _LIDAR_X
 _BUNKER_FOOTPRINT = (
@@ -79,9 +79,7 @@ def nav2_include(context):
             "obstacle_scan_topic": _SCAN_TOPIC,
             "obstacle_sensor_frame": _SCAN_FRAME,
             "robot_radius": _BUNKER_RADIUS,
-            # Keep the physical Bunker footprint, but use the requested
-            # 0.50 m obstacle-inflation margin instead of the old 0.90 m.
-            "inflation_radius": "0.50",
+            "inflation_radius": "0.55",
             "footprint": _BUNKER_FOOTPRINT,
             # Nav2 never writes the Bunker driver's /cmd_vel directly. The
             # hardware adapter relays this final output only for an active goal.

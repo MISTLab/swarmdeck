@@ -112,8 +112,8 @@ different building.
 
 ## Environments and Scenarios
 
-SwarmDeck supports three simulation environments. The two prebuilt ones are
-rows of one table, `scenario/worlds.py` (assets, transform, lamps, exposure,
+Prebuilt environments are rows of one table, `scenario/worlds.py`
+(assets, transform, lamps, exposure,
 deployment, targets); `make_argos_session.py` renders whichever row the
 config's `world:` names, and `session.launch.py` and the visual test ask the
 same table whether a world is prebuilt or procedural.
@@ -180,6 +180,36 @@ make up-argos-subt            # software rendering
 make up-argos-subt-gpu        # NVIDIA GPU
 make up-argos-subt-dri        # Intel/AMD DRI
 make visual-test-subt         # -> /tmp/swarmdeck_visual/fleet_visual_dashboard.png
+```
+
+4. **DARPA SubT Cave and Urban Circuit Practice 01** (`subt_cave`, `subt_urban`):
+   - `configs/6robot_subt_cave.yaml` and `configs/6robot_subt_urban.yaml`
+     deploy five Bunkers and one MGG drone with floodlights and drift odometry.
+   - Urban starts on the metro platform facing the exit. Four moving boxes
+     cross the platform and corridors, reversing at their endpoints or on
+     contact. They remain active with `TARGETS=0`.
+   - `TARGETS` controls the additional SwarmDeck detection props scattered
+     over reachable floors, not the original SubT artifacts in the mesh.
+     `DETECTOR=1` also starts YOLOE; leave RGB cameras enabled for detection.
+
+Generate missing Urban meshes once from [Open Robotics on Gazebo Fuel](https://app.gazebosim.org/OpenRobotics/fuel/worlds/Urban%20Circuit%20Practice%2001)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)):
+
+```bash
+envs=../argos3/src/plugins/simulator/photorealism/environments
+python3 -m venv /tmp/fuel-venv
+/tmp/fuel-venv/bin/pip install trimesh pycollada numpy pillow
+/tmp/fuel-venv/bin/python "$envs/import_fuel_world.py" \
+    "OpenRobotics/worlds/Urban Circuit Practice 01" --out "$envs"
+```
+
+For assets elsewhere, set `SWARMDECK_SUBT_URBAN_DIR` to the directory
+containing both GLBs and the lights XML. Build on first launch so the
+simulator includes obstacle motion:
+
+```bash
+make up-sim SCENARIO=subt_urban RENDER=gpu ODOMETRY=drift TARGETS=10
+make down-argos
 ```
 
 ## Rates

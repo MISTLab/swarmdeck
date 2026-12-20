@@ -161,3 +161,38 @@ def test_ground_truth_placements_expire_when_pairs_stop():
     assert poses.add_odometry("robot_0", 200, "robot_0/odom", np.eye(4))
     # robot_1's simulator feed stopped: no transform to it any more.
     assert poses.transforms("robot_0") == ("robot_0/odom", {})
+
+
+def test_cslam_falls_back_to_shared_deployment_frame_and_prefers_same_component():
+    clock = FakeClock()
+    poses = robot_poses.CslamPoses(clock)
+    poses.update("robot_0", authority("robot_0", "c0", planar(0.0, 0.0, 0.0)))
+    poses.update("robot_1", authority("robot_1", "c1", planar(0.0, 0.0, 0.0)))
+    # Separate C-SLAM components with no deployment placements -> nothing shared.
+    assert poses.transforms("robot_0") == ("robot_0/odom", {})
+
+    # Both robots report placements in the same deployment frame.
+    poses.update_deployment("robot_0", "dep:1", "c0", planar(10.0, 20.0, 0.0, z=7.5))
+    poses.update_deployment(
+        "robot_1", "dep:1", "c1", planar(14.0, 22.0, math.pi / 2, z=7.5)
+    )
+    frame, placed = poses.transforms("robot_0")
+    assert frame == "robot_0/odom"
+    assert list(placed) == ["robot_1"]
+    np.testing.assert_allclose(
+        placed["robot_1"][1], planar(4.0, 2.0, math.pi / 2, z=0.0), atol=1e-12
+    )
+
+    # Stale deployment component_id (after a component change) is ignored until updated.
+    poses.update("robot_1", authority("robot_1", "c1_new", planar(0.0, 0.0, 0.0)))
+    assert poses.transforms("robot_0")[1] == {}
+
+    # When C-SLAM merges both into the same component, C-SLAM transform wins.
+    poses.update("robot_1", authority("robot_1", "c0", planar(3.5, 1.5, 0.0)))
+    _, placed = poses.transforms("robot_0")
+    np.testing.assert_allclose(placed["robot_1"][1], planar(3.5, 1.5, 0.0), atol=1e-12)
+
+    # Authority expiry withdraws the peer even though deployment placement was cached.
+    clock.now += robot_poses.SOURCE_TTL_S + 0.1
+    poses.update("robot_0", authority("robot_0", "c0", planar(0.0, 0.0, 0.0)))
+    assert poses.transforms("robot_0")[1] == {}

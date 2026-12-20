@@ -386,3 +386,44 @@ def test_endpoint_sampling_is_bounded_deterministic_and_never_averages_rays():
         endpoint_preserving_sample(points, 0)
     with pytest.raises(ValueError, match="4x4"):
         endpoint_preserving_sample(points, 4, np.eye(3))
+
+
+def test_ouster_filtered_raw_capture_certifies_free_space():
+    import hashlib
+
+    pts = np.array([[1.0, 0.0, 0.0], [2.0, 1.0, -0.5]], dtype="<f4")
+    digest = hashlib.sha256(
+        np.ascontiguousarray(pts, dtype="<f4").tobytes()
+    ).hexdigest()
+    payload = json.dumps(
+        {
+            "schema": "swarmdeck.raw-capture.v1",
+            "provider": "ouster_filtered",
+            "source_contract": "ouster.os0_64.veil_filtered.first_returns.v1",
+            "geometry": "raw_ray_capture",
+            "stamp_ns": 1234567890,
+            "frame_id": "os_lidar",
+            "clock": "ros_time",
+            "first_return": True,
+            "instantaneous": True,
+            "single_sensor_origin": True,
+            "producer_id": "a" * 32,
+            "sensor_epoch": 0,
+            "point_count": len(pts),
+            "points_sha256": digest,
+        },
+        sort_keys=True,
+    )
+    from autonomy.contracts import RayEvidence, RayOriginAssociation
+
+    meta = RawCaptureMetadata.from_json(payload)
+    kf = key()
+    capture = make_capture("ouster_filtered", meta.provenance(kf))
+    assert capture.ray_return_semantics is RayReturnSemantics.FIRST_RETURN
+    assert capture.deskew_status is DeskewStatus.NOT_REQUIRED
+    evidence = RayEvidence(
+        capture.ray_return_semantics,
+        capture.deskew_status,
+        RayOriginAssociation.SINGLE_CAPTURE,
+    )
+    assert evidence.certifies_free_space is True

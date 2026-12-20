@@ -1,0 +1,62 @@
+# Five Bunkers and an MGG-planned drone in DARPA SubT Urban Circuit Practice 01.
+name: 6robot_subt_urban
+seed: 20260801
+world: subt_urban
+
+fleet:
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 6
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_5: drone
+  floodlight: true
+  odometry: drift
+  odometry_types:
+    robot_5: drift
+  lidar:
+    profile: os1_32
+    rate: 5
+  drone:
+    planner: mgg
+    ego_commands: ordered
+    pad_exclusion_enabled: true
+    no_plan_return_s: 1000000000
+    no_plan_land_s: 1000000000
+    ego_down_land_s: 1000000000
+    battery:
+      flight_time_s: 1000000000
+      auto_relaunch: true
+
+map:
+  # Metro platform floor z = 7.512 m. Face the exit at (17.5, 27),
+  # leaving the drone a separate pad south of the base station.
+  start_poses:
+    robot_0: {x: 11.0, y: 28.0, z: 7.66, yaw: 0.0}
+    robot_1: {x: 11.0, y: 26.0, z: 7.66, yaw: 0.0}
+    robot_2: {x: 9.0, y: 28.0, z: 7.66, yaw: 0.0}
+    robot_3: {x: 9.0, y: 26.0, z: 7.66, yaw: 0.0}
+    robot_4: {x: 7.0, y: 28.0, z: 7.66, yaw: 0.0}
+    robot_5: {x: 4.0, y: 22.0, z: 7.56, yaw: 0.35}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  odometry_drift_percent: 0.2
+  realtime_factor: 1.0
+  parked_lidar_rate: 2
+  mesh:
+    range_m: 400
+    base_station: {position: [1.0, 27.0, 7.65]}

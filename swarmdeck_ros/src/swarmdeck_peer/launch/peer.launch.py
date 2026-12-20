@@ -140,6 +140,20 @@ def generate_launch_description():
     inter_robot_overrides = (
         {} if inter_robot_closures else {"frontend.inter_robot_loop_closure_budget": 0}
     )
+    hardware_closure_overrides = (
+        {
+            "frontend.registration_min_inliers": 28,
+            "frontend.registration_min_overlap": 0.52,
+            "frontend.similarity_threshold": 0.75,
+            "frontend.inter_robot_closure_quota": 10,
+            "frontend.inter_robot_closure_window_s": 60.0,
+            "frontend.inter_robot_closure_separation_m": 3.0,
+            "backend.inter_robot_gate.pcm_min_separation_m": 2.5,
+            "backend.inter_robot_gate.max_translation_error_m": 5.0,
+        }
+        if (capture_provider != "simulation" and inter_robot_closures)
+        else {}
+    )
     # A simulated closure may disagree with the odometry between its two
     # keyframes by 1 m, by 0.5 % of the path between them beyond 200 m, and
     # never by more than 3 m (the gate takes 5 sigma). Derived from the
@@ -197,6 +211,7 @@ def generate_launch_description():
             "frontend.pointcloud_topic": f"/r{index}/normalized_cloud",
             "frontend.keyframe_odom_min_subscribers": 3,
             "frontend.keyframe_pointcloud_min_subscribers": 2,
+            **hardware_closure_overrides,
             **inter_robot_overrides,
             **odometry_overrides,
             **keyframe_overrides,

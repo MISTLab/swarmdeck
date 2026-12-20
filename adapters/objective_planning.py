@@ -384,7 +384,21 @@ class MggObjectivePlanning:
         request.map_source_stamp.nanosec = nanosec
         request.goal.position.x = goal["x"]
         request.goal.position.y = goal["y"]
-        request.goal.position.z = goal.get("z", 0.0)
+        goal_z = float(goal.get("z", 0.0))
+        if objective == "navigate" and not callable(
+            getattr(self.bridge, "flight_navigate_goal", None)
+        ):
+            pose_z = 0.0
+            map_pose = getattr(self.bridge, "map_pose", None)
+            if callable(map_pose):
+                try:
+                    pose = map_pose() or {}
+                    if "z" in pose and math.isfinite(float(pose["z"])):
+                        pose_z = float(pose["z"])
+                except Exception:
+                    pass
+            goal_z = max(pose_z - 0.75, min(pose_z + 0.75, goal_z))
+        request.goal.position.z = goal_z
         request.goal.orientation.x = 0.0
         request.goal.orientation.y = 0.0
         request.goal.orientation.z = math.sin(goal.get("yaw", 0.0) / 2.0)
@@ -1246,6 +1260,13 @@ class MggObjectivePlanning:
         with self.bridge._goal_lock:
             failed = self.bridge.set_nav_status_if_current(generation, "failed")
             if failed:
+                if not getattr(
+                    getattr(self.bridge, "exploration", None), "active", False
+                ):
+                    if getattr(self.bridge, "mode", None) == "nav":
+                        self.bridge.mode = "idle"
+                    self.bridge.goal = None
+                    self.bridge.planned_path = []
                 self._recovery_epoch += 1
                 with self._lock:
                     self._nav_failure_reason = str(message).strip()[

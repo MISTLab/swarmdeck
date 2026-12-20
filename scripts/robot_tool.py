@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -215,9 +216,214 @@ def cmd_body(args: argparse.Namespace) -> None:
         print(json.dumps(res, indent=2))
 
 
+_LIVE_TRACK_MAX_AGE_S = 30.0
+_MAX_SAVED_SNAPSHOTS = 50
+
+
+def _format_age(age_s: float) -> str:
+    if age_s < 60.0:
+        return f"{int(round(age_s))}s ago"
+    if age_s < 3600.0:
+        return f"{int(round(age_s / 60.0))}m ago"
+    return f"{age_s / 3600.0:.1f}h ago"
+
+
+def _default_snapshot_dir() -> Path:
+    configured = os.environ.get("CORTEX_UPLOAD_DIR", "/app/sessions/cortex_images")
+    candidate = Path(configured)
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+    except OSError:
+        fallback = Path("/tmp/cortex_images")
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _prune_old_snapshots(directory: Path, max_keep: int = _MAX_SAVED_SNAPSHOTS) -> None:
+    try:
+        snaps = sorted(
+            directory.glob("snap_*.jpg"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in snaps[max_keep:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def capture_rtsp_frame(
+    robot_id: str,
+    rtsp_base_url: str = DEFAULT_RTSP_BASE_URL,
+    output_path: str | Path | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Capture one live JPEG frame from a robot's MediaMTX RTSP stream via ffmpeg."""
+    canonical_id = normalize_robot_id(robot_id)
+    url = f"{rtsp_base_url.rstrip('/')}/{urllib.parse.quote(canonical_id)}"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return {
+            "ok": False,
+            "robot_id": canonical_id,
+            "rtsp_url": url,
+            "error": "ffmpeg is not installed",
+        }
+
+    using_default_dir = output_path is None
+    if output_path is not None:
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        snap_dir = _default_snapshot_dir()
+        target = snap_dir / f"snap_{canonical_id}_{int(time.time())}.jpg"
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-i",
+        url,
+        "-vf",
+        "scale=trunc(iw*sar/2)*2:ih",
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        "-q:v",
+        "3",
+        str(target),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "robot_id": canonical_id,
+            "rtsp_url": url,
+            "error": f"timed out after {timeout:.0f}s reading RTSP stream",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "robot_id": canonical_id,
+            "rtsp_url": url,
+            "error": str(exc),
+        }
+
+    if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        detail = (
+            proc.stderr or ""
+        ).strip() or f"ffmpeg exited with code {proc.returncode}"
+        target.unlink(missing_ok=True)
+        return {
+            "ok": False,
+            "robot_id": canonical_id,
+            "rtsp_url": url,
+            "error": detail,
+        }
+
+    if using_default_dir:
+        _prune_old_snapshots(target.parent)
+
+    width = height = None
+    try:
+        from PIL import Image
+
+        with Image.open(target) as img:
+            width, height = img.width, img.height
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "robot_id": canonical_id,
+        "rtsp_url": url,
+        "path": str(target),
+        "width": width,
+        "height": height,
+        "size_bytes": target.stat().st_size,
+        "captured_at": time.time(),
+    }
+
+
+def cmd_snap(args: argparse.Namespace) -> None:
+    """Capture a single live JPEG frame from a robot's RTSP camera stream."""
+    rtsp_base = getattr(args, "rtsp_base_url", DEFAULT_RTSP_BASE_URL)
+    result = capture_rtsp_frame(
+        args.robot_id,
+        rtsp_base_url=rtsp_base,
+        output_path=args.save,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+        if not result.get("ok"):
+            sys.exit(1)
+        return
+    if not result.get("ok"):
+        print(
+            f"Failed to capture camera snapshot for {result['robot_id']} "
+            f"({result['rtsp_url']}): {result.get('error')}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    dims = (
+        f"{result['width']}x{result['height']}, "
+        if result.get("width") and result.get("height")
+        else ""
+    )
+    size_kb = result["size_bytes"] / 1024.0
+    print(
+        f"Saved live camera snapshot for {result['robot_id']}: "
+        f"{result['path']} ({dims}{size_kb:.1f} KB)"
+    )
+
+
+def _extract_track_info(track: dict[str, Any], now: float) -> dict[str, Any]:
+    cls_name = (
+        track.get("class") or track.get("class_name") or track.get("label") or "object"
+    )
+    score = track.get("score")
+    if score is None:
+        score = track.get("confidence")
+    if score is None:
+        score = track.get("best_score")
+    try:
+        confidence = float(score) if score is not None else None
+    except (TypeError, ValueError):
+        confidence = None
+    last_seen = track.get("last_seen")
+    age_s: float | None = None
+    if last_seen is not None:
+        try:
+            age_s = round(max(0.0, now - float(last_seen)), 1)
+        except (TypeError, ValueError):
+            age_s = None
+    return {
+        "class": cls_name,
+        "confidence": confidence,
+        "best_score": track.get("best_score"),
+        "bbox": track.get("bbox"),
+        "map_pos": track.get("map_position") or track.get("position"),
+        "last_seen": last_seen,
+        "age_s": age_s,
+    }
+
+
 def cmd_see(args: argparse.Namespace) -> None:
     """Answers 'what are you seeing on this robot'."""
-    robot_id = args.robot_id
+    robot_id = normalize_robot_id(args.robot_id)
     fleet_data = _http_get("/api/fleet", args.server)
     robots = {r.get("robot_id"): r for r in fleet_data.get("robots", [])}
     robot = robots.get(robot_id)
@@ -242,34 +448,45 @@ def cmd_see(args: argparse.Namespace) -> None:
         or (isinstance(p.get("sightings"), list) and robot_id in p.get("sightings"))
     ]
 
-    # Check camera frame info
+    # Check camera frame info and capture a fresh live RTSP snapshot
     vision_info = _http_get(f"/api/robot/{robot_id}/vision", args.server)
+    snapshot: dict[str, Any] | None = None
+    if not getattr(args, "no_snap", False):
+        snapshot = capture_rtsp_frame(
+            robot_id,
+            rtsp_base_url=getattr(args, "rtsp_base_url", DEFAULT_RTSP_BASE_URL),
+        )
 
     pose = robot.get("pose") or {}
     px = pose.get("x", 0.0)
     py = pose.get("y", 0.0)
     pyaw = pose.get("yaw", 0.0)
+    now = time.time()
 
-    summary = {
+    summary: dict[str, Any] = {
         "robot_id": robot_id,
         "robot_type": robot.get("robot_type"),
         "pose": {"x": px, "y": py, "yaw": pyaw},
-        "camera_streaming": vision_info.get("camera_streaming", False),
+        "camera_streaming": bool(vision_info.get("camera_streaming", False))
+        or bool(snapshot and snapshot.get("ok")),
         "frame_age_ms": vision_info.get("frame_age_ms"),
+        "snapshot": snapshot,
         "visible_objects": [],
+        "recent_historical_tracks": [],
         "pending_proposals": [],
         "fleet_confirmed_entities_nearby": [],
     }
 
     for track in robot_tracks:
-        summary["visible_objects"].append(
-            {
-                "class": track.get("class_name") or track.get("label", "object"),
-                "confidence": track.get("confidence", 0.0),
-                "bbox": track.get("bbox"),
-                "map_pos": track.get("position"),
-            }
-        )
+        info = _extract_track_info(track, now)
+        if info["age_s"] is None or info["age_s"] <= _LIVE_TRACK_MAX_AGE_S:
+            summary["visible_objects"].append(info)
+        else:
+            summary["recent_historical_tracks"].append(info)
+
+    summary["recent_historical_tracks"].sort(
+        key=lambda item: item["age_s"] if item.get("age_s") is not None else 1e9
+    )
 
     for prop in robot_proposals:
         summary["pending_proposals"].append(
@@ -304,12 +521,30 @@ def cmd_see(args: argparse.Namespace) -> None:
     print(
         f"Type: {robot.get('robot_type')} | Pose: ({px:.2f}, {py:.2f}, yaw={pyaw:.2f})"
     )
-    cam_status = (
-        "Active & Streaming"
-        if summary["camera_streaming"]
-        else "Standby / No recent frame"
-    )
-    print(f"Camera Feed: {cam_status}")
+    if snapshot and snapshot.get("ok"):
+        dims = (
+            f"{snapshot['width']}x{snapshot['height']}, "
+            if snapshot.get("width") and snapshot.get("height")
+            else ""
+        )
+        size_kb = snapshot["size_bytes"] / 1024.0
+        print("Camera Feed: Live RTSP snapshot captured")
+        print(f"Live Camera Frame: {snapshot['path']} ({dims}{size_kb:.1f} KB)")
+        print(
+            "Inspect the Live Camera Frame image file with read_file to see "
+            "everything currently in the robot's field of view."
+        )
+    elif snapshot is not None:
+        print(
+            f"Camera Feed: Standby / No live RTSP frame ({snapshot.get('error', 'unavailable')})"
+        )
+    else:
+        cam_status = (
+            "Active & Streaming"
+            if summary["camera_streaming"]
+            else "Standby / No recent frame"
+        )
+        print(f"Camera Feed: {cam_status}")
     print()
 
     if summary["visible_objects"]:
@@ -317,12 +552,49 @@ def cmd_see(args: argparse.Namespace) -> None:
             f"Currently Detected Objects in Camera View ({len(summary['visible_objects'])}):"
         )
         for obj in summary["visible_objects"]:
-            conf = f"{int(obj['confidence'] * 100)}%" if obj.get("confidence") else ""
+            conf = (
+                f"{int(round(obj['confidence'] * 100))}%"
+                if obj.get("confidence") is not None
+                else ""
+            )
+            age_str = (
+                f" ({_format_age(obj['age_s'])})"
+                if obj.get("age_s") is not None
+                else ""
+            )
             pos = obj.get("map_pos")
-            pos_str = f" at map ({pos['x']:.2f}, {pos['y']:.2f})" if pos else ""
-            print(f"  - {obj['class']} {conf}{pos_str}")
+            pos_str = (
+                f" at map ({pos['x']:.2f}, {pos['y']:.2f})"
+                if isinstance(pos, dict) and "x" in pos and "y" in pos
+                else ""
+            )
+            print(f"  - {obj['class']} {conf}{age_str}{pos_str}".rstrip())
     else:
-        print("No live object detections currently in camera field of view.")
+        print("No live object detections currently in camera field of view (<= 30s).")
+
+    if summary["recent_historical_tracks"]:
+        print(
+            f"\nHistorical Detector Tracks (> 30s old, may no longer be in view) "
+            f"({len(summary['recent_historical_tracks'])}):"
+        )
+        for obj in summary["recent_historical_tracks"]:
+            conf = (
+                f"{int(round(obj['confidence'] * 100))}%"
+                if obj.get("confidence") is not None
+                else ""
+            )
+            age_str = (
+                f" ({_format_age(obj['age_s'])})"
+                if obj.get("age_s") is not None
+                else ""
+            )
+            pos = obj.get("map_pos")
+            pos_str = (
+                f" at map ({pos['x']:.2f}, {pos['y']:.2f})"
+                if isinstance(pos, dict) and "x" in pos and "y" in pos
+                else ""
+            )
+            print(f"  - {obj['class']} {conf}{age_str}{pos_str}".rstrip())
 
     if summary["pending_proposals"]:
         print(
@@ -365,14 +637,21 @@ def cmd_detections(args: argparse.Namespace) -> None:
     tracks = detections_data.get("tracks", [])
     proposals = detections_data.get("proposals", [])
     entities = detections_data.get("entities", [])
+    now = time.time()
 
     print(f"=== Fleet Detections Overview ===")
     print(f"Live Camera Tracks: {len(tracks)}")
     for t in tracks:
-        cls_name = t.get("class_name") or t.get("class") or t.get("label", "object")
-        print(
-            f"  - [{t.get('robot_id')}] {cls_name} (conf {int(t.get('confidence',0)*100)}%)"
+        info = _extract_track_info(t, now)
+        conf_pct = (
+            int(round(info["confidence"] * 100))
+            if info.get("confidence") is not None
+            else 0
         )
+        age_str = (
+            f", {_format_age(info['age_s'])}" if info.get("age_s") is not None else ""
+        )
+        print(f"  - [{t.get('robot_id')}] {info['class']} (conf {conf_pct}%{age_str})")
 
     print(f"\nProposals Awaiting Operator Review: {len(proposals)}")
     for p in proposals:
@@ -1105,33 +1384,34 @@ def main() -> None:
 
     # snap / snapshot
     p_snap = subparsers.add_parser(
-        "snap", help="Show camera snapshot guidance (RTSP/WHEP)"
+        "snap", help="Capture a live JPEG snapshot from the robot's RTSP camera stream"
     )
     p_snap.add_argument("robot_id", help="Target robot ID")
     p_snap.add_argument(
         "--save",
         default=None,
-        help="Ignored compatibility option; snapshots are not saved",
+        help="Optional output JPEG file path (defaults to /app/sessions/cortex_images/)",
     )
-
-    def _run_snap(args):
-        print(
-            "camera snapshots are served by the media pipeline (RTSP/WHEP); "
-            "use `doctor` or the dashboard",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    p_snap.set_defaults(func=_run_snap)
+    p_snap.add_argument(
+        "--rtsp-base-url",
+        default=DEFAULT_RTSP_BASE_URL,
+        help=f"MediaMTX RTSP base URL (default: {DEFAULT_RTSP_BASE_URL})",
+    )
+    p_snap.set_defaults(func=cmd_snap)
 
     p_snapshot = subparsers.add_parser("snapshot", help="Alias for snap")
     p_snapshot.add_argument("robot_id", help="Target robot ID")
     p_snapshot.add_argument(
         "--save",
         default=None,
-        help="Ignored compatibility option; snapshots are not saved",
+        help="Optional output JPEG file path (defaults to /app/sessions/cortex_images/)",
     )
-    p_snapshot.set_defaults(func=_run_snap)
+    p_snapshot.add_argument(
+        "--rtsp-base-url",
+        default=DEFAULT_RTSP_BASE_URL,
+        help=f"MediaMTX RTSP base URL (default: {DEFAULT_RTSP_BASE_URL})",
+    )
+    p_snapshot.set_defaults(func=cmd_snap)
 
     # inspect
     p_inspect = subparsers.add_parser(
@@ -1147,9 +1427,20 @@ def main() -> None:
 
     # see
     p_see = subparsers.add_parser(
-        "see", help="Inspect what a robot is currently seeing"
+        "see",
+        help="Capture a live camera frame and inspect what a robot is currently seeing",
     )
     p_see.add_argument("robot_id", help="Target robot ID")
+    p_see.add_argument(
+        "--no-snap",
+        action="store_true",
+        help="Skip RTSP snapshot capture and only query server detections/vision metadata",
+    )
+    p_see.add_argument(
+        "--rtsp-base-url",
+        default=DEFAULT_RTSP_BASE_URL,
+        help=f"MediaMTX RTSP base URL (default: {DEFAULT_RTSP_BASE_URL})",
+    )
     p_see.set_defaults(func=cmd_see)
 
     # detections

@@ -14,27 +14,21 @@ robot_type: agilex_bunker
 ros_distro: humble
 network_iface: auto
 
-# Bunker is 1.023 x 0.778 m, and `base_frame` is at the lidar origin, so this
-# radius must be measured from the LIDAR rather than the chassis centre. The sensor is
-# mounted at the front, 0.15 m ahead of centre, which puts the far (rear) corners
-# 0.767 m away; round up so the UI never draws a footprint smaller than the
-# physical tracked chassis.
-#
-# This was 0.65 until 2026-08-21 -- the 0.643 m radius about the chassis *centre*,
-# which is the wrong origin here and left 0.117 m of real chassis outside the
-# circle. The registered-cloud map path reuses this radius to reject lidar returns
-# from the chassis itself; under-sized, rear-deck self-hits survive the filter and
-# ScanGridAccumulator quite correctly marks them permanently occupied, so the
-# moving robot paints a trail of itself into the map.
-footprint_radius: 0.77
+# Botman is an AgileX Bunker Mini (0.674 x 0.596 x 0.288 m), padded outward to
+# 0.700 x 0.620 m for deck cables. `base_frame` is a physical-forward frame at
+# the lidar origin, mounted 0.120 m ahead of chassis center (matching Aslan's
+# Bunker Mini envelope), so the far rear corners are hypot(0.470, 0.310) =
+# 0.563 m away. The registered-cloud map path reuses this radius to reject
+# chassis self-returns.
+footprint_radius: 0.55
 # Exact chassis rectangle in physical-forward `base_frame`, x forward / y left.
 # Keep this identical to swarmdeck_nav's Nav2 launch footprint so the map and
 # collision checker show the same four corners.
 footprint:
-  - [0.362, 0.389]
-  - [0.362, -0.389]
-  - [-0.662, -0.389]
-  - [-0.662, 0.389]
+  - [0.220, 0.300]
+  - [0.220, -0.300]
+  - [-0.460, -0.300]
+  - [-0.460, 0.300]
 
 # /laser_odometry labels its child os_lidar, but live comparison against
 # /registered_scan proves its pose uses axes rotated pi from raw os_lidar.
@@ -43,7 +37,15 @@ footprint:
 # odom -> base_link tree remains disconnected.
 navigation_frame: map
 base_frame: botman_base_link
+# Physical Ouster OS0-64 height above the floor (matching Aslan & botman.launch.py).
+# With UltraFusion, botman_base_link sits at the os_lidar origin (0.630 m above
+# the floor), identical to aslan_base_link.
 lidar_height_m: 0.630
+# Botman's lidar is an Ouster OS0-64, like Aslan's: 64 beams over a 90 degree
+# vertical field of view. MGG's gain model uses this fan (hardware.launch.py).
+lidar:
+  model: ouster_os0_64
+  vertical_fov_deg: 90.0
 
 # /registered_scan is already transformed into `map`. SuperOdometry starts the
 # map at the lidar pose (about 0.630 m above the floor). The Bunker's nominal
@@ -108,15 +110,43 @@ rates:
   camera_period_s: 0.2
 
 drive_timeout_s: 0.45
+# Botman's 8S LiFePO4 pack rests at ~26.1 V under idle load when 100% charged
+# (29.2 V is only the active charger cutoff, which capped the UI at ~50%).
 battery_voltage_min: 23.0
-battery_voltage_max: 29.2
+battery_voltage_max: 26.1
+
+local_motion_fence:
+  qualified: true
+  max_speed_mps: 1.5
+  deceleration_mps2: 1.2
+  latency_s: 0.15
+
+# Objective planning via onboard MGG for navigate and return-home goals.
+planning:
+  backend: mgg
+  goal_tolerance_m: 0.15
+  planar_tolerance_m: 0.10
+  max_inclination_rad: 0.5236
 
 # Onboard MGG selects goals; the existing navigation backend executes them.
 # Nominal body envelope and local site bounds: adjust before a new deployment.
 exploration:
   enabled: true
+  peer_coordination: true
   planner:
     cloud_topic: /ouster/points
     body_height_m: 0.4
+    allow_unknown_lattice_body: true
+    local_map_resolution_m: 0.15
+    local_map_window_size_m: [16.0, 16.0, 4.0]
+    max_step_height_m: 0.18
+    path_clearance_margin_m: 0.4
+    max_footprint_tilt_deg: 20.0
+    max_footprint_step_m: 0.12
+    max_footprint_cell_rise_m: 0.16
+    min_observed_ground_fraction: 0.50
+    size_extension_m: 0.04
+    departure_reverse_allowed: true
+    max_cross_slope_deg: 25.0
     bounds_min: [-60.0, -60.0, -3.0]
     bounds_max: [60.0, 60.0, 3.0]

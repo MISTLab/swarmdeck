@@ -1,4 +1,11 @@
-import { applyPlanarTransform, planarTransform } from '../map/overlayFrame.ts';
+import {
+  applyPlanarTransform,
+  planarTransform,
+  planarTransformFromMatrix
+} from '../map/overlayFrame.ts';
+import type { Pose, RobotState } from '../../types/protocol.ts';
+import type { LiveReplicaFrame } from './liveReplicaFrame.ts';
+import { liveTelemetryTransform, type LiveTelemetrySample } from './liveTelemetry.ts';
 
 export interface MapTransform { x: number; y: number; yaw: number }
 
@@ -47,4 +54,35 @@ export function decalPose(
     yaw: transform?.yaw ?? 0
   });
   return { width, height, ...applyPlanarTransform(placed, { x, y }), yaw: placed.yaw };
+}
+
+/**
+ * Per-robot planar transforms placing robot-local network heatmaps into the
+ * currently displayed 3D replica component frame.
+ */
+export function replicaNetworkTransforms(
+  frame: LiveReplicaFrame | null | undefined,
+  componentId: string,
+  fleetRobots: readonly Pick<RobotState, 'robot_id' | 'live_mapping'>[],
+  telemetry: (robotId: string) => LiveTelemetrySample,
+  now: number
+): Record<string, Pose> {
+  const transforms: Record<string, Pose> = {};
+  if (frame) {
+    for (const robot of frame.robots) {
+      const matrix =
+        liveTelemetryTransform(frame, robot, telemetry(robot.robot_id), now) ??
+        robot.T_component_navigation;
+      transforms[robot.robot_id] = planarTransformFromMatrix(matrix);
+    }
+    return transforms;
+  }
+  for (const robot of fleetRobots) {
+    if (robot.live_mapping?.component_id === componentId) {
+      transforms[robot.robot_id] = planarTransformFromMatrix(
+        robot.live_mapping.T_component_navigation
+      );
+    }
+  }
+  return transforms;
 }

@@ -162,6 +162,10 @@ def robot_nodes(
     robot_poses="cslam",
     cloud_topic=None,
     aerial_local_planner=False,
+    local_planner_overrides=None,
+    depth_topic=None,
+    camera_info_topic=None,
+    depth_frame_convention=None,
 ):
     """One robot's MGG planner and PCI. With `peers`, the planner shares its
     roadmap with theirs on ROADMAP_TOPIC, placed by robot_poses.py from the
@@ -228,6 +232,8 @@ def robot_nodes(
             package="mgg_ros",
             executable="mggplanner_node",
             namespace=ns,
+            respawn=True,
+            respawn_delay=2.0,
             parameters=[params, common, {**overrides, **explore_source}],
             remappings=tf_remaps
             + [("odometry", odom)]
@@ -239,6 +245,8 @@ def robot_nodes(
             package="mgg_pci",
             executable="mgg_pci_node",
             namespace=ns,
+            respawn=True,
+            respawn_delay=2.0,
             parameters=[
                 common,
                 {
@@ -253,6 +261,10 @@ def robot_nodes(
     if omni:
         nodes.append(omniplanner_node(ns, frame, odom, tf_remaps, common, overrides))
     if not aerial or aerial_local_planner:
+        depth_enabled = (
+            sim_time or bool(depth_topic and camera_info_topic)
+        ) and not aerial
+        depth_convention = depth_frame_convention or ("body" if sim_time else "optical")
         nodes.append(
             Node(
                 package="mgg_ros",
@@ -261,21 +273,27 @@ def robot_nodes(
                 # /**/mggplanner_node parameter file; the namespace keeps
                 # the two apart.
                 namespace=f"{ns}/{LOCAL_PLANNER_NAMESPACE}",
+                respawn=True,
+                respawn_delay=2.0,
                 parameters=[
                     params,
                     common,
                     overrides,
                     {
-                        "depth.enabled": sim_time and not aerial,
-                        "depth.frame_convention": "body",
-                        "scan_min_period_s": 0.18,
+                        "depth.enabled": depth_enabled,
+                        "depth.frame_convention": depth_convention,
+                        "scan_min_period_s": 0.25,
+                        **(local_planner_overrides or {}),
                     },
                 ],
                 remappings=tf_remaps
                 + [
                     ("pointcloud", cloud_topic or f"/{robot}/scan/points"),
-                    ("depth_image", f"/{robot}/camera/depth_image"),
-                    ("camera_info", f"/{robot}/camera/camera_info"),
+                    ("depth_image", depth_topic or f"/{robot}/camera/depth_image"),
+                    (
+                        "camera_info",
+                        camera_info_topic or f"/{robot}/camera/camera_info",
+                    ),
                     ("odometry", odom),
                     ("global_guidance", f"/{ns}/global_guidance"),
                     ("no_go_zones", f"/{ns}/no_go_zones"),

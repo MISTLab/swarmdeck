@@ -8,6 +8,8 @@ type XY = { x: number; y: number };
 export const ROBOT_PICK_RADIUS_PX = 18;
 /** A press that travels further than this is a drag, not a click. */
 export const DRAG_THRESHOLD_PX = 6;
+/** Radians of 2D map rotation per horizontal CSS pixel during right/Alt-drag. */
+export const ROTATE_GAIN = 0.007;
 
 /**
  * The selected robots a click on the raster can send a goal to: those that
@@ -72,6 +74,8 @@ export interface CanvasInteractionHost {
   /** The operator took the camera: follow mode ends. */
   stopFollowing(): void;
   setCursor(world: XY | null): void;
+  /** Canvas centre in CSS px, used as the pivot for free right/Alt-drag rotation. */
+  canvasCenter?: () => XY | null;
 }
 
 /**
@@ -84,6 +88,7 @@ export class CanvasInteraction {
   private readonly pointers = new Map<number, XY>();
   private pressedAt: XY | null = null;
   private dragged = false;
+  private rotating = false;
   private readonly viewport: CanvasViewport;
   private readonly host: CanvasInteractionHost;
 
@@ -92,11 +97,14 @@ export class CanvasInteraction {
     this.host = host;
   }
 
-  pointerDown(pointerId: number, at: XY) {
+  pointerDown(pointerId: number, at: XY, button = 0, altKey = false) {
     this.pointers.set(pointerId, at);
     if (this.pointers.size === 1) {
       this.pressedAt = at;
       this.dragged = false;
+      this.rotating = button === 2 || (button === 0 && altKey);
+    } else {
+      this.rotating = false;
     }
   }
 
@@ -121,6 +129,23 @@ export class CanvasInteraction {
         return;
       }
     }
+    if (this.rotating) {
+      const dx = at.x - prev.x;
+      this.pointers.set(pointerId, at);
+      if (this.pressedAt && Math.hypot(at.x - this.pressedAt.x, at.y - this.pressedAt.y) > DRAG_THRESHOLD_PX) {
+        this.dragged = true;
+        this.host.stopFollowing();
+      }
+      const center = this.host.canvasCenter?.();
+      const pivot =
+        center ??
+        (() => {
+          const rectOrigin = origin();
+          return rectOrigin ? { x: at.x - rectOrigin.x, y: at.y - rectOrigin.y } : { x: 0, y: 0 };
+        })();
+      this.viewport.rotateAt(-dx * ROTATE_GAIN, pivot.x, pivot.y);
+      return;
+    }
     this.pointers.set(pointerId, at);
     if (this.pressedAt && Math.hypot(at.x - this.pressedAt.x, at.y - this.pressedAt.y) > DRAG_THRESHOLD_PX) {
       this.dragged = true;
@@ -131,9 +156,13 @@ export class CanvasInteraction {
 
   pointerUp(pointerId: number, at: XY, origin: () => XY | null, additive: boolean) {
     const wasDrag = this.dragged;
+    const wasRotate = this.rotating;
     this.pointers.delete(pointerId);
-    if (this.pointers.size === 0) this.pressedAt = null;
-    if (wasDrag) return;
+    if (this.pointers.size === 0) {
+      this.pressedAt = null;
+      this.rotating = false;
+    }
+    if (wasDrag || wasRotate) return;
     const offset = origin();
     if (!offset) return;
     this.click({ x: at.x - offset.x, y: at.y - offset.y }, additive);

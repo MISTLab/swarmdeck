@@ -7,7 +7,7 @@ The functions intentionally receive the current viewport and layer toggles;
 they remain stateless apart from the trail history supplied by the component. */
 
 import { padExclusionRings } from '../map/padExclusions.ts';
-import { overlayFrameOnGlobalGrid } from '../map/overlayFrame.ts';
+import { resolveNetworkOverlayFrame } from '../map/overlayFrame.ts';
 import { displayedRoute, type MapRobot, type RoutePoint } from '../map/mapRobot.ts';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
@@ -311,36 +311,22 @@ export function drawNetworkHeatmap(
 ) {
   if (!showNetwork || !mapStore.info) return;
 
-  if (mapStore.viewMode === 'local') {
-    const layer = mapStore.networkLayer;
-    if (!layer || layer.robotId !== mapStore.viewRobot) return;
+  const isLocal = mapStore.viewMode === 'local';
+  const layers = isLocal
+    ? (mapStore.networkLayer && mapStore.networkLayer.robotId === mapStore.viewRobot
+        ? [mapStore.networkLayer]
+        : [])
+    : mapStore.networkLayers.filter((layer) => fleet.isEnabled(layer.robotId));
 
-    const maxY = layer.info.origin.y + layer.info.height * layer.info.resolution;
-    const topLeft = mapStore.viewToGrid(layer.info.origin.x, maxY);
-    if (!topLeft) return;
-    const width =
-      (layer.info.width * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
-    const height =
-      (layer.info.height * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
-    const gx = topLeft.gx * view.scale;
-    const gy = topLeft.gy * view.scale;
+  for (const layer of layers) {
+    const { placed, transform: tf } = resolveNetworkOverlayFrame(
+      layer.robotId,
+      mapStore.info.transforms,
+      fleet.get(layer.robotId)?.navigation_transform,
+      isLocal
+    );
+    if (!placed) continue;
 
-    ctx.save();
-    ctx.translate(view.tx, view.ty);
-    if (view.rotation) ctx.rotate(view.rotation);
-    ctx.globalAlpha = 0.62;
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(layer.canvas, gx, gy, width, height);
-    ctx.restore();
-    return;
-  }
-
-  // Global map mode: render network heatmaps for all active robots
-  for (const layer of mapStore.networkLayers) {
-    if (!fleet.isEnabled(layer.robotId)) continue;
-    const tf =
-      overlayFrameOnGlobalGrid(layer.robotId, mapStore.info?.transforms) ??
-      fleet.get(layer.robotId)?.navigation_transform;
     const width =
       (layer.info.width * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
     const height =

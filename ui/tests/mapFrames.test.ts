@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   decalPose,
+  replicaNetworkTransforms,
   routePositions
 } from '../src/lib/components/map3d/mapFrames.ts';
+import type { LiveReplicaFrame } from '../src/lib/components/map3d/liveReplicaFrame.ts';
 import {
   hasQualifiedRasterFrame,
   membersRasterCannotPlace,
@@ -17,7 +19,9 @@ import { globalMapMembers } from '../src/lib/components/map/mapMembership.ts';
 import {
   applyPlanarTransform,
   overlayFrameOnGlobalGrid,
-  planarTransform
+  planarTransform,
+  planarTransformFromMatrix,
+  resolveNetworkOverlayFrame
 } from '../src/lib/components/map/overlayFrame.ts';
 import type { Point, Pose, RobotState } from '../src/lib/types/protocol.ts';
 import { TrailRecorder } from '../src/lib/stores/trailRecorder.ts';
@@ -255,4 +259,127 @@ test('pad no-go circles follow the raster frame, retaining metric radius', () =>
   assert.ok(Math.abs(projected.pad_exclusions![0].x - 10) < 1e-9);
   assert.ok(Math.abs(projected.pad_exclusions![0].y - 21) < 1e-9);
   assert.equal(projected.pad_exclusions![0].radius_m, 2.4);
+});
+
+function se3(x: number, y: number, z: number, yaw: number): number[][] {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  return [
+    [c, -s, 0, x],
+    [s, c, 0, y],
+    [0, 0, 1, z],
+    [0, 0, 0, 1]
+  ];
+}
+
+test('planarTransformFromMatrix extracts translation, height and yaw from SE(3)', () => {
+  for (const pose of [
+    { x: 0, y: 0, z: 0, yaw: 0 },
+    { x: 8.75, y: -17.09, z: 0.42, yaw: 2.370354 },
+    { x: -3.1, y: 4.2, z: -0.5, yaw: -1.9 }
+  ]) {
+    const out = planarTransformFromMatrix(se3(pose.x, pose.y, pose.z, pose.yaw));
+    assert.ok(Math.abs(out.x - pose.x) < 1e-9);
+    assert.ok(Math.abs(out.y - pose.y) < 1e-9);
+    assert.ok(Math.abs((out.z ?? 0) - pose.z) < 1e-9);
+    assert.ok(Math.abs(out.yaw - pose.yaw) < 1e-9);
+  }
+});
+
+test('resolveNetworkOverlayFrame applies explicit frame transforms in both local and global modes', () => {
+  const botman = { x: 8.75, y: -17.09, yaw: 2.370354 };
+  const frames = { botman_0: botman };
+  const fallback = { x: 0, y: 0, yaw: 0 };
+  // Local mode with X-Map-Transforms must STILL apply the component transform.
+  assert.deepEqual(resolveNetworkOverlayFrame('botman_0', frames, fallback, true), {
+    placed: true,
+    transform: botman
+  });
+  // Global mode with explicit frame transforms rejects robots absent from the frame.
+  assert.deepEqual(resolveNetworkOverlayFrame('aslan_0', frames, fallback, false), {
+    placed: false,
+    transform: undefined
+  });
+  // Legacy mode (no frame transforms) falls back to navigation_transform in global, identity in local.
+  assert.deepEqual(resolveNetworkOverlayFrame('botman_0', undefined, fallback, false), {
+    placed: true,
+    transform: fallback
+  });
+  assert.deepEqual(resolveNetworkOverlayFrame('botman_0', undefined, fallback, true), {
+    placed: true,
+    transform: undefined
+  });
+});
+
+test('replicaNetworkTransforms uses live telemetry when online and falls back cleanly when offline or pre-frame', () => {
+  const registeredMat = se3(8.75, -17.09, 0.1, 2.370354);
+  const updatedMat = se3(9.0, -17.0, 0.1, 2.4);
+  const frame: LiveReplicaFrame = {
+    version: 1,
+    mission_id: 'm1',
+    session_id: 'm1',
+    component_id: 'component:c1',
+    frame_id: 'map',
+    solution_order: [10, 0],
+    robots: [
+      {
+        robot_id: 'botman_0',
+        mission_id: 'm1',
+        component_id: 'component:c1',
+        navigation_frame: 'botman_0/odom',
+        T_component_navigation: registeredMat,
+        pose: { x: 0, y: 0, z: 0, yaw: 0 },
+        goal: null,
+        planned_path: [],
+        global_planned_path: [],
+        local_planned_path: [],
+        freshness: { pose_s: 0.1, goal_s: null, path_s: null },
+        solution_order: [10, 0]
+      }
+    ]
+  };
+  const onlineState = {
+    robot_id: 'botman_0',
+    online: true,
+    live_mapping: {
+      robot_id: 'botman_0',
+      mission_id: 'm1',
+      component_id: 'component:c1',
+      navigation_frame: 'botman_0/odom',
+      solution_order: [11, 0],
+      authority_age_s: 0.2,
+      T_component_navigation: updatedMat,
+      pose: { x: 1, y: 2, z: 0, yaw: 0 }
+    }
+  } as unknown as RobotState;
+  const online = replicaNetworkTransforms(
+    frame,
+    'component:c1',
+    [onlineState],
+    () => ({ state: onlineState, receivedAt: 1000 }),
+    1100
+  );
+  assert.ok(Math.abs(online.botman_0.x - 9.0) < 1e-9);
+  assert.ok(Math.abs(online.botman_0.yaw - 2.4) < 1e-9);
+
+  // Offline robot keeps its registered T_component_navigation from the live frame.
+  const offline = replicaNetworkTransforms(
+    frame,
+    'component:c1',
+    [{ ...onlineState, online: false }],
+    () => ({ state: { ...onlineState, online: false }, receivedAt: 1000 }),
+    1100
+  );
+  assert.ok(Math.abs(offline.botman_0.x - 8.75) < 1e-9);
+  assert.ok(Math.abs(offline.botman_0.yaw - 2.370354) < 1e-9);
+
+  // Before liveFrame arrives, falls back to fleet live_mapping matching component_id.
+  const preFrame = replicaNetworkTransforms(
+    null,
+    'component:c1',
+    [onlineState],
+    () => ({ state: onlineState, receivedAt: 1000 }),
+    1100
+  );
+  assert.ok(Math.abs(preFrame.botman_0.x - 9.0) < 1e-9);
+  assert.ok(Math.abs(preFrame.botman_0.yaw - 2.4) < 1e-9);
 });

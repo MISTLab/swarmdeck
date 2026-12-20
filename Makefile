@@ -72,7 +72,7 @@ help:
 	@echo "  make demo                Launch server + mock + ui simultaneously on host"
 	@echo ""
 	@echo "Simulation (Docker Compose + ARGoS 3):"
-	@echo "  make up-sim              Modular launch: SCENARIO=[default|bistro|subt_finals|3robot] RENDER=[software|gpu|dri] DETECTOR=[0|1]"
+	@echo "  make up-sim              Modular launch: SCENARIO=[default|bistro|subt_finals|subt_cave|subt_urban|3robot] RENDER=[software|gpu|dri] DETECTOR=[0|1]"
 	@echo "                           ROBOT_POSES=[cslam|ground_truth]: transforms the MGG planners share roadmaps with"
 	@echo "  make up-argos            4-robot indoor scene with software Vulkan (portable)"
 	@echo "  make up-argos-gpu        4-robot indoor scene with NVIDIA GPU hardware acceleration"

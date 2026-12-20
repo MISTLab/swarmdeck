@@ -237,6 +237,7 @@ services:
       # Same both-sides mount as Bistro, for the same reason.
       - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
       - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
+      - ${SWARMDECK_SUBT_URBAN_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/urban_circuit_practice_01}:/app/argos3-environments/urban_circuit_practice_01:ro
       - swarmdeck_runtime:/run/swarmdeck
     # A blown-out render or a diverged estimator is not fixed by restarting
     # into the same state, and a restart loop hides the log that says why.
@@ -319,6 +320,7 @@ services:
       - ${SWARMDECK_BISTRO_DIR:-../../../argos3-examples/experiments/bistro_exploration/assets}:/app/argos3-examples/experiments/bistro_exploration/assets:ro
       - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
       - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
+      - ${SWARMDECK_SUBT_URBAN_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/urban_circuit_practice_01}:/app/argos3-environments/urban_circuit_practice_01:ro
       - ../../sessions:/app/sessions
       - ../../configs:/app/configs:ro
       - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro

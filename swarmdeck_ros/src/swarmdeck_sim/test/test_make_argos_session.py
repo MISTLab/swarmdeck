@@ -1005,6 +1005,58 @@ def test_subt_targets_are_scattered_through_the_tunnels(subt_tree):
     assert all(-16.0 < z < 1.5 for _, _, z in positions)
 
 
+def test_urban_platform_and_crossings_clear_the_multilevel_mesh():
+    """A ground-level spawn falls under the platform. A patrol touching the
+    slab can't advance: MoveTo rejects even its first step as a collision."""
+    from mesh_surface import MeshSurface
+
+    tree = ElementTree.fromstring(
+        mas.generate_argos_xml(REPO / "configs/6robot_subt_urban.yaml")
+    )
+    arena = tree.find("arena")
+    surface = MeshSurface(arena.find("mesh[@id='world_mesh']").get("file"))
+
+    def xyz(node, attr="position"):
+        return tuple(map(float, node.get(attr).split(",")))
+
+    robots = arena.findall("bunker/body") + arena.findall("drone/body")
+    assert len(robots) == 6
+    for body in robots:
+        x, y, z = xyz(body)
+        platform = surface._restricted(x, x, y, y, 7.4, 7.6)
+        assert 0 < z - platform.height(x, y) < 0.2
+
+    props = tree.findall("media/photorealism/scenery/prop")
+    targets = [xyz(p) for p in props if Path(p.get("model")).parent.name == "props"]
+    assert len(targets) == 10
+    assert min(z for _, _, z in targets) < -8
+    assert any(0.9 < z < 1.5 for _, _, z in targets)
+
+    crossings = tree.findall("loop_functions/patrol")
+    assert len(crossings) == 4
+    for patrol in crossings:
+        box = arena.find(f"box[@id='{patrol.get('entity')}']")
+        start = xyz(box.find("body"))
+        end = xyz(patrol, "end")
+        assert math.dist(start, end) > 2
+        width, depth, height = xyz(box, "size")
+        x0, x1 = sorted((start[0], end[0]))
+        y0, y1 = sorted((start[1], end[1]))
+        z = start[2]
+        assert end[2] == z
+        lane = surface._restricted(
+            x0 - width / 2,
+            x1 + width / 2,
+            y0 - depth / 2,
+            y1 + depth / 2,
+            z - 0.05,
+            z + height,
+        )
+        assert lane.hi[:, 2].max() < z
+        for x, y, _ in (start, end):
+            assert 0 < z - lane.height(x, y) < 0.05
+
+
 @pytest.mark.parametrize("rate", [15, 101, float("nan"), float("inf")])
 def test_lidar_rate_must_be_representable_by_physics_ticks(tmp_path, cfg, rate):
     config = yaml.safe_load(yaml.safe_dump(cfg))

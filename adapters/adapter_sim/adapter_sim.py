@@ -29,7 +29,7 @@ import websockets
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Twist
 from nav2_msgs.action import FollowPath
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
 from nav_msgs.msg import Path as NavPath
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -83,6 +83,13 @@ from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
     navigation_failure_reason,
+)
+from adapters.cbf_avoidance import (
+    GroundCbfConfig,
+    GroundCbfFilter,
+    StaticGridBarrier,
+    apply_ground_cbf,
+    body_twist_to_world_velocity,
 )
 from adapters.peer_separation import (
     DEFAULT_BRAKE_DECEL_MPS2,
@@ -517,6 +524,29 @@ class RobotBridge(
             robot_id,
             aerial_peer_ids=fleet_aerial_ids,
         )
+        # Phase 3: reciprocal shifted-point CBF-QP multi-robot collision avoidance.
+        self.cbf_radius_m = max(
+            0.35, float(getattr(spec, "footprint_radius", 0.48) or 0.48)
+        )
+        self._world_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._last_cbf_result = None
+        if is_ground_platform(spec):
+            self._ground_cbf: GroundCbfFilter | None = GroundCbfFilter(
+                GroundCbfConfig(
+                    ego_radius_m=self.cbf_radius_m,
+                    max_linear_mps=float(self.LOCAL_FENCE_LIMITS["max_speed_mps"]),
+                )
+            )
+            self._cbf_static_grid: StaticGridBarrier | None = StaticGridBarrier()
+            node.create_subscription(
+                OccupancyGrid,
+                f"/{robot_id}/mgg/local_planner/traversability",
+                self._on_traversability_grid,
+                self._latched_qos(),
+            )
+        else:
+            self._ground_cbf = None
+            self._cbf_static_grid = None
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
         self._nav_recovered_at = 0.0
@@ -841,15 +871,50 @@ class RobotBridge(
             perfect_override=getattr(self, "_comms_perfect_debug", False),
         )
 
+    def _on_traversability_grid(self, msg: OccupancyGrid) -> None:
+        grid = getattr(self, "_cbf_static_grid", None)
+        if grid is None:
+            return
+        info = msg.info
+        grid.update(
+            msg.data,
+            int(info.width),
+            int(info.height),
+            float(info.resolution),
+            float(info.origin.position.x),
+            float(info.origin.position.y),
+            frame_id=getattr(msg.header, "frame_id", ""),
+            stamp_s=time.monotonic(),
+        )
+
+    def linear_velocity(self) -> tuple[float, float, float]:
+        """Current world/odom-frame linear velocity (vx, vy, vz) in m/s."""
+        return getattr(self, "_world_velocity", (0.0, 0.0, 0.0))
+
+    def is_cooperative_autonomy(self) -> bool:
+        """True while autonomously executing a route (shares 50/50 CBF responsibility)."""
+        return bool(
+            getattr(self, "_nav_execution_enabled", False)
+            and getattr(self, "nav_status", None) == "active"
+        )
+
     def _on_odom(self, msg: Odometry) -> None:
         """Wheel odometry — a FALLBACK only. See map_pose() for why."""
         p = msg.pose.pose
+        yaw = yaw_of(p.orientation)
         self._odom_topic_pose = {
             "x": p.position.x,
             "y": p.position.y,
             "z": p.position.z,
-            "yaw": yaw_of(p.orientation),
+            "yaw": yaw,
         }
+        try:
+            lin = msg.twist.twist.linear
+            self._world_velocity = body_twist_to_world_velocity(
+                yaw, float(lin.x), float(lin.y), float(lin.z)
+            )
+        except Exception:
+            pass
         # The measured speed, for the local motion fence.
         speed = odometry_speed(msg)
         if speed is not None:
@@ -1485,13 +1550,14 @@ class RobotBridge(
             self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
 
     def _on_nav_cmd_vel(self, msg) -> None:
-        """Relay Nav2's smoothed command, capped by the local motion fence."""
+        """Relay Nav2's smoothed command through reciprocal CBF-QP and the local motion fence."""
         if not self._nav_execution_enabled:
             return
         with goal_lock_if_free(self) as held:
             if not held or not self._nav_execution_enabled:
                 return
-            super()._on_nav_cmd_vel(local_fence_command(self, msg))
+            filtered = apply_ground_cbf(self, msg, time.monotonic())
+            super()._on_nav_cmd_vel(local_fence_command(self, filtered))
 
     def _local_motion_clock(self):
         # Motion advances on /clock. A paused/unstarted simulator has no
@@ -2286,6 +2352,10 @@ class RobotBridge(
                 odometry = (f"{self.id}/odom", self.navigation_frame.lstrip("/"))
                 # A v2 local path, which MGG certified around observed peers.
                 local_fence = getattr(self, "_local_fence", None)
+                cbf_active = bool(
+                    getattr(self, "_ground_cbf", None) is not None
+                    and callable(getattr(coordinator, "peer_kinematics_in_map", None))
+                )
                 verdict = monitor.observe(
                     time.monotonic(),
                     self.map_pose(),
@@ -2293,6 +2363,7 @@ class RobotBridge(
                     path=plan if frame in odometry else None,
                     active=active,
                     certified_route=bool(local_fence is not None and local_fence.armed),
+                    cbf_active=cbf_active,
                 )
                 if verdict is not None:
                     reason = verdict.reason()
@@ -2760,7 +2831,9 @@ def peer_separation_monitor(
         max_speed_mps=RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"],
         stop_distance_m=config.get("peer_stop_distance_m"),
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
-        brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
+        brake_decel_mps2=config.get(
+            "peer_brake_decel_mps2", RobotBridge.LOCAL_FENCE_LIMITS["deceleration_mps2"]
+        ),
         robot_id=robot_id,
         settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
         aerial_peer_ids=aerial_peer_ids,

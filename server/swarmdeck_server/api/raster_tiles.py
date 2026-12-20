@@ -36,6 +36,9 @@ ZBIN_M = 0.01
 Z_OFFSET = 32768
 Z_RANGE = 65536
 UNKNOWN, FREE, OCCUPIED = -1, 0, 100
+CEILING_ABOVE_ORIGIN_M = 0.8
+RAY_DOMINANCE_MIN_SWEEPS = 4
+RAY_DOMINANCE_OBS_RATIO = 0.5
 
 
 @dataclass
@@ -120,8 +123,23 @@ def contribution(points: np.ndarray, origins: np.ndarray, spans: np.ndarray):
     result = Contribution(points=int(len(points)))
     if not len(points):
         return result
-    tile_rows, tile_cols, keys, result.dropped = pack_points(points)
-    counted = _group(tile_rows, tile_cols, keys)
+    packed_points = points
+    if len(origins) > 0 and len(spans) > 0:
+        keep = np.ones(len(points), dtype=bool)
+        for k in range(len(origins)):
+            start, end = int(spans[k, 0]), int(spans[k, 1])
+            if end > start:
+                keep[start:end] = (
+                    points[start:end, 2]
+                    <= float(origins[k, 2]) + CEILING_ABOVE_ORIGIN_M
+                )
+        packed_points = points[keep]
+    if len(packed_points):
+        tile_rows, tile_cols, keys, result.dropped = pack_points(packed_points)
+        counted = _group(tile_rows, tile_cols, keys)
+    else:
+        counted = {}
+        result.dropped = 0
     cell = DEFAULT_CELL_M
     low = points[:, :2].min(axis=0) - DEFAULT_MARGIN_M
     high = points[:, :2].max(axis=0) + DEFAULT_MARGIN_M
@@ -235,8 +253,10 @@ def classify(tile: TileCounts | None) -> np.ndarray:
     grid = np.full(TILE_CELLS, UNKNOWN, dtype=np.int8)
     if tile is None:
         return grid.reshape(TILE, TILE)
+    ray_map = np.zeros(TILE_CELLS, dtype=np.int64)
     if len(tile.rays):
         grid[tile.rays] = FREE
+        ray_map[tile.rays] = tile.ray_counts
     if len(tile.keys):
         cells, zoff = np.divmod(tile.keys, Z_RANGE)
         z = (zoff - Z_OFFSET + 0.5) * ZBIN_M
@@ -253,9 +273,15 @@ def classify(tile: TileCounts | None) -> np.ndarray:
         ground = z[low_bin] + (z[high_bin] - z[low_bin]) * (target - lower)
         ground = np.repeat(ground, np.diff(np.append(starts, len(cells))))
         band = (z >= ground + OBSTACLE_MIN_M) & (z <= ground + OBSTACLE_MAX_M)
-        occupied = np.logical_or.reduceat(band, starts)
-        grid[cells[starts]] = FREE
-        grid[cells[starts][occupied]] = OCCUPIED
+        obs_counts = np.add.reduceat(np.where(band, counts, 0), starts)
+        uniq_cells = cells[starts]
+        rc = ray_map[uniq_cells]
+        occupied = (obs_counts > 0) & (
+            (rc < RAY_DOMINANCE_MIN_SWEEPS)
+            | (obs_counts >= RAY_DOMINANCE_OBS_RATIO * rc)
+        )
+        grid[uniq_cells] = FREE
+        grid[uniq_cells[occupied]] = OCCUPIED
     return grid.reshape(TILE, TILE)
 
 

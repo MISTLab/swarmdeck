@@ -38,6 +38,7 @@
   import { postLiveReplicaGoal } from './liveReplicaFrame';
   import { droneGoalRefusal, mapClickGoal } from '../fleet/flightStatus';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
+  import { replicaNetworkTransforms } from './mapFrames';
   import { Map3DScene } from './Map3DScene';
   import { GaussianFetch } from './gaussianFetch';
   import { RenderLoop } from './renderLoop';
@@ -56,9 +57,11 @@
     showSensors = false,
     showPlans = true,
     showNetwork = false,
+    initialYaw,
     trails = new Map<string, { x: number; y: number }[]>(),
     onCameraInteraction,
-    onCursorChange
+    onCursorChange,
+    onYawChange
   }: {
     active?: boolean;
     follow?: boolean;
@@ -68,9 +71,11 @@
     showSensors?: boolean;
     showPlans?: boolean;
     showNetwork?: boolean;
+    initialYaw?: number;
     trails?: Map<string, { x: number; y: number }[]>;
     onCameraInteraction?: () => void;
     onCursorChange?: (coords: { x: number; y: number } | null) => void;
+    onYawChange?: (yaw: number) => void;
   } = $props();
 
   let canvas = $state<HTMLCanvasElement | null>(null);
@@ -167,6 +172,27 @@
   export function resetRotation() {
     if (!scene) return;
     scene.resetRotation();
+    requestRender();
+  }
+
+  let lastReportedYaw: number | null = null;
+  function notifyYaw() {
+    if (!scene) return;
+    if (lastReportedYaw === null || Math.abs(scene.yaw - lastReportedYaw) > 1e-4) {
+      lastReportedYaw = scene.yaw;
+      onYawChange?.(scene.yaw);
+    }
+  }
+
+  export function getYaw(): number | null {
+    return scene ? scene.yaw : null;
+  }
+
+  export function setYaw(yaw: number) {
+    if (!scene || !Number.isFinite(yaw)) return;
+    scene.yaw = yaw;
+    scene.updateCamera();
+    notifyYaw();
     requestRender();
   }
 
@@ -431,8 +457,12 @@
         actions.offerTakeoff(id, refusal);
         return Promise.reject(new Error(`${robotDisplayName(id)}: ${refusal}`));
       }
-      // A drone flies above the displayed surface the click hit.
-      const goal = mapClickGoal(ground, surface, robot);
+      // A drone flies above the displayed surface the click hit; when clicking
+      // unknown space with exploreIfUnknown enabled, fly level at the drone's
+      // current altitude (matching 2D map clicks).
+      const drawn = robotsOnMap().find((entry) => entry.robot_id === id);
+      const fallbackZ = navigation.exploreIfUnknown ? (drawn?.pose?.z ?? robot?.pose?.z) : undefined;
+      const goal = mapClickGoal(ground, surface, robot, fallbackZ);
       if (!goal) return Promise.reject(new Error(`${robotDisplayName(id)}: no mapped surface under the click`));
       // As armed when the click started, not as armed now.
       const exploreHere = intent.exploreHereRobot === id;
@@ -541,6 +571,15 @@
     });
 
     if (updateLayers) {
+      const networkTransforms = tacticalReplica
+        ? replicaNetworkTransforms(
+            mapRobots.live?.frame,
+            tacticalReplica.componentId,
+            fleet.robots,
+            (robotId) => mapRobots.telemetry(robotId),
+            performance.now()
+          )
+        : undefined;
       scene.layers.update({
         robots,
         trails,
@@ -549,6 +588,7 @@
         showPlans: showPlans && (!tacticalReplica || liveTactical),
         showSensors: showSensors && (!tacticalReplica || liveTactical),
         showNetwork: showNetwork && (!tacticalReplica || liveTactical),
+        networkTransforms,
         time,
         getGroundZ
       });
@@ -570,6 +610,7 @@
     }
 
     streamLoad?.setFocus([scene.target.x, scene.target.y, scene.target.z]);
+    notifyYaw();
     scene.render();
   }
 
@@ -648,6 +689,10 @@
 
     try {
       scene = new Map3DScene(canvas);
+      if (typeof initialYaw === 'number' && Number.isFinite(initialYaw)) {
+        scene.yaw = initialYaw;
+      }
+      notifyYaw();
       scene.terrain.setRenderMode(renderMode);
       scene.terrain.setColorMode(colorMode);
       scene.terrain.setPointSize(pointSize);

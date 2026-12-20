@@ -438,10 +438,46 @@ def test_real_bridge_splice_results_and_stop_identity(
     handle.result.set_result(NS(status=4))
     assert executor.on_route_reached.call_count == 1
     assert bridge.nav_status == "succeeded"
+    assert bridge.mode == "idle"
+    assert bridge.goal is None
+    assert bridge.planned_path == []
     executor.begin("EXPLORE", bridge._goal_generation)
     accept(clients)
     bridge.cancel_goal()
     assert executor.session_id is None and not executor.active
+
+
+def test_follow_route_terminal_reached_and_failed_reset_mode_to_idle(local_rig):
+    bridge, executor, clients = local_rig
+    bridge.mode = "nav"
+    bridge.goal = {"x": 8.0, "y": 0.0}
+    bridge.planned_path = [{"x": 0.0, "y": 0.0}, {"x": 8.0, "y": 0.0}]
+    bridge._local_planned_path = [{"x": 0.0, "y": 0.0}]
+    bridge._global_planned_path = [{"x": 8.0, "y": 0.0}]
+
+    executor.begin("FOLLOW_ROUTE", 3, goal={"x": 8.0, "y": 0.0}, tolerance_m=0.15)
+    accept(clients)
+    executor._reached()
+    assert bridge.nav_status == "succeeded"
+    assert bridge.mode == "idle"
+    assert bridge.goal is None
+    assert bridge.planned_path == []
+    assert bridge._local_planned_path == []
+    assert bridge._global_planned_path == []
+
+    # Recovery must NOT clear mode to idle; terminal _fail() MUST clear it.
+    bridge.mode = "nav"
+    bridge.goal = {"x": 8.0, "y": 0.0}
+    bridge.planned_path = [{"x": 8.0, "y": 0.0}]
+    executor.begin("FOLLOW_ROUTE", 3, goal={"x": 8.0, "y": 0.0}, tolerance_m=0.15)
+    accept(clients)
+    executor._start_recovery("Failed to make progress", 10.0)
+    assert bridge.mode == "nav"
+    executor._fail("boxed_in")
+    assert bridge.nav_status == "failed"
+    assert bridge.mode == "idle"
+    assert bridge.goal is None
+    assert bridge.planned_path == []
 
 
 def test_local_path_uses_measured_odometry_frame_not_goal_frame(local_rig):
@@ -885,6 +921,46 @@ def test_recoverable_controller_failure_is_retried(local_rig, monkeypatch, reaso
     assert bridge.splice_path.call_count == 2
 
 
+def test_collision_veto_reports_blocked_to_mgg(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    executor.controller_finished(
+        "failed", "RegulatedPurePursuitController detected collision ahead!"
+    )
+    states = [
+        call.args[0].state
+        for call in executor.feedback_publisher.publish.call_args_list
+    ]
+    assert "blocked" in states
+    assert executor.active and executor._recovering
+
+
+def test_repeated_unspecified_abort_reports_blocked_on_second_failure(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig)
+    executor.on_local_path(wire(executor, sequence=5))
+    assert fail_and_recover(local_rig, clock, DISCARDED_GOAL)
+    first_states = [
+        call.args[0].state
+        for call in executor.feedback_publisher.publish.call_args_list
+    ]
+    assert "blocked" not in first_states
+    executor.feedback_publisher.publish.reset_mock()
+    executor.controller_finished("failed", DISCARDED_GOAL)
+    second_states = [
+        call.args[0].state
+        for call in executor.feedback_publisher.publish.call_args_list
+    ]
+    assert "blocked" in second_states
+
+
 def test_unrecoverable_controller_failure_still_ends_the_session(local_rig):
     bridge, executor, _ = local_rig
     begin(local_rig)
@@ -1122,7 +1198,7 @@ def test_turn_on_the_spot_is_driven_here(local_rig):
     executor.on_local_path(turn_wire(executor, 1.0))
     assert not bridge.splice_path.called and executor.path is not None
     executor.tick(time.monotonic())
-    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == 0.6
+    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == 0.85
     yaw[0] = 0.9
     executor.tick(time.monotonic())
     # Turned: the segment retires and MGG plans on from the new heading.
@@ -1140,10 +1216,10 @@ def test_turn_on_the_spot_that_never_gets_round_fails(local_rig):
     bridge.pub_cmd = Mock()
     executor.on_local_path(turn_wire(executor, -1.0))
     executor.tick(time.monotonic())
-    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
+    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.85
     start = time.monotonic()
     for tenth in range(1, 160):  # The turn's 15 s, seen pass.
-        yaw[0] += 0.018  # Slipping the other way: moving, never turned.
+        yaw[0] = (tenth % 3) * 0.5  # Slipping the other way: moving, never turned.
         executor.tick(start + tenth * 0.1)
     assert bridge.nav_status == "failed" and not executor.active
     assert executor.reason == "turn on the spot timed out"
@@ -1186,6 +1262,15 @@ def test_commanded_motion_judges_rpps_turn_for_a_stalled_robot():
     assert commanded((0.0, 0.16), (0.0, 0.0))[-1]
     # The same rate made is a slow turn.
     assert not any(commanded((0.0, 0.16), (0.0, 0.16), seconds=10))
+
+
+def test_commanded_motion_does_not_flag_blocked_when_moving_linearly_below_min_travel():
+    # Botman curving at ~0.13 m/s (-0.16 rad/s): 2 s travel is 0.26 m (< 0.30)
+    # while turn is -0.32 rad (>= 0.30). Moving 0.22 m (85% of commanded travel)
+    # must NOT be flagged blocked just because abs(travel) < BLOCKED_MIN_TRAVEL_M.
+    assert not any(commanded((0.13, -0.16), (0.11, -0.025), seconds=4.0))
+    # A genuinely jammed robot moving < 25% of commanded travel still triggers.
+    assert commanded((0.25, 0.0), (0.05, 0.0))[-1]
 
 
 def test_commanded_motion_does_not_judge_commands_that_cancel_out():
@@ -1635,3 +1720,75 @@ def test_a_route_asked_past_the_terminal_tilt_is_refused_at_once(local_rig):
     )
     assert executor.begin("FOLLOW_ROUTE", 3, goal=goal, tolerance_m=0.3)
     assert executor.active
+
+
+def test_dropped_guidance_mode_reply_recovers_on_retry(local_rig):
+    """If mggplanner_node respawns before answering SetLocalMode, tick() retries
+    only the missing client instead of freezing forever waiting for _ready."""
+    bridge, executor, clients = local_rig
+    goal = {"x": 8.0, "y": 0.0, "frame_id": "map"}
+    assert executor.begin("FOLLOW_ROUTE", 3, goal=goal, tolerance_m=0.3)
+    # Local planner (client 0) accepts; global planner (client 1) never replies.
+    clients[0].futures[-1].set_result(NS(accepted=True, reason="", epoch=1))
+    assert not executor._ready
+    assert clients[1].call_async.call_count == 1
+    # Before 3 s: no retry yet.
+    start = executor._mode_requested_at
+    executor.tick(start + 2.0)
+    assert clients[1].call_async.call_count == 1
+    # After 3 s: missing client 1 is retried with the same session/request_id.
+    executor.tick(start + 3.1)
+    assert clients[1].call_async.call_count == 2
+    assert clients[0].call_async.call_count == 1
+    clients[1].futures[-1].set_result(NS(accepted=True, reason="", epoch=1))
+    assert executor._ready
+    executor.on_local_path(wire(executor))
+    assert executor.path is not None
+
+
+def test_silent_guidance_resyncs_respawned_planner(local_rig, monkeypatch):
+    """If mggplanner_node crashes and respawns idle mid-navigation, tick() re-sends
+    SetLocalPlannerMode after 5 s of guidance silence and resets _guidance_sequence
+    so fresh sequence_id=1 messages from the respawned planner are accepted."""
+    bridge, executor, clients = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "FOLLOW_ROUTE")
+    assert clients[1].call_async.call_count == 1
+    # Initial guidance up to sequence 18.
+    executor.on_guidance(
+        NS(
+            session_id=executor.session_id,
+            sequence_id=18,
+            kind=1,
+            header=NS(frame_id="map"),
+            target=NS(x=18.0, y=0.0, z=0.0),
+            route=[],
+            reason="global route",
+        )
+    )
+    assert executor._guidance_sequence == 18
+    # Advance 4 s: no resync yet.
+    clock[0] += 4.0
+    executor.tick(clock[0])
+    assert clients[1].call_async.call_count == 1
+    # Advance past 5 s of silence: tick() re-sends mode to client 1 and resets sequence.
+    clock[0] += 1.5
+    executor.tick(clock[0])
+    assert clients[1].call_async.call_count == 2
+    assert clients[0].call_async.call_count == 1
+    assert executor._guidance_sequence == 0
+    # Respawned planner starts sequence_id from 1; it must be accepted.
+    executor.on_guidance(
+        NS(
+            session_id=executor.session_id,
+            sequence_id=1,
+            kind=1,
+            header=NS(frame_id="map"),
+            target=NS(x=18.0, y=0.0, z=0.0),
+            route=[],
+            reason="respawned route",
+        )
+    )
+    assert executor._guidance_sequence == 1
+    assert executor._guidance_reason == "respawned route"

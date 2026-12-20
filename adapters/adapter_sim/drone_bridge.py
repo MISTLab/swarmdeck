@@ -565,6 +565,8 @@ class DroneBridge(RobotBridge):
             fleet_cfg, spec.flight, spec.footprint_radius, spec.base_height
         )
         super().__init__(node, robot_id, http_url, platform, **kwargs)
+        self.is_aerial = True
+        self.cbf_radius_m = max(0.35, float(self.flight_config.footprint_radius_m))
         shared_scouting_exclusions(self)
         self.lidar_z = spec.lidar_z
         self.battery_model = DroneBattery(
@@ -872,6 +874,18 @@ class DroneBridge(RobotBridge):
             self._reach_sent = (now, reach)
 
     # ------------------------------------------------------------ ROS input
+
+    def linear_velocity(self) -> tuple[float, float, float]:
+        """Current odom-frame 3D velocity (vx, vy, vz) in m/s for peer kinematics."""
+        v = getattr(self, "_velocity", None)
+        if v is not None and len(v) >= 3:
+            return (float(v[0]), float(v[1]), float(v[2]))
+        return super().linear_velocity()
+
+    def is_cooperative_autonomy(self) -> bool:
+        """True while airborne and actively executing an autonomous trajectory."""
+        state = getattr(getattr(self, "supervisor", None), "state", None)
+        return bool(state == AIRBORNE and getattr(self, "nav_status", None) == "active")
 
     def _on_odom(self, msg) -> None:
         super()._on_odom(msg)

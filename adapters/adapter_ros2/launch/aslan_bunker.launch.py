@@ -40,7 +40,6 @@ def generate_launch_description() -> LaunchDescription:
     imu_topic = LaunchConfiguration("imu_topic")
 
     ouster_share = Path(get_package_share_directory("ouster_ros"))
-    bunker_share = Path(get_package_share_directory("bunker_base"))
 
     ouster = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(ouster_share / "launch/driver.launch.py")),
@@ -189,14 +188,30 @@ def generate_launch_description() -> LaunchDescription:
         condition=IfCondition(start_slam),
     )
 
-    bunker = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            str(bunker_share / "launch/bunker_base.launch.py")
-        ),
-        launch_arguments={
-            "port_name": can_interface,
-            "use_sim_time": "false",
-        }.items(),
+    bunker = Node(
+        package="bunker_base",
+        executable="bunker_base_node",
+        output="screen",
+        emulate_tty=True,
+        arguments=[
+            "--ros-args",
+            "--log-level",
+            "bunker:=warn",
+            "--log-level",
+            "bunker_base_node:=warn",
+        ],
+        parameters=[
+            {
+                "use_sim_time": False,
+                "port_name": can_interface,
+                "odom_frame": "odom",
+                "base_frame": "base_link",
+                "odom_topic_name": "odom",
+                "is_bunker_mini": True,
+                "simulated_robot": False,
+                "control_rate": 50,
+            }
+        ],
         condition=IfCondition(start_base),
     )
 

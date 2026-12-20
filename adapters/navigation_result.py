@@ -8,7 +8,8 @@ import re
 # certification withdrawal. Not the controller's verdict on the path, so it is
 # retried as one: fleet6-integ7-r2 robot_1's Return Home ended "controller
 # failed" on one such abort (sim 1312.1).
-DISCARDED_GOAL = "aborted with no error: Nav2 discarded the goal unrun"
+UNSPECIFIED_ABORT = "aborted with no error: controller aborted without diagnostics"
+DISCARDED_GOAL = UNSPECIFIED_ABORT
 
 
 def is_recoverable_controller_failure(reason) -> bool:
@@ -27,7 +28,7 @@ def is_recoverable_controller_failure(reason) -> bool:
         and re.search(
             r"\bcontroller patience exceeded\b|\bfailed_to_make_progress\b"
             r"|\bno valid trajectories\b|\bno[ _]valid[ _]control\b"
-            r"|\binvalid[ _]path\b"
+            r"|\binvalid[ _]path\b|\bdetected collision ahead\b|\bcollision ahead\b"
             r"|(?:^|;\s*)error_code=104(?:\s*;|\s*$)"
             r"|" + re.escape(DISCARDED_GOAL),
             reason,

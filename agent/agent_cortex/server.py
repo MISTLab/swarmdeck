@@ -261,7 +261,13 @@ def build_system_prompt(
         "progressing media packets, "
         "SSH, and the profile's required containers in one command.\n"
         "- Telemetry only: `python scripts/robot_tool.py list`.\n"
-        "- Vision/detections: `python scripts/robot_tool.py see <robot_id>`.\n"
+        "- Vision / what a robot sees: `python scripts/robot_tool.py see <robot_id>` "
+        "(captures a live camera snapshot JPEG from the robot's RTSP stream and reports "
+        "current vs historical detections). Always inspect the saved `Live Camera Frame` "
+        "JPEG file with `read_file` to describe what is actually visible in the robot's "
+        "camera field of view (room/hallway layout, doorways, obstacles, people, objects), "
+        "and clearly distinguish live visual observations from older detector tracks. "
+        "Use `python scripts/robot_tool.py snap <robot_id>` to capture a fresh frame only.\n"
         "- Deploy/restart only when explicitly requested: `python "
         "scripts/robot_tool.py deploy <profile>`. Use profile `scout` for tars_0.\n"
         "- Navigation: `python scripts/robot_tool.py navigate <robot_id> --x <x> --y <y>`.\n"
@@ -372,7 +378,7 @@ async def post_chat(req: ChatRequest) -> Response:
         attachment_text = (
             "\nAttached Media/Images:\n"
             + "\n".join(attachment_lines)
-            + "\n(You can use view_file to inspect image details or pixel contents.)\n"
+            + "\n(You can use read_file or view_file to inspect image details or pixel contents.)\n"
         )
 
     system_prefix = build_system_prompt(

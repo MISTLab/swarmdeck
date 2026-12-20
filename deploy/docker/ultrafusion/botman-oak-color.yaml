@@ -1,0 +1,17 @@
+%YAML:1.0
+---
+model_type: PINHOLE
+camera_name: oak_rgb
+image_width: 1280
+image_height: 720
+distortion_parameters:
+  k1: 0.11087303
+  k2: -0.27776837
+  p1: -0.00095779
+  p2: 0.00052287
+  k3: 0.21560227
+projection_parameters:
+  fx: 1017.5782470703125
+  fy: 1017.5782470703125
+  cx: 612.1245727539062
+  cy: 388.58673095703125
