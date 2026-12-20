@@ -255,10 +255,10 @@ class StaticPointCloudBarrier3D:
         self._snapshot: tuple[np.ndarray, float] | None = None
 
     def update(self, points_xyz: np.ndarray, stamp_s: float = 0.0) -> None:
-        pts = np.asarray(points_xyz, dtype=float)
+        pts = np.asarray(points_xyz, dtype=np.float32)
         if pts.ndim != 2 or pts.shape[1] < 3 or pts.shape[0] == 0:
             return
-        self._snapshot = (pts[:, :3].copy(), float(stamp_s))
+        self._snapshot = (np.ascontiguousarray(pts[:, :3]), float(stamp_s))
 
     def nearest_obstacles(
         self,
@@ -278,48 +278,55 @@ class StaticPointCloudBarrier3D:
         if now_s is not None and updated_at > 0.0:
             if now_s - updated_at > max_age_s:
                 return []
-        p0 = np.asarray(pos, dtype=float)
-        diff = points - p0[None, :]
-        d2 = np.sum(diff * diff, axis=1)
-        mask = (d2 <= search_radius_m * search_radius_m) & (
-            d2 >= min_self_radius_m * min_self_radius_m
-        )
+        px0 = np.float32(pos[0])
+        py0 = np.float32(pos[1])
+        pz0 = np.float32(pos[2])
+        dx = points[:, 0] - px0
+        dy = points[:, 1] - py0
+        dz = points[:, 2] - pz0
+        d2 = dx * dx + dy * dy + dz * dz
+        r_max2 = np.float32(search_radius_m * search_radius_m)
+        r_min2 = np.float32(min_self_radius_m * min_self_radius_m)
+        mask = (d2 <= r_max2) & (d2 >= r_min2)
         if not np.any(mask):
             return []
         pts = points[mask]
-        diff = diff[mask]
+        dx = dx[mask]
+        dy = dy[mask]
+        dz = dz[mask]
         d2 = d2[mask]
 
         if peers:
             keep = np.ones(pts.shape[0], dtype=bool)
             for peer in peers:
-                pr = peer.radius_m + peer_mask_margin_m
-                p_diff = pts - np.array([peer.x, peer.y, peer.z], dtype=float)[None, :]
-                keep &= np.sum(p_diff * p_diff, axis=1) > pr * pr
+                pr = np.float32(peer.radius_m + peer_mask_margin_m)
+                pdx = pts[:, 0] - np.float32(peer.x)
+                pdy = pts[:, 1] - np.float32(peer.y)
+                pdz = pts[:, 2] - np.float32(peer.z)
+                keep &= (pdx * pdx + pdy * pdy + pdz * pdz) > pr * pr
             if not np.any(keep):
                 return []
-            pts, diff, d2 = pts[keep], diff[keep], d2[keep]
+            pts = pts[keep]
+            dx = dx[keep]
+            dy = dy[keep]
+            dz = dz[keep]
+            d2 = d2[keep]
 
-        # 8 directional octants (+/-x, +/-y, +/-z)
+        # 8 directional octants (+/-x, +/-y, +/-z), vectorized across octants
         octant = (
-            ((diff[:, 0] >= 0.0).astype(int) << 2)
-            | ((diff[:, 1] >= 0.0).astype(int) << 1)
-            | (diff[:, 2] >= 0.0).astype(int)
+            ((dx >= 0.0).astype(np.int8) << 2)
+            | ((dy >= 0.0).astype(np.int8) << 1)
+            | (dz >= 0.0).astype(np.int8)
         )
-        best: dict[int, tuple[float, float, float, float]] = {}
-        for i in range(pts.shape[0]):
-            key = int(octant[i])
-            dist2 = float(d2[i])
-            prev = best.get(key)
-            if prev is None or dist2 < prev[0]:
-                best[key] = (
-                    dist2,
-                    float(pts[i, 0]),
-                    float(pts[i, 1]),
-                    float(pts[i, 2]),
-                )
-        ordered = sorted(best.values(), key=lambda t: t[0])[: self.max_points]
-        return [(ox, oy, oz) for _d2, ox, oy, oz in ordered]
+        best: list[tuple[float, float, float, float]] = []
+        for key in range(8):
+            in_oct = octant == key
+            if np.any(in_oct):
+                idx = int(np.argmin(np.where(in_oct, d2, np.inf)))
+                p = pts[idx]
+                best.append((float(d2[idx]), float(p[0]), float(p[1]), float(p[2])))
+        best.sort(key=lambda t: t[0])
+        return [(ox, oy, oz) for _d2, ox, oy, oz in best[: self.max_points]]
 
 
 @dataclass(frozen=True)

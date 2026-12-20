@@ -857,7 +857,7 @@ def main(argv=None) -> int:
             )
             arr = np.frombuffer(raw, dtype=dtype, count=n_avail)[::4]
             xyz = np.column_stack((arr["x"], arr["y"], arr["z"])).astype(
-                np.float64, copy=False
+                np.float32, copy=False
             )
             finite = np.all(np.isfinite(xyz), axis=1)
             if np.any(finite):
