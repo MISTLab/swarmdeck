@@ -601,3 +601,88 @@ def test_static_barriers_thread_safe_under_concurrent_updates():
         t.join(timeout=2.0)
 
     assert not errors, f"Concurrent barrier access failed: {errors}"
+
+
+def test_ground_cbf_passthrough_when_peer_distant_in_narrow_corridor():
+    """Live aslan_0 + botman_0 incident: a parked peer 4.86 m away must NEVER
+    trigger static wall repulsion or reverse a rover in a narrow corridor."""
+    cbf = GroundCbfFilter(
+        GroundCbfConfig(ego_radius_m=0.55, max_linear_mps=1.5, max_angular_radps=0.9)
+    )
+    botman = PeerKinematics(
+        robot_id="botman_0",
+        x=4.9669,
+        y=-8.5887,
+        z=-0.0025,
+        vx=0.0,
+        vy=0.0,
+        vz=0.0,
+        yaw=-2.6178,
+        radius_m=0.55,
+        is_aerial=False,
+        cooperative=False,
+    )
+    corridor_walls = [
+        (2.65, -12.65),
+        (2.75, -12.55),
+        (1.15, -12.45),
+        (1.25, -12.65),
+        (2.15, -13.45),
+        (2.45, -12.85),
+    ]
+    for yaw_deg in (-90, -75, -60, -45, -30, 0, 90, 180):
+        res = cbf.filter(
+            2.03,
+            -12.46,
+            0.0,
+            math.radians(yaw_deg),
+            0.0,
+            0.0,
+            v_nom=0.45,
+            omega_nom=0.0,
+            peers=[botman],
+            static_obstacles=corridor_walls,
+        )
+        assert not res.active, f"CBF unexpectedly active at yaw={yaw_deg}: {res}"
+        assert res.linear_mps == pytest.approx(0.45)
+        assert res.angular_radps == pytest.approx(0.0)
+
+
+def test_ground_cbf_never_reverses_forward_command_and_stops_on_reverse_peer():
+    """CBF must never invert a forward command into reverse, and must stop
+    cleanly (never swerve off track) if a peer blocks a certified reverse path."""
+    cbf = GroundCbfFilter(
+        GroundCbfConfig(ego_radius_m=0.55, max_linear_mps=1.5, max_angular_radps=0.9)
+    )
+    # Tight head-on peer + tight corridor walls right beside ego: must never reverse.
+    peer_ahead = PeerKinematics(
+        "botman_0", 1.25, 0.0, 0.0, -0.5, 0.0, 0.0, math.pi, 0.55, False, False
+    )
+    tight_walls = [(0.3, 0.45), (0.3, -0.45), (0.6, 0.45), (0.6, -0.45)]
+    res_fwd = cbf.filter(
+        0.0, 0.0, 0.0, 0.0, 0.3, 0.0, 0.45, 0.0, [peer_ahead], tight_walls
+    )
+    assert res_fwd.active
+    assert res_fwd.linear_mps >= 0.0, f"CBF reversed a forward command: {res_fwd}"
+
+    # Certified MGG reverse escape with distant peer passes through untouched.
+    peer_far = PeerKinematics(
+        "botman_0", 4.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55, False, False
+    )
+    res_rev_ok = cbf.filter(
+        0.0, 0.0, 0.0, 0.0, -0.2, 0.0, -0.35, 0.0, [peer_far], tight_walls
+    )
+    assert not res_rev_ok.active
+    assert res_rev_ok.linear_mps == pytest.approx(-0.35)
+    assert res_rev_ok.angular_radps == pytest.approx(0.0)
+
+    # Certified MGG reverse escape with peer directly behind stops cleanly (no tail swerve).
+    peer_behind = PeerKinematics(
+        "botman_0", -1.25, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.55, False, False
+    )
+    res_rev_stop = cbf.filter(
+        0.0, 0.0, 0.0, 0.0, -0.2, 0.0, -0.35, 0.0, [peer_behind], tight_walls
+    )
+    assert res_rev_stop.active
+    assert res_rev_stop.linear_mps == pytest.approx(0.0)
+    assert res_rev_stop.angular_radps == pytest.approx(0.0)

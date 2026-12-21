@@ -330,6 +330,15 @@ class LocalMotionFence:
         if not self.armed or not math.isfinite(progress):
             self.speed_cap_mps = 0.0
             return _twist(cmd, (0.0,) * 6)
+        # Hard direction invariant: never relay unauthorized reverse velocity on
+        # a forward-only certified path, nor forward velocity on a pure reverse
+        # escape path.
+        reverse_flags = getattr(self.path, "reverse", ())
+        if reverse_flags:
+            if not any(reverse_flags) and values[0] < 0.0:
+                values = (0.0, values[1], values[2], values[3], values[4], values[5])
+            elif all(reverse_flags) and values[0] > 0.0:
+                values = (0.0, values[1], values[2], values[3], values[4], values[5])
         remaining = self.boundary_m - progress
         root = self.bounds.braking_speed(remaining)
         cap = min(root, self.bounds.max_speed_mps)

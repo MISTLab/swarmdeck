@@ -407,3 +407,39 @@ def test_route_hold_keeps_blocked_commands_from_the_watchdog():
     assert bridge.published == []
     bridge._nav_route_blocked = False
     assert local_fence_tick(bridge, now=0.04) is False, "waits for a new command"
+
+
+def test_fence_enforces_path_direction_blocks_unauthorized_reverse():
+    """Forward paths never relay negative linear.x; reverse paths never relay positive linear.x."""
+    fence = LocalMotionFence(QUALIFIED)
+    fwd = local_path_for(straight(end=6.0), commit_m=4.0)
+    fence.arm("s1", fwd)
+
+    blocked_rev = fence.limit(twist(-0.35, -0.4), 0.5, 0.0, 0.0)
+    assert blocked_rev.linear.x == pytest.approx(0.0)
+    assert blocked_rev.angular.z == pytest.approx(-0.4)
+    allowed_fwd = fence.limit(twist(0.45, 0.1), 0.5, 0.45, 0.0)
+    assert allowed_fwd.linear.x == pytest.approx(0.45)
+
+    poses = fwd.poses
+    rev = LocalPath(
+        session_id="s1",
+        request_id="req-1",
+        epoch=1,
+        sequence_id=2,
+        extends_sequence_id=0,
+        map_revision=1,
+        guidance_sequence_id=0,
+        kind=START,
+        prefix_length=1,
+        commit_length_m=4.0,
+        poses=poses,
+        reverse=(True,) * len(poses),
+        reaches_goal=False,
+        plan=fwd.plan,
+    )
+    fence.arm("s1", rev)
+    blocked_fwd = fence.limit(twist(0.40, 0.0), 0.5, 0.0, 0.0)
+    assert blocked_fwd.linear.x == pytest.approx(0.0)
+    allowed_rev = fence.limit(twist(-0.35, 0.0), 0.5, 0.35, 0.0)
+    assert allowed_rev.linear.x == pytest.approx(-0.35)
