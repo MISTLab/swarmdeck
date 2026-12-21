@@ -318,6 +318,21 @@ def qualified_peer_frame(peer, frame, cross_domain):
     return clean if clean.startswith(prefix) else f"{prefix}{clean}"
 
 
+def should_relay_peer_pose(payload: str, robot: str, *, outbound: bool) -> bool:
+    """Return True when a ``/swarmdeck/peer_poses`` JSON payload should cross
+    the local <-> peer-domain bridge without echoing back to its sender."""
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    sender = str(data.get("robot_id") or "")
+    if not sender:
+        return False
+    return sender == robot if outbound else sender != robot
+
+
 class Announcements:
     """Logs once when a neighbour has no transform and once when it gains one."""
 
@@ -453,6 +468,32 @@ def run(robot, peers, source):
                         f"{robot}: bridging map_authority and /mgg/graphs "
                         f"(robot_id={own_id}) across peer domain {peer_domain}"
                     )
+
+            # Bridge 10 Hz /swarmdeck/peer_poses (Phase 3 CBF-QP kinematics)
+            # across peer_domain so hardware robots on distinct ROS_DOMAIN_IDs
+            # exchange live 3D positions & velocities once C-SLAM merges them.
+            peer_pose_tx = peer_node.create_publisher(
+                String, "/swarmdeck/peer_poses", 20
+            )
+            local_pose_rx = node.create_publisher(String, "/swarmdeck/peer_poses", 20)
+
+            def on_local_peer_pose(msg):
+                if should_relay_peer_pose(msg.data, robot, outbound=True):
+                    peer_pose_tx.publish(msg)
+
+            def on_peer_peer_pose(msg):
+                if should_relay_peer_pose(msg.data, robot, outbound=False):
+                    local_pose_rx.publish(msg)
+
+            node.create_subscription(
+                String, "/swarmdeck/peer_poses", on_local_peer_pose, 20
+            )
+            peer_node.create_subscription(
+                String, "/swarmdeck/peer_poses", on_peer_peer_pose, 20
+            )
+            node.get_logger().info(
+                f"{robot}: bridging /swarmdeck/peer_poses across peer domain {peer_domain}"
+            )
 
             peer_executor = SingleThreadedExecutor(context=peer_ctx)
             peer_executor.add_node(peer_node)
