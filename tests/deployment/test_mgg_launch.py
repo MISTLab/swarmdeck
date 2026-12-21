@@ -2188,32 +2188,76 @@ def test_jazzy_humble_interop_dds_profile_isolates_ros_discovery_info():
     import xml.etree.ElementTree as ET
 
     repo = Path(__file__).parents[2]
-    xml_path = repo / "deploy/dds/fastdds_jazzy_humble_interop.xml"
-    assert xml_path.is_file()
-    root = ET.fromstring(xml_path.read_text())
     ns = {"f": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
-    writers = root.findall(".//f:data_writer[@profile_name='ros_discovery_info']", ns)
-    readers = root.findall(".//f:data_reader[@profile_name='ros_discovery_info']", ns)
-    assert len(writers) == 1 and len(readers) == 1
-    assert (
-        writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
-        == "jazzy_discovery"
-    )
-    assert (
-        readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
-        == "jazzy_discovery"
-    )
+    for filename in (
+        "fastdds_jazzy_humble_interop.xml",
+        "fastdds_local_jazzy_humble_interop.xml",
+        "fastdds_peer_eno1_interop.xml",
+    ):
+        xml_path = repo / "deploy/dds" / filename
+        assert xml_path.is_file(), filename
+        root = ET.fromstring(xml_path.read_text())
+        writers = root.findall(
+            ".//f:data_writer[@profile_name='ros_discovery_info']", ns
+        )
+        readers = root.findall(
+            ".//f:data_reader[@profile_name='ros_discovery_info']", ns
+        )
+        assert len(writers) == 1 and len(readers) == 1
+        assert (
+            writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+            == "jazzy_discovery"
+        )
+        assert (
+            readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+            == "jazzy_discovery"
+        )
 
     aslan_compose = (repo / "deploy/compose/docker-compose.robot-aslan.yml").read_text()
     botman_compose = (
         repo / "deploy/compose/docker-compose.robot-botman.yml"
     ).read_text()
     peer_compose = (repo / "deploy/compose/docker-compose.robot-peer.yml").read_text()
-    assert "fastdds_jazzy_humble_interop.xml" in aslan_compose
-    assert "fastdds_jazzy_humble_interop.xml" in botman_compose
+    assert "fastdds_local_jazzy_humble_interop.xml" in aslan_compose
+    assert "fastdds_peer_eno1_interop.xml" in aslan_compose
+    assert "fastdds_local_jazzy_humble_interop.xml" in botman_compose
+    assert "fastdds_peer_eno1_interop.xml" in botman_compose
     assert "fastdds_jazzy_humble_interop.xml" in peer_compose
     assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in aslan_compose
     assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in botman_compose
+
+
+def test_robot_poses_receives_peer_dds_profile_when_cross_domain(
+    launch_module, monkeypatch
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "339e3a8e-222f-433f-b948-fc9b2428d158")
+    monkeypatch.setenv("SWARMDECK_PEER_DOMAIN_ID", "60")
+    monkeypatch.setenv(
+        "SWARMDECK_PEER_DDS_PROFILE",
+        "/app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml",
+    )
+    nodes = launch_module.robot_nodes(
+        "aslan_0",
+        "map",
+        "/aslan_0/mgg/odom",
+        "/tf",
+        "/tf_static",
+        "/tmp/hardware.yaml",
+        False,
+        robot_index=1,
+        peers=["botman_0"],
+        robot_poses="cslam",
+    )
+    poses = [n for n in nodes if getattr(n, "name", "") == "aslan_0_robot_poses"]
+    assert len(poses) == 1
+    assert poses[0].additional_env == {
+        "FASTRTPS_DEFAULT_PROFILES_FILE": (
+            "/app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml"
+        )
+    }
+    for n in nodes:
+        if getattr(n, "name", "") != "aslan_0_robot_poses":
+            assert not getattr(n, "additional_env", None)
 
 
 def test_sim_fleet_communication_range_and_multi_drone_sharing(

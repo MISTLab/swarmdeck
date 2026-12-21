@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Loopback-isolated UDPv4-only Fast DDS profile for short-lived single-robot
+  health probes and lightweight single-robot Humble containers (TF broadcasters,
+  CAN base driver, IMU, RTSP media).
+
+  Restricts UDPv4 to 127.0.0.1 so SPDP multicast (239.255.0.1) never leaks onto
+  the ad-hoc mesh (eno1), LiDAR VLAN (eno1.2), or Docker bridges, while avoiding
+  host /dev/shm segment allocations.
+-->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>swarmdeck_udp_lo</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>127.0.0.1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="swarmdeck_local_udp_only" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>swarmdeck_udp_lo</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Fast DDS profile for cross-robot ROS 2 Jazzy peer processes (peer_mapping and
+  robot_poses.py) on Jetson robots whose mesh link is eno1 (Aslan, Botman).
+
+  TWO SEPARATE UDPv4 TRANSPORTS ARE REQUIRED:
+  - swarmdeck_udp_lo (127.0.0.1): Fast DDS 2.14 skips loopback locators when a
+    single transport has both 127.0.0.1 and a non-loopback interface, which
+    prevents loopback-isolated Humble participants (fastdds_local_*.xml) from
+    discovering peer_mapping or robot_poses. A dedicated loopback transport
+    guarantees reliable local discovery across Humble and Jazzy.
+  - swarmdeck_udp_eno1 (eno1): carries cross-robot domain-60 traffic (C-SLAM
+    keyframes/closures, /mgg/graphs, /<robot>/map_authority, /swarmdeck/peer_poses)
+    strictly on the ad-hoc mesh interface, keeping SPDP multicast off the Ouster
+    LiDAR VLAN (eno1.2) and Docker bridges (br-*).
+-->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>swarmdeck_udp_lo</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>127.0.0.1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>swarmdeck_udp_eno1</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>eno1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="swarmdeck_peer_eno1_interop" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>swarmdeck_udp_lo</transport_id>
+          <transport_id>swarmdeck_udp_eno1</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+
+    <data_writer profile_name="ros_discovery_info">
+      <qos>
+        <durability>
+          <kind>TRANSIENT_LOCAL</kind>
+        </durability>
+        <reliability>
+          <kind>RELIABLE</kind>
+        </reliability>
+        <partition>
+          <names>
+            <name>jazzy_discovery</name>
+          </names>
+        </partition>
+      </qos>
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_writer>
+
+    <data_reader profile_name="ros_discovery_info">
+      <qos>
+        <durability>
+          <kind>TRANSIENT_LOCAL</kind>
+        </durability>
+        <reliability>
+          <kind>RELIABLE</kind>
+        </reliability>
+        <partition>
+          <names>
+            <name>jazzy_discovery</name>
+          </names>
+        </partition>
+      </qos>
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_reader>
+  </profiles>
+</dds>

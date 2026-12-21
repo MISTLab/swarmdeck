@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Loopback-isolated Fast DDS profile for single-robot Humble containers that
+  exchange full Ouster point clouds or RGB-D frames on the same host.
+
+  Combines a 16 MiB shared-memory segment (see fastdds_large_data.xml) with
+  UDPv4 restricted to 127.0.0.1 via interfaceWhiteList so SPDP multicast
+  (239.255.0.1) and unicast traffic never leave the robot onto the ad-hoc
+  mesh (eno1), LiDAR VLAN (eno1.2), or Docker bridges.
+-->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>swarmdeck_shm</transport_id>
+        <type>SHM</type>
+        <segment_size>16777216</segment_size>
+        <maxMessageSize>16777216</maxMessageSize>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>swarmdeck_udp_lo</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>127.0.0.1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="swarmdeck_local_large_data" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>swarmdeck_shm</transport_id>
+          <transport_id>swarmdeck_udp_lo</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

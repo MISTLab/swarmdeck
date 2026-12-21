@@ -301,22 +301,26 @@ def robot_nodes(
             )
         )
     if peers:
-        nodes.append(
-            ExecuteProcess(
-                cmd=[
-                    "python3",
-                    str(Path(__file__).with_name("robot_poses.py")),
-                    "--robot",
-                    robot,
-                    "--peers",
-                    json.dumps(list(peers)),
-                    "--robot-poses",
-                    robot_poses,
-                ],
-                name=f"{robot}_robot_poses",
-                output="screen",
-            )
-        )
+        robot_poses_kwargs = {
+            "cmd": [
+                "python3",
+                str(Path(__file__).with_name("robot_poses.py")),
+                "--robot",
+                robot,
+                "--peers",
+                json.dumps(list(peers)),
+                "--robot-poses",
+                robot_poses,
+            ],
+            "name": f"{robot}_robot_poses",
+            "output": "screen",
+        }
+        peer_dds_profile = os.environ.get("SWARMDECK_PEER_DDS_PROFILE", "").strip()
+        if peer_dds_profile and os.environ.get("SWARMDECK_PEER_DOMAIN_ID", "").strip():
+            robot_poses_kwargs["additional_env"] = {
+                "FASTRTPS_DEFAULT_PROFILES_FILE": peer_dds_profile
+            }
+        nodes.append(ExecuteProcess(**robot_poses_kwargs))
     return nodes
 
 

@@ -23,6 +23,7 @@ services:
     profiles: [peer_mapping]
     restart: unless-stopped
     environment:
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_peer_eno1_interop.xml
       SWARMDECK_HARDWARE_BOOT_ACK: "true"
       SWARMDECK_COLOR_TOPIC: "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}"
       SWARMDECK_DEPTH_TOPIC: "${SWARMDECK_DEPTH_TOPIC:-/oak/stereo/image_raw}"
@@ -49,7 +50,8 @@ services:
     environment:
       ROS_DOMAIN_ID: *ros_domain
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_jazzy_humble_interop.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_jazzy_humble_interop.xml
+      SWARMDECK_PEER_DDS_PROFILE: /app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml
       SWARMDECK_ROBOT_ID: botman_0
       SWARMDECK_ROBOT_CONFIG: /app/swarmdeck/adapters/adapter_ros2/config/bunker.yaml
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:-}"
@@ -86,7 +88,9 @@ services:
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
     environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - bash
       - -c
@@ -135,10 +139,10 @@ services:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
       # Raises the FastDDS shared-memory segment from its 512 KiB default to
-      # 16 MB. A 1.57 MB /ouster/points sample does not fit the default, which
-      # held the cloud to 2-5 Hz against a configured 10 Hz and starved
-      # SuperOdometry with it. See deploy/dds/fastdds_large_data.xml.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      # 16 MB and confines single-robot UDPv4 traffic to 127.0.0.1 so SPDP
+      # multicast never floods the ad-hoc mesh (eno1) or Ouster VLAN (eno1.2).
+      # See deploy/dds/fastdds_local_large_data.xml.
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     volumes:
       - /dev:/dev
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
@@ -160,7 +164,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/ouster/points'
@@ -189,6 +193,7 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     volumes:
       # /dev/vectornav is a udev symlink to ttyUSB0; the whole of /dev is bound
       # so the link resolves inside the container.
@@ -215,10 +220,9 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       LD_LIBRARY_PATH: "/usr/local/lib:${LD_LIBRARY_PATH:-}"
       # Raises the FastDDS shared-memory segment from its 512 KiB default to
-      # 16 MB. A 1.57 MB /ouster/points sample does not fit the default, which
-      # held the cloud to 2-5 Hz against a configured 10 Hz and starved
-      # odometry with it. See deploy/dds/fastdds_large_data.xml.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      # 16 MB and confines single-robot UDPv4 traffic to 127.0.0.1.
+      # See deploy/dds/fastdds_local_large_data.xml.
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       BOTMAN_ODOMETRY_BACKEND: ${BOTMAN_ODOMETRY_BACKEND:-ultrafusion}
@@ -242,7 +246,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /uf_ws/install/setup.sh 2>/dev/null || true &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
@@ -265,9 +269,14 @@ services:
     network_mode: host
     ipc: host
     privileged: true
+    environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     volumes:
       - /dev:/dev
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
       # RGBD by default, which is what lets duck detections become map
       # markers; see botman_oak_rgbd.yaml for the USB/CPU bandwidth it costs
       # and what remains unverified about it. `BOTMAN_OAK_PARAMS=botman_oak_rgb.yaml`
@@ -311,9 +320,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -352,9 +364,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -404,9 +419,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -482,7 +500,7 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       SWARMDECK_DETECTOR_URL: http://127.0.0.1:8091
       # The adapter also consumes full clouds; use the same SHM budget as SLAM.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
       SWARMDECK_ODOMETRY_BACKEND: ${BOTMAN_ODOMETRY_BACKEND:-ultrafusion}
       LD_LIBRARY_PATH: "/workspace/install/bunker_msgs/lib:/workspace/install/super_odometry_msgs/lib:/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH:-}"
       PYTHONPATH: "/workspace/install/bunker_msgs/local/lib/python3.10/dist-packages:/workspace/install/super_odometry_msgs/local/lib/python3.10/dist-packages:/app/swarmdeck/adapters/protocol:/app/swarmdeck:/app/adapters/protocol:/app:/opt/swarmdeck-mgg-msgs/local/lib/python3.10/dist-packages:/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages"
@@ -541,6 +559,7 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - python3
       - /app/swarmdeck/adapters/media/ros2_rtsp.py
@@ -573,9 +592,12 @@ services:
       - slam
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -623,7 +645,7 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       # footprint_cloud_to_scan reads the 1.57 MB /ouster/points RELIABLE, so it
       # needs the same enlarged segment as the writer. See the lidar service.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     command:
       - ros2
       - launch
@@ -640,7 +662,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /nav_ws/install/setup.sh &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 action list | grep -qx '/botman_0/follow_path' &&
