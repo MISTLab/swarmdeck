@@ -1744,7 +1744,7 @@ index 38cf48a..2cdc654 100644
      Vertex* existing = findNeighbourVertex(global_graph, v.robot_id, v.id);
      if (existing == nullptr) {
 diff --git a/ros2/src/mgg_core/src/ground_layer.cpp b/ros2/src/mgg_core/src/ground_layer.cpp
-index 0483207..5c75e4a 100644
+index 0483207..7c90453 100644
 --- a/ros2/src/mgg_core/src/ground_layer.cpp
 +++ b/ros2/src/mgg_core/src/ground_layer.cpp
 @@ -90,6 +90,7 @@ void GroundLayer::place(const Eigen::Vector3d& robot, double ground_z, bool clea
@@ -1814,7 +1814,7 @@ index 0483207..5c75e4a 100644
          }
 -        const double low = support_top + 1e-6;
 +        const double floor_band =
-+            resolution_ < 0.15
++            resolution_ <= 0.15 + 1e-9
 +                ? std::min(planning_.max_step_height, 1.5 * resolution_)
 +                : 0.5 * resolution_;
 +        const double low =
@@ -1954,7 +1954,7 @@ index 104c60b..6278d9b 100644
                           const LocalPathPlan& extension) {
    if (prefix.poses.empty()) return extension;
 diff --git a/ros2/src/mgg_core/src/local_planner.cpp b/ros2/src/mgg_core/src/local_planner.cpp
-index a4da555..0b104e0 100644
+index a4da555..e1feae3 100644
 --- a/ros2/src/mgg_core/src/local_planner.cpp
 +++ b/ros2/src/mgg_core/src/local_planner.cpp
 @@ -7,6 +7,7 @@
@@ -3323,7 +3323,7 @@ index a4da555..0b104e0 100644
    }
    // Only where the robot cannot turn, and only to reach somewhere behind
    // it: a candidate that sets off behind it, refused for the turn it has no
-@@ -1537,9 +2381,219 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1537,9 +2381,223 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // to go it stands and reports why.
    // A robot with room to turn but no certified turn (its nose over a drop)
    // stands on refused terrain (above): the driver has it backed out.
@@ -3514,8 +3514,7 @@ index a4da555..0b104e0 100644
 +    }
 +  }
 +  if (same && !in.executing_invalid && !prefix.poses.empty() &&
-+      !prefix.reverse.front() && !blocked_here &&
-+      std::abs(in.speed_mps) >= kStoppedSpeedMps) {
++      !prefix.reverse.front() && !blocked_here) {
 +    const auto remaining = committedPrefix(
 +        *in.executing_path, in.progress_m, pathLength(*in.executing_path));
 +    const double rem_len = pathLength(remaining);
@@ -3524,10 +3523,15 @@ index a4da555..0b104e0 100644
 +        target && !remaining.poses.empty() &&
 +        (remaining.poses.back().head<3>() - *target).norm() <=
 +            in.goal_tolerance_m + 1e-9;
++    const bool moving = std::abs(in.speed_mps) >= kStoppedSpeedMps;
 +    const bool progresses_to_aim =
 +        !aim || remaining.poses.empty() ||
-+        (remaining.poses.back().head<2>() - aim->head<2>()).norm() <
-+            (prefix.poses.back().head<2>() - aim->head<2>()).norm() + 0.10;
++        (moving
++             ? (remaining.poses.back().head<2>() - aim->head<2>()).norm() <
++                   (prefix.poses.back().head<2>() - aim->head<2>()).norm() + 0.10
++             : (reaches ||
++                (remaining.poses.back().head<2>() - aim->head<2>()).norm() + 0.10 <
++                    (in.pose.head<2>() - aim->head<2>()).norm()));
 +    if (remaining.poses.size() > 1 && progresses_to_aim &&
 +        (reaches || rem_len > pre_len + 0.05)) {
 +      auto continuation = identity;
@@ -3545,7 +3549,7 @@ index a4da555..0b104e0 100644
    // The moving executor still owns its commitment. Once measured stopped,
    // one fresh-root BREAK may replace a prefix that prevented extension.
    // Reuse this cycle's absolute deadline and identity; no prefix on the
-@@ -1551,7 +2605,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1551,7 +2609,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      stopped.sequence_id = identity.sequence_id;
      return search(stopped, deadline, profile);
    }
@@ -4230,10 +4234,10 @@ index 6e56cb4..4a754c4 100644
 +
  }  // namespace
 diff --git a/ros2/src/mgg_core/test/test_ground_layer.cpp b/ros2/src/mgg_core/test/test_ground_layer.cpp
-index d1c4170..e8fc6a7 100644
+index d1c4170..42000a3 100644
 --- a/ros2/src/mgg_core/test/test_ground_layer.cpp
 +++ b/ros2/src/mgg_core/test/test_ground_layer.cpp
-@@ -1430,5 +1430,52 @@ TEST(GroundLayer, MovingStandingDiskMatchesAFreshLayer) {
+@@ -1430,5 +1430,99 @@ TEST(GroundLayer, MovingStandingDiskMatchesAFreshLayer) {
    EXPECT_GT(admitted(fresh), 0);
    EXPECT_EQ(moved.occupancy(), fresh.occupancy());
  }
@@ -4284,6 +4288,53 @@ index d1c4170..e8fc6a7 100644
 +  EXPECT_EQ(layer.verdict({0.75, 0.05}), GroundVerdict::kAdmitted);
 +  EXPECT_EQ(layer.verdict({1.45, 0.05}), GroundVerdict::kRefusedOverhang);
 +}
++
++TEST(GroundLayer, FloorStraddling015mVoxelBoundaryIsNotMarkedOverhang) {
++  // Real-robot Aslan/Botman regression (2026-12-21): at 0.15 m resolution the
++  // legacy `resolution_ < 0.15` guard dropped floor_band to 0.075 m, causing
++  // flat floor returns straddling the -0.600 m boundary (within max_step_height
++  // = 0.17 m) to be refused as kRefusedOverhang.
++  struct Straddle015Map : mgg_test::TerrainFixture {
++    Straddle015Map() : mgg_test::TerrainFixture(0.15, makeTops()) {}
++    static std::map<std::pair<std::int64_t, std::int64_t>, double> makeTops() {
++      std::map<std::pair<std::int64_t, std::int64_t>, double> t;
++      for (int x = -25; x <= 25; ++x)
++        for (int y = -25; y <= 25; ++y) t[{x, y}] = -0.608;
++      return t;
++    }
++    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
++      return Eigen::AlignedBox3d(Eigen::Vector3d(-3.75, -3.75, -2.1),
++                                 Eigen::Vector3d(3.75, 3.75, 1.95));
++    }
++    VoxelStatus getBoxStatus(const Eigen::Vector3d& p,
++                             const Eigen::Vector3d& size,
++                             bool stop) const override {
++      const double zmin = p.z() - size.z() / 2.0;
++      const double zmax = p.z() + size.z() / 2.0;
++      // Floor noise straddling -0.600 m up to -0.50 m (+0.108 m above -0.608 m,
++      // strictly within max_step_height = 0.17 m).
++      if (p.x() >= 0.45 && p.x() <= 1.05 && std::abs(p.y()) <= 0.30 &&
++          zmin <= -0.50 && zmax >= -0.60)
++        return VoxelStatus::kOccupied;
++      // Genuine knee-high obstacle at -0.40..-0.20 m (+0.208 m above floor).
++      if (p.x() >= 1.50 && p.x() <= 2.10 && std::abs(p.y()) <= 0.30 &&
++          zmin <= -0.20 && zmax >= -0.40)
++        return VoxelStatus::kOccupied;
++      return mgg_test::TerrainFixture::getBoxStatus(p, size, stop);
++    }
++  };
++  Straddle015Map map;
++  PlanningParams p = planning();
++  p.max_step_height = 0.17;
++  p.max_ground_height = 0.63;
++  RobotParams r = robot();
++  r.size = {0.68, 0.60, 0.25};
++  GroundLayer layer(map, p, r);
++  layer.reset({0.0, 0.0, 0.022}, -0.608);
++  finish(layer);
++  EXPECT_EQ(layer.verdict({0.75, 0.075}), GroundVerdict::kAdmitted);
++  EXPECT_EQ(layer.verdict({1.80, 0.075}), GroundVerdict::kRefusedOverhang);
++}
  }  // namespace
  }  // namespace mgg
 diff --git a/ros2/src/mgg_core/test/test_local_path.cpp b/ros2/src/mgg_core/test/test_local_path.cpp
@@ -4315,10 +4366,10 @@ index 9ae9bf8..e03b6c8 100644
 +  EXPECT_TRUE(pathHasAmbiguousLoop(lasso));
 +}
 diff --git a/ros2/src/mgg_core/test/test_local_planner.cpp b/ros2/src/mgg_core/test/test_local_planner.cpp
-index fc4799e..6c2a708 100644
+index fc4799e..2779ae6 100644
 --- a/ros2/src/mgg_core/test/test_local_planner.cpp
 +++ b/ros2/src/mgg_core/test/test_local_planner.cpp
-@@ -2747,3 +2747,1043 @@ TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
+@@ -2747,3 +2747,1101 @@ TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
    ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
    EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
  }
@@ -5361,6 +5412,64 @@ index fc4799e..6c2a708 100644
 +  into_wall.poses = {StateVec(0.0, 0.0, 0.63, 0.0), StateVec(-0.30, 0.0, 0.63, 0.0)};
 +  into_wall.reverse = {true, true};
 +  EXPECT_FALSE(planner.pathStillCertified(into_wall, 0.0));
++}
++
++TEST(LocalPlanner, StoppedRobotTurningOnValidExecutingPathContinuesWithoutBreak) {
++  // While rotating in place or accelerating from rest (speed_mps == 0) on a
++  // still-certified executing path that already reaches the goal past its
++  // committed prefix, MGG must continue with EXTEND instead of firing repeated
++  // BREAK restarts that zero cmd_vel every cycle.
++  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
++  for (int x = -30; x <= 30; ++x)
++    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
++  mgg_test::LocalScene s;
++  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
++  // Dead-end wall right past the goal at x = 2.65 so lattice search from the
++  // prefix end cannot extend further and hits prefix_rejected_edge.
++  s.map.solids.push_back(Eigen::AlignedBox3d(
++      Eigen::Vector3d(2.65, -2.0, 0.05), Eigen::Vector3d(3.2, 2.0, 1.2)));
++
++  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
++  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
++  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
++  s.planning.max_ground_height = 0.63;
++  s.planning.max_step_height = 0.17;
++  s.planning.v_max = 1.5;
++
++  GroundLayerParams gparams;
++  gparams.window_size_m = {8.0, 8.0};
++  GroundLayer layer(s.map, s.planning, s.robot, gparams);
++  layer.reset({0.0, 0.0, 0.63}, 0.0);
++  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
++
++  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
++  auto in = s.inputs();
++  in.pose = StateVec(0.0, 0.0, 0.63, 0.0);
++  in.speed_mps = 0.0;
++  in.grid_resolution_m = 0.35;
++  in.target = Eigen::Vector3d(2.0, 0.0, 0.63);
++  in.goal_tolerance_m = 0.15;
++  in.allow_path_reuse = false;
++  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
++
++  const auto first = planner.plan(in, {});
++  ASSERT_TRUE(first.path) << first.reason << " / " << first.blocked_cause;
++  ASSERT_TRUE(first.path->reaches_goal);
++
++  // Next cycle while still turning/starting from rest (speed_mps == 0,
++  // progress == 0) with updated guidance_sequence_id: must EXTEND, not BREAK.
++  auto next = in;
++  next.executing_path = *first.path;
++  next.executing_invalid = false;
++  next.progress_m = 0.0;
++  next.speed_mps = 0.0;
++  next.guidance_sequence_id = first.path->guidance_sequence_id + 1;
++  next.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
++
++  const auto second = planner.plan(next, {});
++  ASSERT_TRUE(second.path) << second.reason << " / " << second.blocked_cause;
++  EXPECT_EQ(second.path->kind, LocalPathKind::kExtend);
++  EXPECT_EQ(second.path->extends_sequence_id, first.path->sequence_id);
 +}
 diff --git a/ros2/src/mgg_core/test/test_path_smoother.cpp b/ros2/src/mgg_core/test/test_path_smoother.cpp
 new file mode 100644

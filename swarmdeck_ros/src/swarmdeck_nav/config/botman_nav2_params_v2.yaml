@@ -29,16 +29,22 @@ controller_server:
     FollowPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
       desired_linear_vel: 1.5
-      lookahead_dist: 0.80
-      min_lookahead_dist: 0.30
-      max_lookahead_dist: 1.50
+      lookahead_dist: 0.90
+      min_lookahead_dist: 0.45
+      max_lookahead_dist: 1.80
       lookahead_time: 1.0
       use_velocity_scaled_lookahead_dist: true
       allow_reversing: false
       use_rotate_to_heading: true
-      rotate_to_heading_angular_vel: 0.85
-      rotate_to_heading_min_angle: 0.26
-      max_angular_accel: 3.2
+      rotate_to_heading_angular_vel: 0.90
+      # Allow gentle curves up to ~37 deg to flow smoothly without stopping
+      # forward motion, while genuine sharp turns pivot cleanly on the spot.
+      rotate_to_heading_min_angle: 0.65
+      # RPP clamps rotateToHeading against odom.twist.angular.z + max_angular_accel * dt.
+      # From rest on /laser_odometry (twist ~ 0), 3.2 rad/s^2 capped commands at 0.16 rad/s,
+      # below Bunker Mini track breakaway stiction. Let velocity_smoother (OPEN_LOOP) own
+      # angular acceleration smoothing instead.
+      max_angular_accel: 20.0
       transform_tolerance: 0.5
       min_approach_linear_velocity: 0.12
       approach_velocity_scaling_dist: 0.6
@@ -47,7 +53,7 @@ controller_server:
       # vetoes unknown terrain cells.
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      regulated_linear_scaling_min_radius: 1.8
+      regulated_linear_scaling_min_radius: 1.67
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.55
@@ -57,20 +63,20 @@ controller_server:
     FollowReversePath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
       desired_linear_vel: 1.5
-      lookahead_dist: 0.80
-      min_lookahead_dist: 0.30
-      max_lookahead_dist: 1.50
+      lookahead_dist: 0.90
+      min_lookahead_dist: 0.45
+      max_lookahead_dist: 1.80
       lookahead_time: 1.0
       use_velocity_scaled_lookahead_dist: true
       allow_reversing: true
       use_rotate_to_heading: false
-      max_angular_accel: 3.2
+      max_angular_accel: 20.0
       transform_tolerance: 0.5
       min_approach_linear_velocity: 0.12
       approach_velocity_scaling_dist: 0.6
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      regulated_linear_scaling_min_radius: 1.8
+      regulated_linear_scaling_min_radius: 1.67
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.55
@@ -139,12 +145,12 @@ velocity_smoother:
   ros__parameters:
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
-    scale_velocities: false
+    scale_velocities: true
     velocity_timeout: 0.5
     max_velocity: [1.5, 0.0, 1.0]
     min_velocity: [-1.5, 0.0, -1.0]
-    max_accel: [1.2, 0.0, 2.0]
-    max_decel: [-1.2, 0.0, -2.0]
+    max_accel: [0.65, 0.0, 2.5]
+    max_decel: [-0.90, 0.0, -2.5]
     deadband_velocity: [0.0, 0.0, 0.0]
     odom_topic: /laser_odometry
     odom_duration: 0.1

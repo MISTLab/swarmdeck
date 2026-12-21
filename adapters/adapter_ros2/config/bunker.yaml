@@ -118,7 +118,7 @@ battery_voltage_max: 26.1
 local_motion_fence:
   qualified: true
   max_speed_mps: 1.5
-  deceleration_mps2: 1.2
+  deceleration_mps2: 0.9
   latency_s: 0.15
 
 # Objective planning via onboard MGG for navigate and return-home goals.
