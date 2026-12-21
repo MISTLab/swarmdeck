@@ -65,7 +65,8 @@
     drawReviewedObjects,
     drawRobots,
     drawScaleBar,
-    hitTestReviewedObject
+    hitTestReviewedObject,
+    reviewedObjectPosition
   } from './mapLayers';
 
   let host = $state<HTMLDivElement | null>(null);
@@ -1042,8 +1043,9 @@
     {@const activeObj = activeDetectionId
       ? (review.proposalOf(activeDetectionId) ?? review.entityOf(activeDetectionId))
       : null}
-    {@const activeGrid = activeObj
-      ? mapStore.worldToGrid(activeObj.position.x, activeObj.position.y)
+    {@const activePos = activeObj ? reviewedObjectPosition(activeObj) : null}
+    {@const activeGrid = activePos
+      ? mapStore.worldToGrid(activePos.x, activePos.y)
       : null}
     {@const activeScreen = activeGrid ? screenOf(activeGrid.gx, activeGrid.gy) : null}
 

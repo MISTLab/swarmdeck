@@ -67,3 +67,73 @@ export function resolveNetworkOverlayFrame(
   }
   return { placed: true, transform: isLocal ? undefined : fallbackTransform };
 }
+
+export interface DetectionPositionSource {
+  position: { x: number; y: number };
+  robot_ids: readonly string[];
+  robot_positions?: Record<string, { x: number; y: number; count: number }>;
+}
+
+/**
+ * Place a reviewed detection (entity or proposal) in the frame of the currently
+ * displayed 2D raster or 3D replica.
+ *
+ * When the object carries per-robot local navigation-frame centroids
+ * (`robot_positions`), each contributing robot present in `frames` is projected
+ * by its exact frame transform and combined by observation count. When
+ * `robot_positions` is absent (older server or legacy persisted record),
+ * single-robot objects still reproject via `robotNavigationTransform`, while
+ * legacy/mock views with `frames === undefined` pass `object.position` through.
+ * Returns `null` when `frames` is explicit and none of the detecting robots
+ * belong to the displayed frame.
+ */
+export function detectionPositionInFrame(
+  object: DetectionPositionSource,
+  frames: FrameTransforms,
+  robotNavigationTransform?: (robotId: string) => Pose | undefined
+): { x: number; y: number } | null {
+  if (frames === undefined) return object.position;
+
+  const localEntries = object.robot_positions ? Object.entries(object.robot_positions) : [];
+  if (localEntries.length > 0) {
+    let sumX = 0;
+    let sumY = 0;
+    let total = 0;
+    for (const [robotId, local] of localEntries) {
+      const target = frames[robotId];
+      if (!target || !(local.count > 0)) continue;
+      const placed = applyPlanarTransform(planarTransform(target), local);
+      sumX += placed.x * local.count;
+      sumY += placed.y * local.count;
+      total += local.count;
+    }
+    return total > 0 ? { x: sumX / total, y: sumY / total } : null;
+  }
+
+  if (object.robot_ids.length === 0) return object.position;
+  const placedIds = object.robot_ids.filter((id) => Boolean(frames[id]));
+  if (placedIds.length === 0) return null;
+
+  if (object.robot_ids.length === 1 && robotNavigationTransform) {
+    const rid = object.robot_ids[0];
+    const source = robotNavigationTransform(rid);
+    const target = frames[rid];
+    if (source && target) {
+      const yaw = target.yaw - source.yaw;
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      return applyPlanarTransform(
+        {
+          x: target.x - source.x * c + source.y * s,
+          y: target.y - source.x * s - source.y * c,
+          yaw,
+          c,
+          s
+        },
+        object.position
+      );
+    }
+  }
+
+  return object.position;
+}

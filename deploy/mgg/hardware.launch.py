@@ -256,8 +256,8 @@ def generate_launch_description():
             "--base-frame",
             config["base_frame"],
             f"--self-box={_self_mask_box_arg(config)}",
-            "--stride=4",
-            "--min-period-s=0.20",
+            f"--stride={int(planner.get('cloud_stride', 4))}",
+            f"--min-period-s={float(planner.get('cloud_min_period_s', 0.20)):.2f}",
             "--veil-jump-m=0.15",
         ]
         if abs(odom_z_offset) > 1e-6:

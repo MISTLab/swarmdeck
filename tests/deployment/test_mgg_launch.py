@@ -710,7 +710,7 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.18)
     assert settings["RobotParams.size_extension"] == pytest.approx([0.01, 0.01, 0.05])
     assert settings["PlanningParams.departure_reverse_allowed"] is True
-    assert settings["ground_recheck_s"] == pytest.approx(0.05)
+    assert settings["ground_recheck_s"] == pytest.approx(0.08)
     assert settings["PlanningParams.max_inclination"] == pytest.approx(0.5236)
     assert settings["PlanningParams.max_cross_slope"] == pytest.approx(
         math.radians(25.0)
@@ -741,8 +741,8 @@ def test_hardware_launch_wires_shifted_odom_for_aslan(launch_module, monkeypatch
     assert "--odom-z-offset=-0.5050" in shim.cmd
     assert "/platform_0/mgg/odom" in shim.cmd
     assert "--self-box=-0.520,0.280,-0.360,0.360,-0.530,0.350" in shim.cmd
-    assert "--stride=4" in shim.cmd
-    assert "--min-period-s=0.20" in shim.cmd
+    assert "--stride=6" in shim.cmd
+    assert "--min-period-s=0.25" in shim.cmd
     assert "--veil-jump-m=0.15" in shim.cmd
     assert "--level-cloud" in shim.cmd
     for exe in ("mggplanner_node", "mgg_local_planner_node"):

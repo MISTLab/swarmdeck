@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { padExclusionRings } from '../map/padExclusions';
 import { decalPose, mapFrameZ, routePositions, type MapPoint3D } from './mapFrames';
-import { resolveNetworkOverlayFrame } from '../map/overlayFrame';
+import {
+  detectionPositionInFrame,
+  resolveNetworkOverlayFrame,
+  type FrameTransforms
+} from '../map/overlayFrame';
 import type { Pose } from '$lib/types/protocol';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
@@ -133,6 +137,7 @@ export class Map3DLayers {
     showSensors: boolean;
     showNetwork: boolean;
     networkTransforms?: Record<string, Pose>;
+    detectionTransforms?: FrameTransforms;
     time: number;
     getGroundZ?: (x: number, y: number) => number;
   }) {
@@ -153,15 +158,36 @@ export class Map3DLayers {
         options.showTrails,
         options.getGroundZ
       );
+    const detectionFramesKey = options.detectionTransforms
+      ? JSON.stringify(
+          Object.entries(options.detectionTransforms)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([id, pose]) => [
+              id,
+              Math.round(pose.x * 1000),
+              Math.round(pose.y * 1000),
+              Math.round(pose.yaw * 10000)
+            ])
+        )
+      : '';
+    const enabledRobotsKey = fleet.robots
+      .filter((r) => fleet.isEnabled(r.robot_id))
+      .map((r) => r.robot_id)
+      .sort()
+      .join(',');
     if (
       changed('detections', [
         review.proposals,
         review.entities,
         review.selected,
-        review.highlighted
+        review.highlighted,
+        mapStore.viewMode,
+        mapStore.viewRobot,
+        enabledRobotsKey,
+        detectionFramesKey
       ])
     )
-      this.updateDetections(options.time, options.getGroundZ);
+      this.updateDetections(options.time, options.getGroundZ, options.detectionTransforms);
     if (changed('loops', loopDependencies(robots, options.showPlans, mapStore.slamGraphs)))
       this.updateLoopClosures(options.showPlans);
     this.updateNetworkDecal(
@@ -365,18 +391,30 @@ export class Map3DLayers {
     }
   }
 
-  private updateDetections(time: number, getGroundZ?: (x: number, y: number) => number) {
+  private updateDetections(
+    time: number,
+    getGroundZ?: (x: number, y: number) => number,
+    detectionTransforms?: FrameTransforms
+  ) {
     this.clearGroup(this.detectionsGroup);
 
     const items = [...review.proposals, ...review.entities];
     for (const item of items) {
-      const isProposal = 'provisional' in item || review.proposals.some((p) => p.id === item.id);
+      const enabled = item.robot_ids.filter((id) => fleet.isEnabled(id));
+      if (!enabled.length) continue;
+      if (mapStore.viewMode === 'local' && !enabled.includes(mapStore.viewRobot ?? '')) continue;
+      const pos = detectionPositionInFrame(
+        item,
+        detectionTransforms,
+        (id) => fleet.get(id)?.navigation_transform
+      );
+      if (!pos) continue;
       const color = new THREE.Color(detectionCatalog.colorOf(item.class));
       const isSelected = review.selected === item.id || review.highlighted === item.id;
-      const z = getGroundZ ? getGroundZ(item.position.x, item.position.y) : 0.0;
+      const z = getGroundZ ? getGroundZ(pos.x, pos.y) : 0.0;
 
       const group = new THREE.Group();
-      group.position.set(item.position.x, item.position.y, z + 0.35);
+      group.position.set(pos.x, pos.y, z + 0.35);
       group.userData = { detectionId: item.id, isDetection: true };
 
       // 3D Target crystal beacon (Octahedron)

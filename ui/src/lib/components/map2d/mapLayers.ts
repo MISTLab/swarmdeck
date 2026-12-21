@@ -7,7 +7,7 @@ The functions intentionally receive the current viewport and layer toggles;
 they remain stateless apart from the trail history supplied by the component. */
 
 import { padExclusionRings } from '../map/padExclusions.ts';
-import { resolveNetworkOverlayFrame } from '../map/overlayFrame.ts';
+import { detectionPositionInFrame, resolveNetworkOverlayFrame } from '../map/overlayFrame.ts';
 import { displayedRoute, type MapRobot, type RoutePoint } from '../map/mapRobot.ts';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
@@ -150,6 +150,18 @@ function reviewVisible(robotIds: string[]): boolean {
   return true;
 }
 
+/** Place a reviewed entity or proposal in the frame of the displayed 2D raster. */
+export function reviewedObjectPosition(
+  object: DetectionEntity | DetectionProposal
+): { x: number; y: number } | null {
+  if (!reviewVisible(object.robot_ids)) return null;
+  return detectionPositionInFrame(
+    object,
+    mapStore.info?.transforms,
+    (id) => fleet.get(id)?.navigation_transform
+  );
+}
+
 export interface ReviewedObjectHit {
   id: string;
   kind: 'entity' | 'proposal';
@@ -181,8 +193,9 @@ export function hitTestReviewedObject(
     object: DetectionEntity | DetectionProposal,
     kind: ReviewedObjectHit['kind']
   ) => {
-    if (!reviewVisible(object.robot_ids)) return;
-    const grid = mapStore.worldToGrid(object.position.x, object.position.y);
+    const pos = reviewedObjectPosition(object);
+    if (!pos) return;
+    const grid = mapStore.worldToGrid(pos.x, pos.y);
     if (!grid) return;
     const screen = screenOf(grid.gx, grid.gy);
     const distance = Math.hypot(screen.sx - sx, screen.sy - sy);
@@ -215,8 +228,9 @@ export function drawReviewedObjects(ctx: CanvasRenderingContext2D, screenOf: Scr
 
   ctx.setLineDash([3, 3]);
   for (const proposal of proposals) {
-    if (!reviewVisible(proposal.robot_ids)) continue;
-    const g = mapStore.worldToGrid(proposal.position.x, proposal.position.y);
+    const pos = reviewedObjectPosition(proposal);
+    if (!pos) continue;
+    const g = mapStore.worldToGrid(pos.x, pos.y);
     if (!g) continue;
     const { sx, sy } = screenOf(g.gx, g.gy);
     const color = detectionCatalog.colorOf(proposal.class);
@@ -241,8 +255,9 @@ export function drawReviewedObjects(ctx: CanvasRenderingContext2D, screenOf: Scr
 
   ctx.setLineDash([]);
   for (const entity of entities) {
-    if (!reviewVisible(entity.robot_ids)) continue;
-    const g = mapStore.worldToGrid(entity.position.x, entity.position.y);
+    const pos = reviewedObjectPosition(entity);
+    if (!pos) continue;
+    const g = mapStore.worldToGrid(pos.x, pos.y);
     if (!g) continue;
     const { sx, sy } = screenOf(g.gx, g.gy);
     const color = detectionCatalog.colorOf(entity.class);

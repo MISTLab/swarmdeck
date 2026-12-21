@@ -102,6 +102,9 @@ exploration:
     body_height_m: 0.4
     allow_unknown_lattice_body: true
     use_depth_in_local_planner: false
+    cloud_stride: 6
+    cloud_min_period_s: 0.25
+    ground_recheck_s: 0.08
     local_map_resolution_m: 0.10
     local_map_window_size_m: [9.0, 9.0, 3.6]
     local_lattice_resolution_m: 0.35
