@@ -233,7 +233,7 @@ index 5e96ed5..c295138 100644
                           const LocalPathPlan& extension);
  }  // namespace mgg
 diff --git a/ros2/src/mgg_core/include/mgg_core/local_planner.h b/ros2/src/mgg_core/include/mgg_core/local_planner.h
-index 278dfae..727d746 100644
+index 278dfae..f46cf6c 100644
 --- a/ros2/src/mgg_core/include/mgg_core/local_planner.h
 +++ b/ros2/src/mgg_core/include/mgg_core/local_planner.h
 @@ -25,7 +25,7 @@ inline constexpr double kLocalPlanningBudgetS = 0.3;
@@ -257,7 +257,15 @@ index 278dfae..727d746 100644
    // A stopped robot with somewhere to go and refused terrain under its
    // footprint on every way there: every candidate refused at its
    // certificate was refused for that (footprint_on_refused_terrain), or for
-@@ -268,6 +273,7 @@ class LocalPlanner {
+@@ -236,6 +241,7 @@ class LocalPlanner {
+     travel_from_.reset();
+     blocked_.reset();
+     straight_from_.reset();
++    back_out_sequence_ = 0;
+     last_full_search_time_ = {};
+     last_search_target_.reset();
+     cache_.flushAll();
+@@ -268,6 +274,7 @@ class LocalPlanner {
    /// poses are the track's, headings as it drove) the body is at the poses'
    /// headings, not turned along the segment. Cells inside the robot's own
    /// body where it stands, while it stands, are passed over (standing_pose_).
@@ -265,7 +273,7 @@ index 278dfae..727d746 100644
    bool drivenEdgeClear(const StateVec& from, const StateVec& to, bool own_track = false) const;
    /// The pose the robot's body has been in whose footprint lies within
    /// DrivenPoses' tolerance of the body's at `position` facing `heading`,
-@@ -302,6 +308,7 @@ class LocalPlanner {
+@@ -302,6 +309,7 @@ class LocalPlanner {
    /// facing away from its travel, whichever end of it is nearer the first
    /// pose's heading.
    bool footprintsOffRefusedTerrain(const LocalPathPlan&) const;
@@ -273,7 +281,7 @@ index 278dfae..727d746 100644
    Eigen::AlignedBox3d dependency(const StateVec&, const StateVec&) const;
    /// Whether a root at `pose` departs as a hanging root: in the standing
    /// start's disk, where the lidar sees neither the ground nor the body
-@@ -322,6 +329,7 @@ class LocalPlanner {
+@@ -322,6 +330,7 @@ class LocalPlanner {
    /// speed): what the map holds inside its body there is its own returns or
    /// the ground it rests on (drivenEdgeClear).
    std::optional<StateVec> standing_pose_;
@@ -281,6 +289,28 @@ index 278dfae..727d746 100644
    /// Margin kept from refused drop cells beside the planning footprint.
    /// 0.30 m (1.5 map cells) protects against pit lips while letting Bunkers
    /// enter 1.5-1.9 m corridors and approach downward ramp crests.
+@@ -345,6 +354,7 @@ class LocalPlanner {
+   std::optional<Eigen::Vector2d> blocked_;
+   bool straight_next_ = false;
+   std::optional<Eigen::Vector2d> straight_from_;
++  uint64_t back_out_sequence_ = 0;
+   std::chrono::steady_clock::time_point last_full_search_time_{};
+   std::optional<Eigen::Vector3d> last_search_target_;
+ };
+diff --git a/ros2/src/mgg_core/include/mgg_core/local_route.h b/ros2/src/mgg_core/include/mgg_core/local_route.h
+index b8bd256..2d668c1 100644
+--- a/ros2/src/mgg_core/include/mgg_core/local_route.h
++++ b/ros2/src/mgg_core/include/mgg_core/local_route.h
+@@ -73,7 +73,8 @@ bool groundShortcutSegmentAdmissible(const ExpandContext& ctx,
+                                      bool stop_at_unknown,
+                                      bool is_hanging = false,
+                                      const Eigen::Vector3d* physical_root = nullptr,
+-                                     const StandingStart* unknown_body_disk = nullptr);
++                                     const StandingStart* unknown_body_disk = nullptr,
++                                     const OrientedBox* standing = nullptr);
+ 
+ /// How many vertices within edge_length_max of a goal, nearest first, the
+ /// goal may be linked from when its nearest vertex cannot reach it.
 diff --git a/ros2/src/mgg_core/include/mgg_core/map_interface.h b/ros2/src/mgg_core/include/mgg_core/map_interface.h
 index c2c243f..f544837 100644
 --- a/ros2/src/mgg_core/include/mgg_core/map_interface.h
@@ -1098,6 +1128,19 @@ index 5f4521c..b8e4f60 100644
      result.status = LocalStatus::kBlocked;
      result.reason = std::string("route refused: ") + refusal_;
    }
+diff --git a/ros2/src/mgg_core/src/departure.cpp b/ros2/src/mgg_core/src/departure.cpp
+index ef26fea..d264a63 100644
+--- a/ros2/src/mgg_core/src/departure.cpp
++++ b/ros2/src/mgg_core/src/departure.cpp
+@@ -62,7 +62,7 @@ bool entersBeyondStanding(const Eigen::Vector2d& cell_center,
+                           double resolution, const OrientedBox& swept,
+                           const OrientedBox& standing) {
+   if (pointInBox(cell_center, standing)) return false;
+-  if (!cellMeetsBox(cell_center, resolution, standing, 1e-6)) return true;
++  if (!cellMeetsBox(cell_center, resolution, standing, -1e-9)) return true;
+   PlanningCheckpointThrottle checkpoint;
+   constexpr int kSamples = 8;
+   const double half = 0.5 * resolution;
 diff --git a/ros2/src/mgg_core/src/distance_transform.cpp b/ros2/src/mgg_core/src/distance_transform.cpp
 new file mode 100644
 index 0000000..42fde86
@@ -1523,10 +1566,20 @@ index 7179f3c..722cf1c 100644
 +
  }  // namespace mgg
 diff --git a/ros2/src/mgg_core/src/graph_expansion.cpp b/ros2/src/mgg_core/src/graph_expansion.cpp
-index e0668ba..92deb8b 100644
+index e0668ba..53403a1 100644
 --- a/ros2/src/mgg_core/src/graph_expansion.cpp
 +++ b/ros2/src/mgg_core/src/graph_expansion.cpp
-@@ -110,10 +110,11 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
+@@ -68,7 +68,8 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
+                      bool root_edge = false,
+                      const Eigen::Vector3d* physical_root = nullptr,
+                      const StandingStart* unknown_body_disk = nullptr,
+-                     const Eigen::Vector3d* strict_endpoint = nullptr) {
++                     const Eigen::Vector3d* strict_endpoint = nullptr,
++                     bool standing_unknown_only = true) {
+   if (ctx.robot->type == RobotType::kAerialRobot) {
+     return ctx.map->getStrictPathStatus(start, end, ctx.robot_box_size) ==
+            VoxelStatus::kFree;
+@@ -110,10 +111,11 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
          ctx, *strict_endpoint,
          std::atan2(end.y() - start.y(), end.x() - start.x()));
      if (ep != VoxelStatus::kFree) {
@@ -1541,15 +1594,42 @@ index e0668ba..92deb8b 100644
          ctx.edge_verdicts->add(key, {es, {}});
        }
        return false;
-@@ -496,7 +497,7 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
+@@ -125,10 +127,11 @@ bool edgeTraversable(const ExpandContext& ctx, const Eigen::Vector3d& start,
+   body.heading = std::atan2(end.y() - start.y(), end.x() - start.x());
+   body.size = ctx.robot_box_size;
+   EdgeBodyCheck check;
++  check.standing_at_start = standing != nullptr && !standing_unknown_only;
+   check.sweep = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+     return orientedBoxPathStatus(*ctx.map, a, b, body, stop_at_unknown, standing, true,
+                                   ctx.unknown_body_above_center,
+-                                  ctx.own_body_known_free.get(), true,
++                                  ctx.own_body_known_free.get(), standing_unknown_only,
+                                   unknown_body_disk);
+   };
+   // Ground robot: the edge has to follow the terrain.
+@@ -492,15 +495,19 @@ bool localGridEdgeTraversable(const ExpandContext& ctx, const StateVec& from,
+   // Attribution only: the caller's report receives the edge's status.
+   ExpandGraphReport& report = report_out ? *report_out : own_report;
+   std::vector<Eigen::Vector3d> projected;
++  const OrientedBox* standing =
++      root_edge && ctx.root_is_robot && ctx.standing_body ? &*ctx.standing_body
++                                                          : nullptr;
+   return edgeTraversable(
        ctx, start, finish, hanging,
        root_edge && ctx.preserve_hanging_root_start_height,
        projected, report, ctx.stop_at_unknown,
 -      root_edge && ctx.root_is_robot ? EdgeTravel::kForward : EdgeTravel::kBothWays,
+-      nullptr, root_edge,
 +      EdgeTravel::kForward,
-       nullptr, root_edge,
++      standing, root_edge,
        hanging && ctx.preserve_hanging_root_start_height ? &origin : nullptr,
        hanging ? &*ctx.hanging_root_unknown_body_disk : nullptr,
+-      ctx.strict_projected_endpoint ? &end : nullptr) &&
++      ctx.strict_projected_endpoint ? &end : nullptr,
++      /*standing_unknown_only=*/false) &&
+       (!ctx.projected_edge_admissible || ctx.projected_edge_admissible(projected));
+ }
+ 
 diff --git a/ros2/src/mgg_core/src/graph_manager.cpp b/ros2/src/mgg_core/src/graph_manager.cpp
 index d0538ab..c4938f3 100644
 --- a/ros2/src/mgg_core/src/graph_manager.cpp
@@ -1874,7 +1954,7 @@ index 104c60b..6278d9b 100644
                           const LocalPathPlan& extension) {
    if (prefix.poses.empty()) return extension;
 diff --git a/ros2/src/mgg_core/src/local_planner.cpp b/ros2/src/mgg_core/src/local_planner.cpp
-index a4da555..81305da 100644
+index a4da555..0b104e0 100644
 --- a/ros2/src/mgg_core/src/local_planner.cpp
 +++ b/ros2/src/mgg_core/src/local_planner.cpp
 @@ -7,6 +7,7 @@
@@ -1885,7 +1965,7 @@ index a4da555..81305da 100644
  #include "mgg_core/rolling_ground_search.h"
  #include "mgg_core/local_route.h"
  #include "mgg_core/trajectory.h"
-@@ -226,28 +227,53 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
+@@ -226,28 +227,80 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
    ctx.robot_box_size = robot_.getPlanningSize();
    ctx.stop_at_unknown = true;
    GraphManager graph;
@@ -1918,11 +1998,44 @@ index a4da555..81305da 100644
 -      at.reverse = {false};
 -      if (!certify(at, zones)) return refuse("turn");
 +    // Room to turn there (full 360 degree circle or true chassis-centered
-+    // swept arc from start to end heading), clear and off refused terrain.
++    // swept arc from start to end heading), clear across the full chassis
++    // height and off refused terrain.
++    if (sweptTurnClear(path.poses.front(), path.poses.back()[3])) {
++      path.edge_dependencies.clear();
++      return true;
+     }
+-    path.edge_dependencies.clear();
+-    return true;
 +    const char* room_refusal = nullptr;
 +    if (room(path.poses.front())) {
 +      bool ok = true;
++      const StateVec& from = path.poses.front();
++      const Eigen::Vector3d pivot_center =
++          from.head<3>() + robot_.offsetForHeading(from[3]);
++      const double floor_z = layer_.observedGroundHeight(from.head<2>())
++                                 .value_or(from.z() - planning_.max_ground_height);
++      const double low_z =
++          floor_z + std::max(planning_.max_step_height, 0.5 * map_.getResolution()) + 1e-3;
++      const double high_z = pivot_center.z() + 0.5 * robot_.getPlanningSize().z();
++      OrientedBox sweep_box;
++      sweep_box.size = robot_.getPlanningSize();
++      sweep_box.size.z() = std::max(sweep_box.size.z(), high_z - low_z);
++      const Eigen::Vector3d sweep_center(
++          pivot_center.x(), pivot_center.y(),
++          0.5 * (std::min(pivot_center.z() - 0.5 * robot_.getPlanningSize().z(), low_z) + high_z));
++      const double delta = std::remainder(path.poses.back()[3] - from[3], 2.0 * M_PI);
++      const int steps = std::max(2, static_cast<int>(std::ceil(std::abs(delta) / 0.18)));
++      for (int k = 0; k <= steps; ++k) {
++        sweep_box.heading = from[3] + delta * (static_cast<double>(k) / steps);
++        if (orientedBoxPathStatus(map_, sweep_center, sweep_center, sweep_box,
++                                  false, nullptr) == VoxelStatus::kOccupied) {
++          room_refusal = "turn";
++          ok = false;
++          break;
++        }
++      }
 +      for (const auto& p : path.poses) {
++        if (!ok) break;
 +        if (!footprintOffRefusedTerrain(p.head<3>(), p[3], 0, &path.poses.front())) {
 +          room_refusal = "footprint_on_refused_terrain";
 +          ok = false;
@@ -1941,18 +2054,41 @@ index a4da555..81305da 100644
 +        path.edge_dependencies.clear();
 +        return true;
 +      }
-     }
--    path.edge_dependencies.clear();
--    return true;
-+    if (sweptTurnClear(path.poses.front(), path.poses.back()[3])) {
-+      path.edge_dependencies.clear();
-+      return true;
 +    }
 +    return refuse(room_refusal ? room_refusal : "turn");
    }
    PathTurnCheck turns(graph, robot_, room, reversing,
                        [&](const StateVec& a, const StateVec& b) {
-@@ -437,12 +463,59 @@ bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
+@@ -315,6 +368,15 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
+           !groundObserved(ground, pts[k]))
+         return refuse("hanging_departure");
+   }
++  std::optional<OrientedBox> standing_dep;
++  if (current_robot_pose_ &&
++      (path.poses.front().head<2>() - current_robot_pose_->head<2>()).norm() <= 0.15) {
++    standing_dep.emplace();
++    standing_dep->heading = (*current_robot_pose_)[3];
++    standing_dep->size = robot_.getPlanningSize();
++    standing_dep->center = current_robot_pose_->head<3>() +
++        robot_.offsetForHeading(standing_dep->heading);
++  }
+   for (size_t i = 1; i < path.poses.size(); ++i) {
+     planningCheckpoint();
+     const auto& a = path.poses[i - 1];
+@@ -332,7 +394,11 @@ bool LocalPlanner::certify(LocalPathPlan& path, const NoGoZones& zones) {
+                !groundShortcutSegmentAdmissible(
+                    ctx, pts[i - 1], pts[i], true, i <= hanging_end,
+                    i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
+-                   i <= hanging_end ? &*standing_ : nullptr))
++                   i <= hanging_end ? &*standing_ : nullptr,
++                   standing_dep &&
++                           (a.head<2>() - current_robot_pose_->head<2>()).norm() <= 0.15
++                       ? &*standing_dep
++                       : nullptr))
+       return refuse("edge");
+     path.edge_dependencies.push_back(dep);
+   }
+@@ -437,12 +503,69 @@ bool LocalPlanner::footprintOffRefusedTerrain(const Eigen::Vector3d& position,
                                robot_.getPlanningSize().head<2>(), drop_margin,
                                under ? &*under : nullptr, &footprint_refusal_.column);
  }
@@ -1982,7 +2118,7 @@ index a4da555..81305da 100644
    return driven_poses_.near(footprintCentre(StateVec(position.x(), position.y(), 0, heading)),
 -                            heading, planning_.max_footprint_tilt);
 +                            heading, max_tilt);
-+}
+ }
 +bool LocalPlanner::sweptTurnClear(const StateVec& from, double target_yaw) const {
 +  if (layer_.verdict(from.head<2>()) != GroundVerdict::kAdmitted) return false;
 +  if (layer_.pending(dependency(from, from))) return false;
@@ -1992,29 +2128,39 @@ index a4da555..81305da 100644
 +      from.head<3>() + robot_.offsetForHeading(from[3]);
 +  const double delta = std::remainder(target_yaw - from[3], 2.0 * M_PI);
 +  const int steps = std::max(2, static_cast<int>(std::ceil(std::abs(delta) / 0.18)));
++  const double floor_z = layer_.observedGroundHeight(from.head<2>())
++                             .value_or(from.z() - planning_.max_ground_height);
++  const double low_z =
++      floor_z + std::max(planning_.max_step_height, 0.5 * map_.getResolution()) + 1e-3;
++  const double high_z = pivot_center.z() + 0.5 * robot_.getPlanningSize().z();
++  const double box_low = std::min(pivot_center.z() - 0.5 * robot_.getPlanningSize().z(), low_z);
++  const Eigen::Vector3d sweep_center(
++      pivot_center.x(), pivot_center.y(), 0.5 * (box_low + high_z));
 +  OrientedBox body;
 +  body.size = robot_.getPlanningSize();
++  body.size.z() = std::max(body.size.z(), high_z - box_low);
 +  for (int k = 0; k <= steps; ++k) {
 +    planningCheckpoint();
 +    const double h = from[3] + delta * (static_cast<double>(k) / steps);
 +    const Eigen::Vector3d pose_h = pivot_center - robot_.offsetForHeading(h);
 +    body.heading = h;
-+    if (orientedBoxPathStatus(map_, pivot_center, pivot_center, body, true, nullptr) !=
++    if (orientedBoxPathStatus(map_, sweep_center, sweep_center, body, true, nullptr) !=
 +        VoxelStatus::kFree)
 +      return false;
-+    // orientedBoxPathStatus above already certifies the exact oriented 3D body
-+    // against walls and overhangs; still refuse drops and step/grade cliffs.
++    // orientedBoxPathStatus above certifies the exact oriented 3D chassis from
++    // max_step_height to body top against walls and low overhangs; still refuse
++    // drops and step/grade cliffs.
 +    if (!footprintOffRefusedTerrain(pose_h, h, 0.0, &from) &&
 +        footprint_refusal_.column.verdict != GroundVerdict::kRefusedOverhang)
 +      return false;
 +  }
 +  return true;
- }
++}
 +
  bool LocalPlanner::footprintsOffRefusedTerrain(
      const LocalPathPlan& path) const {
    if (path.poses.empty()) return true;
-@@ -537,12 +610,20 @@ bool LocalPlanner::standingArrivalAdmissible(const StateVec& end,
+@@ -537,12 +660,20 @@ bool LocalPlanner::standingArrivalAdmissible(const StateVec& end,
  bool LocalPlanner::pathStillCertified(const LocalPathPlan& path,
                                        double progress) {
    if (path.reverse.size() != path.poses.size()) return false;
@@ -2035,7 +2181,19 @@ index a4da555..81305da 100644
    auto remaining = remainingCommitment(path, progress);
    return certify(remaining, zones_);
  }
-@@ -580,6 +661,8 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
+@@ -557,7 +688,10 @@ void LocalPlanner::noteBlocked(const StateVec& pose, const LocalPathPlan* path)
+   const bool after_straight =
+       straight_from_ && (pose.head<2>() - *straight_from_).norm() <= robot_.turningRadius();
+   straight_from_.reset();
+-  if (path && !path->reverse.empty() && path->reverse.front()) {
++  const bool was_back_out =
++      path && back_out_sequence_ != 0 && path->sequence_id == back_out_sequence_;
++  back_out_sequence_ = 0;
++  if ((path && !path->reverse.empty() && path->reverse.front()) || was_back_out) {
+     blocked_.reset();
+     return;
+   }
+@@ -580,6 +714,8 @@ LocalPlanResult LocalPlanner::plan(const LocalPlanInputs& in,
    zones_ = in.no_go_zones;
    track_.add(in.pose);
    standing_pose_.reset();
@@ -2044,7 +2202,7 @@ index a4da555..81305da 100644
    if (in.pose.allFinite() && std::abs(in.speed_mps) < kStoppedSpeedMps) standing_pose_ = in.pose;
    LocalPlanResult result;
    LocalPlanProfile profile;
-@@ -653,8 +736,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -653,8 +789,14 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    };
    // in.target placed on the local ground, for linking and terminal checks;
    // unset where the local map has no ground for it.
@@ -2060,7 +2218,7 @@ index a4da555..81305da 100644
    LocalPathPlan identity;
    identity.session_id = in.session_id;
    identity.request_id = in.request_id;
-@@ -670,7 +759,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -670,7 +812,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    LocalPathPlan prefix;
    if (same && !in.executing_invalid &&
        in.executing_path->reverse.size() == in.executing_path->poses.size()) {
@@ -2080,7 +2238,7 @@ index a4da555..81305da 100644
      if (!timed_certify(prefix, in.no_go_zones)) {
        // The executor is held to the path's own commitment, not to this
        // cycle's horizon. When only what lies beyond it lost certification,
-@@ -710,7 +810,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -710,7 +863,8 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      // Ground the robot has driven is a place it may stop.
      if (path.poses.size() > 1 && !turnOnSpot(path) &&
          !layer_.driven(path.poses.back().head<2>()) &&
@@ -2090,7 +2248,7 @@ index a4da555..81305da 100644
        return false;
      if (!timed_certify(path, in.no_go_zones)) return false;
      certify_refusal_ = "stopping_distance";
-@@ -730,7 +831,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -730,7 +884,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      path.commit_length_m = std::min(length, commit);
      if (!stationary_terminal && !prefix.poses.empty())
        path.commit_length_m = std::max(path.commit_length_m, pathLength(prefix));
@@ -2099,7 +2257,7 @@ index a4da555..81305da 100644
      if (!stationary_terminal && !turnOnSpot(path)) {
        ProfileScope timed(&profile.crest_cap);
        if (const auto start = crestStart(path, in.pose.head<3>(),
-@@ -739,6 +840,43 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -739,6 +893,43 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
          path.speed_cap_mps = kCrestSpeedMps;
          path.speed_cap_from_m = *start;
        }
@@ -2143,7 +2301,7 @@ index a4da555..81305da 100644
      }
      if (path.prefix_length == 0) {
        path.prefix_length =
-@@ -784,11 +922,19 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -784,33 +975,72 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      // current pose with BREAK instead of attempting a mixed-direction splice.
      prefix = LocalPathPlan{};
    }
@@ -2164,7 +2322,67 @@ index a4da555..81305da 100644
    // Where it has room to turn round, its track reaches back at least to
    // here (RecentTrack::markRefuge): the way out of a dead end it drove into.
    if (planning_.departure_reverse_allowed && room(in.pose)) track_.markRefuge();
-@@ -833,36 +979,69 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+-  // Reverse is an escape to the first turn refuge along the robot's own
+-  // track, never a new reverse plan through unexplored space. Validate all
+-  // of it against today's map.
++  // Escape to the first turn refuge along the robot's own track, never a new
++  // reverse plan through unexplored space. Validate all of it against today's
++  // map. Set the reverse flag from actual travel relative to the pose heading
++  // (a robot that backed into its current pose leaves along its track driving
++  // forward, not in reverse; tagging a forward escape as reverse causes RPP to
++  // command +v while the motion fence clamps +v to 0).
+   const auto back_out = [&]() -> bool {
+     auto back = track_.backFrom(in.pose, 3 * robot_.size.x());
+     result.reverse_attempt = back.size() < 2 ? "no_track" : "refused";
++    if (back.size() < 2) return false;
++    const auto step_reverse = [](const StateVec& from,
++                                 const StateVec& to) -> std::optional<bool> {
++      const Eigen::Vector2d delta = (to - from).head<2>();
++      if (delta.norm() < 1e-6) return std::nullopt;
++      const Eigen::Vector2d heading(std::cos(from[3]), std::sin(from[3]));
++      return delta.dot(heading) < 0.0;
++    };
++    std::optional<bool> going_reverse;
++    for (size_t i = 1; i < back.size(); ++i) {
++      going_reverse = step_reverse(back[i - 1], back[i]);
++      if (going_reverse) break;
++    }
++    if (!going_reverse) return false;
++    // Keep only the initial monotonic direction leg (certify() rejects mixed
++    // forward/reverse directions).
++    std::vector<StateVec> leg;
++    leg.reserve(back.size());
++    leg.push_back(back.front());
++    for (size_t i = 1; i < back.size(); ++i) {
++      const auto rev = step_reverse(leg.back(), back[i]);
++      if (rev && *rev != *going_reverse) break;
++      leg.push_back(back[i]);
++    }
++    if (leg.size() < 2) return false;
+     auto path = identity;
+-    for (const auto& p : back) {
++    for (const auto& p : leg) {
+       path.poses.push_back(p);
+-      path.reverse.push_back(true);
++      path.reverse.push_back(*going_reverse);
+       // A refuge counts once it is clear of where the robot stands now, the
+       // track's end too: a robot that had shuffled in place backed along a
+       // track that never left it, and arrived at once, over and over.
+       if (path.poses.size() > 1 &&
+           (p - in.pose).head<2>().norm() > robot_.size.x() &&
+-          (room(p) || &p == &back.back())) {
++          (room(p) || &p == &leg.back())) {
+         path.reaches_goal =
+             target && (p.head<3>() - *target).norm() <= in.goal_tolerance_m;
+-        if (publish(path)) return true;
++        if (publish(path)) {
++          back_out_sequence_ = path.sequence_id;
++          return true;
++        }
+         result.reverse_attempt = std::string("refused:") + certify_refusal_;
+         break;
+       }
+@@ -833,36 +1063,69 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // off the rail (the real track ends' geometry), and the way on, planned
    // again from there, turned or arced it into the same jam for up to 15
    // minutes (integ12, 2026-11-21); driven straight it crosses the rail.
@@ -2260,7 +2478,7 @@ index a4da555..81305da 100644
      }
      return false;
    };
-@@ -909,8 +1088,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -909,8 +1172,9 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // Global guidance owns destination selection. A route waypoint can lead
    // away from the final goal to get around an obstacle beyond this window.
    // Otherwise even an out-of-window target directly guides the local grid.
@@ -2272,7 +2490,7 @@ index a4da555..81305da 100644
      // Only the route ahead: the waypoints before the one nearest the robot,
      // and that one too once the robot is past it, are behind; aiming at
      // them walks the robot back along its own trail.
-@@ -922,13 +1102,145 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -922,13 +1186,145 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      if (ahead + 1 < way.size() &&
          (root.head<2>() - way[ahead].head<2>()).dot(
              (way[ahead + 1] - way[ahead]).head<2>()) > 0) ++ahead;
@@ -2422,7 +2640,7 @@ index a4da555..81305da 100644
    }
    // Exploring on its own: no aim, candidates are ranked by gain below.
    const bool roam = !aim && in.explore;
-@@ -940,6 +1252,96 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -940,6 +1336,96 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      result.checks_complete = layer_.pendingCount() == 0;
      return result;
    }
@@ -2519,7 +2737,7 @@ index a4da555..81305da 100644
    ExpandContext ctx;
    ctx.map = &map_;
    ctx.planning = &planning_;
-@@ -971,11 +1373,22 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -971,11 +1457,22 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    ctx.projected_edge_admissible =
        [&](const std::vector<Eigen::Vector3d>& edge) {
          ProfileScope timed(in.profile_grid ? &profile.edge_admissibility : nullptr);
@@ -2545,7 +2763,7 @@ index a4da555..81305da 100644
            {
              ProfileScope timed_pending(in.profile_grid ? &profile.edge_pending_queries : nullptr);
              if (layer_.pending(dependency(a, b))) return false;
-@@ -983,20 +1396,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -983,20 +1480,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
            // Routes keep the body off refused terrain, as certification
            // does, so the search goes round a refused ring; what lies under
            // the robot where it stands refuses no way off it.
@@ -2569,11 +2787,18 @@ index a4da555..81305da 100644
                if (!there ||
                    !footprintOffRefusedTerrain(there->pose.head<3>(), there->pose[3],
                                                margin, &standing, &*there))
-@@ -1010,16 +1421,18 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1010,16 +1505,25 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // buildLocalGraph make it: one edge out of the root may cross the blind
    // disk to observed ground, through the body band its lidar cannot see.
    const bool hanging_root = hangingRoot(root);
 +  ctx.root_is_robot = prefix.poses.empty();
++  if (ctx.root_is_robot && current_robot_pose_) {
++    ctx.standing_body = OrientedBox{
++        current_robot_pose_->head<3>() +
++            robot_.offsetForHeading((*current_robot_pose_)[3]),
++        (*current_robot_pose_)[3],
++        robot_.getPlanningSize()};
++  }
    if (hanging_root) {
      ctx.hanging_root_edge_length_max = standing_->radius;
      ctx.hanging_root_unknown_body_disk = standing_;
@@ -2589,7 +2814,7 @@ index a4da555..81305da 100644
      const Eigen::Vector3d reach(4.0, 4.0, std::numeric_limits<double>::infinity());
      search_window = search_window.intersection(
          Eigen::AlignedBox3d(root.head<3>() - reach, root.head<3>() + reach));
-@@ -1038,25 +1451,44 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1038,25 +1542,44 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    }
    GroundGridSearch::Options options;
    options.resolution_m = in.grid_resolution_m;
@@ -2640,7 +2865,7 @@ index a4da555..81305da 100644
    // A route costs every turn it asks of the robot as travel, its first from
    // the robot's heading: the angle at the controller's turn cap, driven at
    // cruise speed. Routes of equal length to the lattice cells round the
-@@ -1064,8 +1496,24 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1064,8 +1587,24 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // and a SubT fleet spent 16 % of its time turning on the spot, half of it
    // to a new path's start (fleet6-integ7-r2, 2026-11-20). Costing the first
    // turn alone sent routes to a goal behind forward round a loop instead.
@@ -2666,7 +2891,20 @@ index a4da555..81305da 100644
    const auto checked_edge = [&](const StateVec& from, const StateVec& to,
                                  bool root_edge) -> std::optional<double> {
      PhaseTimer timer{profile.lattice_ms};
-@@ -1155,9 +1603,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1148,16 +1687,23 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+         if (!groundShortcutSegmentAdmissible(
+                 segment_ctx, pts[i - 1], pts[i], true, i <= hanging_end,
+                 i == 1 && hanging_end > 0 ? &pts.front() : nullptr,
+-                i <= hanging_end ? &*standing_ : nullptr)) {
++                i <= hanging_end ? &*standing_ : nullptr,
++                ctx.root_is_robot && ctx.standing_body &&
++                        (departure.poses[i - 1].head<2>() -
++                         current_robot_pose_->head<2>()).norm() <= 0.15
++                    ? &*ctx.standing_body
++                    : nullptr)) {
+           ++root_edges.departure_segment;
+           return std::nullopt;
+         }
        }
        ++root_edges.admitted;
      }
@@ -2681,7 +2919,43 @@ index a4da555..81305da 100644
    };
    const auto search_started = Clock::now();
    last_full_search_time_ = search_started;
-@@ -1300,6 +1750,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1197,6 +1743,17 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+   // robot shuttling along a done corridor for 13 minutes, never handing over
+   // to a global target. A way on, seen from near it, spans more.
+   constexpr double kGainRangeM = 8.0, kOthersGain = 0.3, kMinGain = 4.0;
++  // Compact rolling windows (e.g. 9 x 9 m on hardware, half-width 4.5 m) lie
++  // wholly inside kTrailSeenM (6.0 m) around the robot's own pose, blinding
++  // roam gain to nearby doorways and unknown floor edges. Scale trail
++  // suppression and the ray floor to the window when half-width < kTrailSeenM + 1;
++  // full 16 x 16 m windows keep kTrailSeenM and kMinGain unchanged.
++  const double half_window = 0.5 * window.sizes().head<2>().minCoeff();
++  const bool compact_window = half_window < kTrailSeenM + 1.0;
++  const double trail_seen_m =
++      compact_window ? std::clamp(0.5 * half_window, 1.5, kTrailSeenM)
++                     : kTrailSeenM;
++  const double min_gain = compact_window ? 2.0 : kMinGain;
+   // `fresh`, if given, counts the rays to ground nobody has been near.
+   const auto gain = [&](const Eigen::Vector3d& p, double* fresh = nullptr) {
+     double rays = 0;
+@@ -1229,7 +1786,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+                                        Eigen::Vector3d(step, step, 0.4), true) ==
+                          VoxelStatus::kFree) break;
+         const auto near = [&](const Eigen::Vector3d& seen) {
+-          return (seen.head<2>() - at).norm() < kTrailSeenM;
++          return (seen.head<2>() - at).norm() < trail_seen_m;
+         };
+         open = true;
+         if (std::any_of(in.visited.begin(), in.visited.end(), near)) continue;
+@@ -1269,7 +1826,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+       // A peer's trail lowers the gain but does not remove it.
+       double fresh = 0;
+       const double seen = gain(node.state.head<3>(), &fresh);
+-      if (!(fresh >= kMinGain || (fresh == 0 && seen > 0))) continue;
++      if (!(fresh >= min_gain || (fresh == 0 && seen > 0))) continue;
+       const Eigen::Vector2d to = node.state.head<2>() - root.head<2>();
+       // A goal within a body length gains nothing over standing still; one
+       // at the root itself was reached by an out-and-back path that MPPI
+@@ -1300,6 +1857,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // over standing still: a cell a few cm nearer the goal, reached by a step
    // back and one forward, is no reason to back out).
    bool turn_round_refused = false;
@@ -2689,7 +2963,7 @@ index a4da555..81305da 100644
    // Candidates refused at their certificate for refused terrain under
    // their footprint, and for anything else but their turn.
    std::size_t refused_for_terrain = 0, refused_otherwise = 0;
-@@ -1364,7 +1815,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1364,7 +1922,11 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // after another (70 of them on a ramp) still gets to them all, and
    // certification gets its time. Returns the indices of the route's
    // vertices kept.
@@ -2702,7 +2976,7 @@ index a4da555..81305da 100644
        std::min(deadline - std::chrono::milliseconds(50),
                 budgetDeadline(std::chrono::milliseconds(30)));
    const auto straighten = [&](const std::vector<Eigen::Vector3d>& points) {
-@@ -1417,6 +1872,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1417,6 +1979,16 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      }
      return kept;
    };
@@ -2719,7 +2993,7 @@ index a4da555..81305da 100644
    for (const auto& candidate : candidates) {
      planningCheckpoint();
      const auto route = lattice.route(candidate.id);
-@@ -1429,18 +1894,39 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1429,18 +2001,39 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      if (route.size() < 2 || !turns.admissible(route_points, root[3])) {
        ++refusals.unrouted;
        turn_round_refused |= sets_off_behind(route);
@@ -2761,7 +3035,7 @@ index a4da555..81305da 100644
      if (lattice_admitted && Clock::now() < leap_deadline) {
        PhaseTimer timer{profile.certification_ms};
        const auto kept = straighten(route_points);
-@@ -1456,10 +1942,202 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1456,10 +2049,202 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
            straight.reset();
        }
      }
@@ -2966,7 +3240,7 @@ index a4da555..81305da 100644
        result.refusals = refusals;
        if (roam) {
          const auto& node = lattice.nodes[candidate.id];
-@@ -1515,17 +2193,76 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1515,17 +2300,76 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
        refused_for_terrain > 0 && refused_otherwise == 0;
    // Not one edge out of where the robot stands was admitted.
    bool boxed_in = prefix.poses.empty() && lattice.admitted_edges == 0;
@@ -3049,7 +3323,7 @@ index a4da555..81305da 100644
    }
    // Only where the robot cannot turn, and only to reach somewhere behind
    // it: a candidate that sets off behind it, refused for the turn it has no
-@@ -1537,9 +2274,219 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1537,9 +2381,219 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
    // to go it stands and reports why.
    // A robot with room to turn but no certified turn (its nose over a drop)
    // stands on refused terrain (above): the driver has it backed out.
@@ -3211,7 +3485,7 @@ index a4da555..81305da 100644
 +      if ((node.state.head<2>() - root.head<2>()).norm() < robot_.size.x()) continue;
 +      double fresh = 0.0;
 +      const double seen = gain(node.state.head<3>(), &fresh);
-+      if (!(fresh >= kMinGain || (fresh == 0.0 && seen > 0.0))) continue;
++      if (!(fresh >= min_gain || (fresh == 0.0 && seen > 0.0))) continue;
 +      const double frontier_score =
 +          (node.state.head<2>() - in.target->head<2>()).norm() +
 +          0.5 * node.distance - 0.15 * seen;
@@ -3271,7 +3545,7 @@ index a4da555..81305da 100644
    // The moving executor still owns its commitment. Once measured stopped,
    // one fresh-root BREAK may replace a prefix that prevented extension.
    // Reuse this cycle's absolute deadline and identity; no prefix on the
-@@ -1551,7 +2498,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
+@@ -1551,7 +2605,7 @@ LocalPlanResult LocalPlanner::search(const LocalPlanInputs& in,
      stopped.sequence_id = identity.sequence_id;
      return search(stopped, deadline, profile);
    }
@@ -3280,6 +3554,30 @@ index a4da555..81305da 100644
    // Unknown support, synthetic standing starts and excluded aims are not
    // completed operational reach failures. Do not add any extra search.
    if (!result.checks_complete) {
+diff --git a/ros2/src/mgg_core/src/local_route.cpp b/ros2/src/mgg_core/src/local_route.cpp
+index f2fda89..43aed18 100644
+--- a/ros2/src/mgg_core/src/local_route.cpp
++++ b/ros2/src/mgg_core/src/local_route.cpp
+@@ -350,14 +350,17 @@ bool groundShortcutSegmentAdmissible(const ExpandContext& ctx,
+                                      const Eigen::Vector3d& to,
+                                      bool stop_at_unknown, bool is_hanging,
+                                      const Eigen::Vector3d* physical_root,
+-                                     const StandingStart* unknown_body_disk) {
++                                     const StandingStart* unknown_body_disk,
++                                     const OrientedBox* standing) {
+   OrientedBox body;
+   body.heading = std::atan2(to.y() - from.y(), to.x() - from.x());
+   body.size = ctx.robot_box_size;
+   EdgeBodyCheck check;
++  check.standing_at_start = standing != nullptr;
+   check.sweep = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+     return orientedBoxPathStatus(*ctx.map, a, b, body, stop_at_unknown,
+-                                 nullptr, true, ctx.unknown_body_above_center, ctx.own_body_known_free.get(),
++                                 standing, true, ctx.unknown_body_above_center,
++                                 ctx.own_body_known_free.get(),
+                                  false, unknown_body_disk);
+   };
+   std::vector<Eigen::Vector3d> projected;
 diff --git a/ros2/src/mgg_core/src/path_smoother.cpp b/ros2/src/mgg_core/src/path_smoother.cpp
 new file mode 100644
 index 0000000..013bb6c
@@ -4017,10 +4315,10 @@ index 9ae9bf8..e03b6c8 100644
 +  EXPECT_TRUE(pathHasAmbiguousLoop(lasso));
 +}
 diff --git a/ros2/src/mgg_core/test/test_local_planner.cpp b/ros2/src/mgg_core/test/test_local_planner.cpp
-index fc4799e..85e15d4 100644
+index fc4799e..6c2a708 100644
 --- a/ros2/src/mgg_core/test/test_local_planner.cpp
 +++ b/ros2/src/mgg_core/test/test_local_planner.cpp
-@@ -2747,3 +2747,879 @@ TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
+@@ -2747,3 +2747,1043 @@ TEST(LocalPlanner, LatticeNudgesAroundDropAlongCorridor) {
    ASSERT_TRUE(result.path) << result.reason << " / " << result.blocked_cause;
    EXPECT_TRUE(planner.pathStillCertified(*result.path, 0)) << planner.lastRefusal();
  }
@@ -4900,6 +5198,170 @@ index fc4799e..85e15d4 100644
 +  EXPECT_GT(res.path->poses.back().y(), 2.5);
 +  EXPECT_TRUE(planner.pathStillCertified(*res.path, 0.0)) << planner.lastRefusal();
 +}
++
++TEST(LocalPlanner, BackOutMarksForwardEscapeWhenRobotBackedIntoPose) {
++  // Reproduces Botman backing into a spot (yaw=0, moving -X), then getting
++  // noteBlocked(): retracing its track goes +X (forward relative to yaw=0), so
++  // back_out() must emit reverse=false instead of reverse=true (which caused
++  // RPP to command +v while local_motion_fence clamped +v to 0 forever).
++  mgg_test::LocalScene s;
++  LocalPlanner planner(s.map, s.layer, s.cache, s.planning, s.robot);
++  for (double x = 0.0; x >= -2.0001; x -= 0.05) {
++    planner.recordPose({x, 0.0, 0.5, 0.0});
++  }
++  auto in = s.inputs();
++  in.pose = StateVec(-2.0, 0.0, 0.5, 0.0);
++  in.speed_mps = 0.0;
++  in.target = Eigen::Vector3d(4.0, 0.0, 0.5);
++  // Trigger back_out() directly via noteBlocked(pose, nullptr).
++  planner.noteBlocked(in.pose);
++  const auto escape = planner.plan(in, {});
++  ASSERT_TRUE(escape.path) << escape.reason << " / " << escape.reverse_attempt;
++  ASSERT_GT(escape.path->poses.size(), 1u);
++  EXPECT_GT(escape.path->poses.back().x(), in.pose.x() + s.robot.size.x());
++  for (bool rev : escape.path->reverse) {
++    EXPECT_FALSE(rev) << "Forward track escape must not be tagged reverse=true";
++  }
++  // If that forward track escape is also reported blocked, noteBlocked must
++  // clear blocked_ instead of deadlocking on repeated back_out().
++  planner.noteBlocked(in.pose, &*escape.path);
++  const auto after = planner.plan(in, {});
++  ASSERT_TRUE(after.path) << after.reason;
++  EXPECT_GT(after.path->poses.back().x(), 2.0);
++}
++
++TEST(LocalPlanner, CompactHardwareWindowRoamSeesNearbyUnknownOpening) {
++  // On hardware, local_map_window_size_m is 9 x 9 m (half-width 4.5 m), which
++  // lies wholly inside kTrailSeenM (6.0 m). With walls flanking a 1.6 m opening
++  // into unknown floor at x = 2.6 m, roam must still find fresh exploration
++  // gain and certify a path instead of returning blocked_cause = no_gain.
++  class CompactMap : public mgg_test::LocalMap {
++   public:
++    std::optional<Eigen::AlignedBox3d> windowBounds() const override {
++      return Eigen::AlignedBox3d(Eigen::Vector3d(-4.5, -4.5, -2.0),
++                                 Eigen::Vector3d(4.5, 4.5, 4.0));
++    }
++    mgg::VoxelStatus getRayStatus(const Eigen::Vector3d& a,
++                                  const Eigen::Vector3d& b, bool stop,
++                                  Eigen::Vector3d& end) const override {
++      if (a.x() >= 2.6) {
++        end = b;
++        return mgg::VoxelStatus::kUnknown;
++      }
++      return mgg_test::LocalMap::getRayStatus(a, b, stop, end);
++    }
++  };
++  CompactMap map;
++  // Walled room except a 1.6 m doorway on +X at x = 2.6..4.5, y in [-0.8, 0.8].
++  map.solids.emplace_back(Eigen::Vector3d(-4.5, -4.5, 0.1), Eigen::Vector3d(-2.5, 4.5, 1.5));
++  map.solids.emplace_back(Eigen::Vector3d(-4.5, 2.2, 0.1), Eigen::Vector3d(4.5, 4.5, 1.5));
++  map.solids.emplace_back(Eigen::Vector3d(-4.5, -4.5, 0.1), Eigen::Vector3d(4.5, -2.2, 1.5));
++  map.solids.emplace_back(Eigen::Vector3d(2.4, 0.8, 0.1), Eigen::Vector3d(4.5, 2.2, 1.5));
++  map.solids.emplace_back(Eigen::Vector3d(2.4, -2.2, 0.1), Eigen::Vector3d(4.5, -0.8, 1.5));
++  // Floor and volume beyond x = 2.6 m are still unknown.
++  map.unseen_volumes.emplace_back(Eigen::Vector3d(2.6, -4.5, -1.0), Eigen::Vector3d(4.5, 4.5, 2.0));
++
++  mgg_test::LocalScene s;
++  GroundLayerParams gp;
++  gp.window_size_m = {9.0, 9.0};
++  GroundLayer layer(map, s.planning, s.robot, gp);
++  layer.reset({0.0, 0.0, 0.5}, 0.0);
++  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
++
++  LocalPlanner planner(map, layer, s.cache, s.planning, s.robot);
++  auto in = s.inputs();
++  in.pose = StateVec(0.0, 0.0, 0.5, 0.0);
++  in.target.reset();
++  in.coarse_route.clear();
++  in.explore = true;
++  in.visited = {Eigen::Vector3d(0.0, 0.0, 0.5)};
++  const auto res = planner.plan(in, {});
++  ASSERT_TRUE(res.path) << res.reason << " / " << res.blocked_cause;
++  EXPECT_GT(res.path->poses.back().x(), 0.8);
++}
++
++TEST(LocalPlanner, SweptTurnRefusesKneeHighOverhangUnderLidarBand) {
++  // Raised-lidar hardware robot: planning body box sits at z in [0.505, 0.755],
++  // while GroundLayer overhang check covers [0.15, 0.755]. A 0.30 m high curb /
++  // low bench beside the chassis is invisible to the upper lidar box alone;
++  // sweptTurnClear must still refuse swinging the chassis across it.
++  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
++  for (int x = -30; x <= 30; ++x)
++    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
++  mgg_test::LocalScene s;
++  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
++  // Knee-high obstacle at y = +0.34..0.60, z = 0.18..0.42 (strictly below the
++  // 0.505 m lidar body band bottom, so only GroundLayer kRefusedOverhang sees it).
++  s.map.solids.push_back(Eigen::AlignedBox3d(
++      Eigen::Vector3d(-0.6, 0.34, 0.18), Eigen::Vector3d(0.6, 0.65, 0.42)));
++
++  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
++  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
++  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
++  s.planning.max_ground_height = 0.63;
++  s.planning.max_step_height = 0.17;
++
++  GroundLayerParams gparams;
++  gparams.window_size_m = {8.0, 8.0};
++  GroundLayer layer(s.map, s.planning, s.robot, gparams);
++  layer.reset({0.0, 0.0, 0.63}, 0.0);
++  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
++
++  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
++  LocalPathPlan turn;
++  turn.poses = {StateVec(0.0, 0.0, 0.63, 0.0), StateVec(0.0, 0.0, 0.63, M_PI / 2.0)};
++  turn.reverse = {false, false};
++  EXPECT_FALSE(planner.pathStillCertified(turn, 0.0));
++}
++
++TEST(LocalPlanner, StandingWallGrazeAllowsPullingAwayButBlocksMovingIntoWall) {
++  // A robot parked with its rear edge grazing a wall cell must still be able
++  // to drive forward away from the wall into wide-open space (instead of
++  // failing all root edges as occupied), while moving toward the wall stays
++  // strictly blocked.
++  std::map<std::pair<std::int64_t, std::int64_t>, double> tops;
++  for (int x = -30; x <= 30; ++x)
++    for (int y = -30; y <= 30; ++y) tops[{x, y}] = 0.0;
++  mgg_test::LocalScene s;
++  s.map = mgg_test::LocalMap(std::move(tops), 0.15);
++  // Wall at x <= -0.44 grazes the rear of the planning box (x in [-0.47, +0.23])
++  // by 3 cm when standing at (0, 0, 0.63, yaw=0).
++  s.map.solids.push_back(Eigen::AlignedBox3d(
++      Eigen::Vector3d(-1.5, -2.0, 0.05), Eigen::Vector3d(-0.44, 2.0, 1.2)));
++
++  s.robot.size = Eigen::Vector3d(0.68, 0.60, 0.25);
++  s.robot.center_offset = Eigen::Vector3d(-0.12, 0.0, 0.0);
++  s.robot.size_extension = Eigen::Vector3d(0.01, 0.01, 0.05);
++  s.planning.max_ground_height = 0.63;
++  s.planning.max_step_height = 0.17;
++  s.planning.v_max = 1.5;
++
++  GroundLayerParams gparams;
++  gparams.window_size_m = {8.0, 8.0};
++  GroundLayer layer(s.map, s.planning, s.robot, gparams);
++  layer.reset({0.0, 0.0, 0.63}, 0.0);
++  layer.recheck(std::chrono::steady_clock::now() + std::chrono::seconds(20));
++
++  LocalPlanner planner(s.map, layer, s.cache, s.planning, s.robot);
++  auto in = s.inputs();
++  in.pose = StateVec(0.0, 0.0, 0.63, 0.0);
++  in.speed_mps = 0.0;
++  in.grid_resolution_m = 0.35;
++  in.target = Eigen::Vector3d(2.5, 0.0, 0.63);
++  in.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
++
++  const auto forward = planner.plan(in, {});
++  ASSERT_TRUE(forward.path) << forward.reason << " / " << forward.blocked_cause;
++  EXPECT_FALSE(forward.path->reverse.front());
++  EXPECT_GT(forward.path->poses.back().x(), 1.0);
++  EXPECT_TRUE(planner.pathStillCertified(*forward.path, 0.0)) << planner.lastRefusal();
++
++  // Moving backward into the wall must remain strictly refused.
++  LocalPathPlan into_wall;
++  into_wall.poses = {StateVec(0.0, 0.0, 0.63, 0.0), StateVec(-0.30, 0.0, 0.63, 0.0)};
++  into_wall.reverse = {true, true};
++  EXPECT_FALSE(planner.pathStillCertified(into_wall, 0.0));
++}
 diff --git a/ros2/src/mgg_core/test/test_path_smoother.cpp b/ros2/src/mgg_core/test/test_path_smoother.cpp
 new file mode 100644
 index 0000000..6172a59
@@ -5365,7 +5827,7 @@ index 28ee208..a367da8 100644
    std::optional<StandingStart> standing_;
    /// Where the robot stood when the local map last began, and whether it
 diff --git a/ros2/src/mgg_ros/include/mgg_ros/planner_node.h b/ros2/src/mgg_ros/include/mgg_ros/planner_node.h
-index aaab318..3cf73e6 100644
+index aaab318..3cf245e 100644
 --- a/ros2/src/mgg_ros/include/mgg_ros/planner_node.h
 +++ b/ros2/src/mgg_ros/include/mgg_ros/planner_node.h
 @@ -146,9 +146,19 @@ class PlannerNode : public rclcpp::Node {
@@ -5410,7 +5872,17 @@ index aaab318..3cf73e6 100644
  
    /// Below this displacement the robot is standing still for the expansion
    /// sampler: its other inputs are the graph and map revisions.
-@@ -1209,7 +1227,7 @@ class PlannerNode : public rclcpp::Node {
+@@ -1127,6 +1145,9 @@ class PlannerNode : public rclcpp::Node {
+   mgg::TourParams tour_params_;
+   mgg::FleetParams fleet_params_;
+   mgg::ClusterIdRegistry cluster_ids_;
++  mgg::ClusterIdRegistry discovery_cluster_ids_;
++  std::optional<mgg::FrontierCluster> discovery_committed_;
++  bool tour_was_discovery_ = false;
+   std::unique_ptr<mgg::TourPlanner> tour_planner_;
+   mgg::GraphDistanceCache tour_distances_;
+   /// The clusters the last refreshTour offered the tour.
+@@ -1209,7 +1230,7 @@ class PlannerNode : public rclcpp::Node {
    int path_shortcut_corners_ = 0;
    int path_shortcut_to_ = 0;
    std::string world_frame_ = "world";
@@ -5577,7 +6049,7 @@ index 9ee7d01..b9f9520 100644
      result.path->frame_id = odom_frame_;
      result.path->stamp_ns = static_cast<std::uint64_t>(now().nanoseconds());
 diff --git a/ros2/src/mgg_ros/src/local_planning_core.cpp b/ros2/src/mgg_ros/src/local_planning_core.cpp
-index bd27773..9bb5b3b 100644
+index bd27773..bf506c6 100644
 --- a/ros2/src/mgg_ros/src/local_planning_core.cpp
 +++ b/ros2/src/mgg_ros/src/local_planning_core.cpp
 @@ -397,6 +397,7 @@ void LocalPlanningCore::clearSession() {
@@ -5634,6 +6106,28 @@ index bd27773..9bb5b3b 100644
    } else if (guided) {
      in.target = *guidance_T * guidance_->target;
      in.coarse_route = transformed(*guidance_T, guidance_->route);
+@@ -716,7 +731,20 @@ LocalPlanResult LocalPlanningCore::plan(Clock::time_point deadline) {
+     // counts it visited (PlannerNode::kTargetArrivedM). Driven onto, a pit's
+     // lip took the robot over it (2026-10-21 trials). A drone's is a
+     // viewpoint its selector retires only within retire_radius_m (1 m).
+-    in.goal_tolerance_m = aerial_ ? 0.5 : 2.0;
++    // Hardware frontier-tour targets (without a coverage grid) are verified
++    // traversable graph vertices that can lie inside 2 m: use a tighter
++    // arrival tolerance so the local planner drives toward them instead of
++    // dropping aim into roam -> no_gain.
++    const bool discovery_guidance =
++        !aerial_ &&
++        guidance_->reason.find("unclustered frontier target") != std::string::npos;
++    const bool frontier_tour_guidance =
++        !aerial_ &&
++        guidance_->reason.find("guidance frontier discovery") != std::string::npos;
++    in.goal_tolerance_m = aerial_
++                              ? 0.5
++                              : (discovery_guidance ? 0.35
++                                                    : (frontier_tour_guidance ? 0.8 : 2.0));
+   }
+ 
+   // This robot's own trail is kept here, so exploring does not wait on the
 diff --git a/ros2/src/mgg_ros/src/planner_coverage_attempts.cpp b/ros2/src/mgg_ros/src/planner_coverage_attempts.cpp
 index 4d871ce..e8b9173 100644
 --- a/ros2/src/mgg_ros/src/planner_coverage_attempts.cpp
@@ -5676,7 +6170,7 @@ index 4d871ce..e8b9173 100644
    FleetRoutes fleet{mgg::TrailGraph(groundTrails(), kVisitedStepM), here, {}, {}};
    fleet.own = fleet.graph.lengthsFrom(here, kTrailReachM);
 diff --git a/ros2/src/mgg_ros/src/planner_guidance.cpp b/ros2/src/mgg_ros/src/planner_guidance.cpp
-index 579835a..5d94fc8 100644
+index 579835a..f510256 100644
 --- a/ros2/src/mgg_ros/src/planner_guidance.cpp
 +++ b/ros2/src/mgg_ros/src/planner_guidance.cpp
 @@ -1,5 +1,11 @@
@@ -5691,8 +6185,12 @@ index 579835a..5d94fc8 100644
  #include "mgg_ros/planner_node.h"
  #include "mgg_ros/param_loader.h"
  
-@@ -46,7 +52,16 @@ void PlannerNode::setupGuidance() {
+@@ -44,9 +50,20 @@ void PlannerNode::setupGuidance() {
+         coverage_target_position_.reset();
+         coverage_local_exhausted_ = false;
          coverage_no_gain_since_.reset();
++        discovery_committed_.reset();
++        if (tour_was_discovery_) tour_planner_->releaseTarget();
          // Graph maintenance waits for the first exploration or objective mode.
          if (request->mode != request->IDLE) ++planner_trigger_count_;
 -        guidanceTick();
@@ -5709,7 +6207,7 @@ index 579835a..5d94fc8 100644
        }, rclcpp::ServicesQoS(), callback_group_);
    if (declareOrGet<std::string>(this, "explore.target_source", std::string()) == "omniplanner")
      external_target_sub_ = create_subscription<mgg_msgs::msg::GlobalGuidance>(
-@@ -55,8 +70,680 @@ void PlannerNode::setupGuidance() {
+@@ -55,8 +72,680 @@ void PlannerNode::setupGuidance() {
            const std::lock_guard<std::recursive_mutex> lock(planner_mutex_);
            external_target_ = *msg;
          }, options);
@@ -6392,7 +6890,7 @@ index 579835a..5d94fc8 100644
  }
  
  void PlannerNode::onLocalPlannerStatus(
-@@ -212,9 +899,143 @@ void PlannerNode::guidanceTick() {
+@@ -212,9 +901,143 @@ void PlannerNode::guidanceTick() {
                  world_frame_, goal.header.frame_id, tf2::TimePointZero);
              tf2::doTransform(goal, goal, transform);
            }
@@ -6540,10 +7038,141 @@ index 579835a..5d94fc8 100644
          if (have_target) {
            auto response = std::make_shared<mgg_msgs::srv::PlanObjective::Response>();
 diff --git a/ros2/src/mgg_ros/src/planner_node.cpp b/ros2/src/mgg_ros/src/planner_node.cpp
-index deaa408..5bc9a4d 100644
+index deaa408..af6efc5 100644
 --- a/ros2/src/mgg_ros/src/planner_node.cpp
 +++ b/ros2/src/mgg_ros/src/planner_node.cpp
-@@ -1877,6 +1877,7 @@ void PlannerNode::refreshMapRevision() {
+@@ -1086,6 +1086,7 @@ void PlannerNode::setTourClusterAside(const mgg::FrontierCluster& cluster,
+                                       double retry_s) {
+   tour_set_aside_[cluster.id] = TourSetAside{
+       current_state_.head<3>(), cluster.gain, now().seconds(), retry_s};
++  discovery_committed_.reset();
+   tour_planner_->releaseTarget();
+ }
+ 
+@@ -1276,6 +1277,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+   if (!tour_params_.enabled ||
+       (global_graph_->getNumVertices() <= 1 && !discovery_target)) {
+     tour_clusters_.clear();
++    discovery_committed_.reset();
+     return std::nullopt;
+   }
+   noteGlobalGraphEdges();
+@@ -1290,16 +1292,31 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+   // cannot erase a discovery target's residence or hysteresis state.
+   const bool allow_discovery = discovery_target && !coverage_ &&
+       (!mola_map_ || have_mapping_snapshot_);
++  const double discovery_arrival_m = std::max(0.45, reach_distance_);
+   std::vector<mgg::FrontierCluster> local_clusters;
+   if (allow_discovery) {
++    const double min_discovery_dist =
++        std::max(planning_params_.edge_length_min, discovery_arrival_m);
+     local_clusters = mgg::extractFrontierClusters(
+         *local_graph_, fleet_params_.cluster_merge_radius_m,
+         tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
+-        [this](const mgg::Vertex& vertex) {
++        [this, min_discovery_dist](const mgg::Vertex& vertex) {
+           return vertex.id != 0 && vertex.state.allFinite() &&
+               (vertex.state.head<2>() - current_state_.head<2>()).norm() >
+-                  planning_params_.edge_length_min;
++                  min_discovery_dist;
+         });
++    if (local_clusters.empty()) {
++      local_clusters = mgg::extractFrontierClusters(
++          *local_graph_, fleet_params_.cluster_merge_radius_m,
++          tour_params_.min_cluster_gain, tour_params_.cluster_id_cell_m,
++          [this](const mgg::Vertex& vertex) {
++            return vertex.id != 0 && vertex.state.allFinite() &&
++                (vertex.state.head<2>() - current_state_.head<2>()).norm() >
++                    planning_params_.edge_length_min;
++          });
++    }
++    discovery_cluster_ids_.stabilize(local_clusters,
++                                     fleet_params_.cluster_merge_radius_m);
+   }
+   clusters = tourCandidates(std::move(clusters));
+   if (allow_discovery) local_clusters = tourCandidates(std::move(local_clusters));
+@@ -1357,6 +1374,47 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+       clusters = std::move(local_clusters);
+     }
+   }
++  bool discovery_still_valid = false;
++  const bool discovery_mode_changed = discovery != tour_was_discovery_;
++  if (!discovery) {
++    discovery_committed_.reset();
++  } else if (discovery_committed_) {
++    const double dist_to_committed =
++        (discovery_committed_->position.head<2>() - current_state_.head<2>()).norm();
++    const bool arrived = dist_to_committed <= discovery_arrival_m;
++    const bool set_aside = tour_set_aside_.count(discovery_committed_->id) > 0;
++    const bool target_matches = tour_planner_->target() == discovery_committed_->id;
++    mgg::FrontierCluster* live_match = nullptr;
++    if (!arrived && !set_aside && target_matches) {
++      for (auto& c : clusters) {
++        if (c.id == discovery_committed_->id) {
++          live_match = &c;
++          break;
++        }
++      }
++      if (!live_match) {
++        double best_d = fleet_params_.cluster_merge_radius_m;
++        for (auto& c : clusters) {
++          const double d = (c.position - discovery_committed_->position).norm();
++          if (d <= best_d) {
++            best_d = d;
++            live_match = &c;
++          }
++        }
++        if (live_match) live_match->id = discovery_committed_->id;
++      }
++    }
++    if (live_match) {
++      // Keep the committed discovery target's coordinates fixed while the
++      // robot drives to it so 1 Hz local-graph rebuilds do not jitter the
++      // target and supersede the active local route every second.
++      live_match->position = discovery_committed_->position;
++      discovery_still_valid = true;
++    } else {
++      discovery_committed_.reset();
++      tour_planner_->releaseTarget();
++    }
++  }
+   // Without fleet assignment a cluster's worth is judged on every refresh,
+   // on its current gain at its distance at the last solve: one crossing
+   // the value floor either way solves the tour again at once, so a target
+@@ -1376,13 +1434,15 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+                                mgg::kGlobalOtherRobotPenalty) !=
+                            (tour_value_worth_.count(cluster.id) > 0);
+                   });
+-  if (discovery || worth_changed ||
++  if (discovery_mode_changed || (discovery && !discovery_still_valid) ||
++      worth_changed ||
+       tour_planner_->needsSolve(clusters, graph_revision_,
+                                 tour_assignment_version_, now_s)) {
+     mgg::Vertex* link = discovery ? local_graph_->getVertex(0)
+         : persistent_link ? persistent_link : linkRobotToGlobalGraph();
+     if (link == nullptr) {
+       tour_clusters_.clear();
++      discovery_committed_.reset();
+       note = "; tour: the robot's pose cannot be linked to the global graph";
+       return std::nullopt;
+     }
+@@ -1434,6 +1494,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+     }
+     tour_planner_->solve(clusters, costs, graph_revision_,
+                          tour_assignment_version_, now_s);
++    tour_was_discovery_ = discovery;
+     tour_solve_ms_ = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - started)
+                          .count();
+@@ -1443,6 +1504,7 @@ std::optional<mgg::FrontierCluster> PlannerNode::refreshTour(
+   const mgg::TourPlan& plan = tour_planner_->plan();
+   for (const mgg::FrontierCluster& cluster : tour_clusters_) {
+     if (cluster.id != tour_planner_->target()) continue;
++    if (discovery) discovery_committed_ = cluster;
+     char buf[256];
+     std::snprintf(buf, sizeof(buf),
+                   "; tour: %zu of %zu cluster(s), %.1f m%s, target %016llx "
+@@ -1877,6 +1939,7 @@ void PlannerNode::refreshMapRevision() {
      }
      if (other_map) {
        global_graph_->reset();
@@ -6551,7 +7180,7 @@ index deaa408..5bc9a4d 100644
        flown_trail_ = mgg::FlownTrail{};
        local_graph_->reset();
        global_graph_->setRobotId(static_cast<int>(planning_params_.robot_id));
-@@ -1929,6 +1930,9 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
+@@ -1929,6 +1992,9 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
    const int moved = mgg::transformRoadmap(*global_graph_, own, delta);
    mgg::transformFlownTrail(flown_trail_, delta);
    robot_state_hist_.transform(delta);
@@ -6561,7 +7190,16 @@ index deaa408..5bc9a4d 100644
    // Neighbours' roadmaps are placed by their own transforms, and their
    // links to this robot's vertices were checked where those stood: cut
    // and merged again, with fresh links, when their transform or roadmap
-@@ -2683,25 +2687,57 @@ mgg::MergeResult PlannerNode::mergeNeighbourRoadmap(
+@@ -1948,6 +2014,8 @@ void PlannerNode::followMapCorrection(const Eigen::Isometry3d& delta) {
+   // What was planned in the old placement is planned again.
+   local_graph_->reset();
+   local_graph_->setRobotId(own);
++  discovery_committed_.reset();
++  discovery_cluster_ids_ = {};
+   best_path_.clear();
+   ++graph_revision_;
+   ++map_corrections_;
+@@ -2683,25 +2751,57 @@ mgg::MergeResult PlannerNode::mergeNeighbourRoadmap(
      }
    }
    // Peers occupy the roadmap only at search time, as for keyframe rebuilds.
@@ -6632,7 +7270,7 @@ index deaa408..5bc9a4d 100644
    if (r.vertices_added > 0 || global_graph_->getNumEdges() != edges_before ||
        r.vertices_replaced > 0 ||
        r.neighbour_restarted) {
-@@ -2744,9 +2780,13 @@ void PlannerNode::onNeighbourGraph(mgg_msgs::msg::Graph::ConstSharedPtr msg) {
+@@ -2744,9 +2844,13 @@ void PlannerNode::onNeighbourGraph(mgg_msgs::msg::Graph::ConstSharedPtr msg) {
  
    const mgg::GraphExchange incoming = fromGraphMsg(*msg);
    neighbour_roadmaps_[sender] = incoming;
@@ -6649,7 +7287,7 @@ index deaa408..5bc9a4d 100644
    const mgg::MergeResult r = mergeNeighbourRoadmap(incoming);
    if (r.merged && !global_graph_->isQuarantined(sender)) {
      roadmaps_to_readmit_.erase(sender);
-@@ -3002,6 +3042,43 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
+@@ -3002,6 +3106,43 @@ bool PlannerNode::rebuildGlobalGraphFromKeyframes(
    if (home_seeded_landed_ && !keyframes.empty()) {
      keyframes.front().pose[2] += aerial_home_height_m_;
    }
@@ -6693,7 +7331,7 @@ index deaa408..5bc9a4d 100644
  
    auto rebuilt = std::make_shared<mgg::GraphManager>();
    rebuilt->setRobotId(static_cast<int>(planning_params_.robot_id));
-@@ -3185,11 +3262,80 @@ void PlannerNode::ingestOdometryIntoGlobalGraph() {
+@@ -3185,11 +3326,80 @@ void PlannerNode::ingestOdometryIntoGlobalGraph() {
    // until then the root is a landmark no edge may attach to.
    if (add_state && global_root_supported_ && map_->getStatus()) {
      mgg::StateVec state = current_state_;
@@ -6988,10 +7626,10 @@ index eab33f9..f33542b 100644
 +}
  }
 diff --git a/ros2/src/mgg_ros/test/test_local_planning_core.cpp b/ros2/src/mgg_ros/test/test_local_planning_core.cpp
-index cf70ba5..e3a8537 100644
+index cf70ba5..f74d956 100644
 --- a/ros2/src/mgg_ros/test/test_local_planning_core.cpp
 +++ b/ros2/src/mgg_ros/test/test_local_planning_core.cpp
-@@ -2136,3 +2136,352 @@ TEST(LocalPlanningCoreAerial, CommitExtendsAheadOfDroneWhenAtPrefixEnd) {
+@@ -2136,3 +2136,378 @@ TEST(LocalPlanningCoreAerial, CommitExtendsAheadOfDroneWhenAtPrefixEnd) {
    EXPECT_EQ(result.path->kind, mgg::LocalPathKind::kExtend);
    EXPECT_GT(result.path->commit_length_m, 5.5);
  }
@@ -7344,8 +7982,47 @@ index cf70ba5..e3a8537 100644
 +    }
 +  }
 +}
++
++TEST(LocalPlanningCore, ExploreDrivesToShortDiscoveryTargetWithinTwoMetres) {
++  // Hardware frontier-tour discovery targets can lie < 2.0 m from the robot.
++  // LocalPlanningCore must NOT apply the 2.0 m coverage tolerance that caused
++  // LocalPlanner to drop aim into roam -> no_gain and loop in waiting forever.
++  mgg_test::Corridor corridor;
++  LocalPlanningCore core(mgg_test::sceneParams());
++  core.setGroundRecheckBudget(5);
++  Executor robot{core, corridor, "s1", basePose(0.1, 0.1)};
++  observe(core, corridor, robot.at);
++  auto request = follow("s1", "r1", Eigen::Vector3d::Zero());
++  request.mode = LocalMode::kExplore;
++  ASSERT_TRUE(core.setMode(request).accepted);
++  LocalGuidance guidance;
++  guidance.session_id = "s1";
++  guidance.sequence_id = 1;
++  guidance.kind = GuidanceKind::kTarget;
++  guidance.target = drivingPoint(1.5, 0.1);  // 1.4 m ahead (< 2.0 m!)
++  guidance.route = {guidance.target};
++  guidance.reason = "guidance frontier discovery; tour: 1 of 1 cluster(s); unclustered frontier target";
++  core.setGuidance(guidance);
++  const auto plan = core.plan(soon(5));
++  ASSERT_TRUE(plan.path) << plan.reason << " / " << plan.blocked_cause;
++  EXPECT_EQ(plan.status, LocalStatus::kMoving);
++  EXPECT_GT(plan.path->poses.back().x(), 0.9);
++}
+diff --git a/ros2/src/mgg_ros/test/test_local_replay.cpp b/ros2/src/mgg_ros/test/test_local_replay.cpp
+index 9fdb974..ce32676 100644
+--- a/ros2/src/mgg_ros/test/test_local_replay.cpp
++++ b/ros2/src/mgg_ros/test/test_local_replay.cpp
+@@ -162,7 +162,7 @@ struct Bundle {
+       fb.sequence_id = extra == Extra::SameTickUnmatchedFeedback ? 2 : 1;
+       fb.state = "executing";
+       fb.progress_m = 0.5;
+-      fb.speed_mps = 0.3;
++      fb.speed_mps = 0.5;
+       fb.deceleration_mps2 = 0.5;
+       fb.latency_s = 0.2;
+       fb.speed_cap_mps = 0.6;
 diff --git a/ros2/src/mgg_ros/test/test_planner_node.cpp b/ros2/src/mgg_ros/test/test_planner_node.cpp
-index 0cf9221..f526b2f 100644
+index 0cf9221..093e7a7 100644
 --- a/ros2/src/mgg_ros/test/test_planner_node.cpp
 +++ b/ros2/src/mgg_ros/test/test_planner_node.cpp
 @@ -497,6 +497,18 @@ class PlannerNodeTestPeer {
@@ -7367,7 +8044,7 @@ index 0cf9221..f526b2f 100644
    static void guidanceMode(PlannerNode& node, const std::string& session,
                             mgg_msgs::msg::GlobalGuidance& published) {
      mgg_msgs::srv::SetLocalPlannerMode::Request request;
-@@ -6747,5 +6759,478 @@ TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscove
+@@ -6747,5 +6759,513 @@ TEST_F(PlannerNodeTest, V2DisconnectedGlobalFrontierDoesNotHideFreshLocalDiscove
    EXPECT_EQ(retry.kind, retry.NONE) << retry.reason;
  }
  
@@ -7842,6 +8519,41 @@ index 0cf9221..f526b2f 100644
 +  EXPECT_FALSE(detoured_east) << "Route detoured south-east to old rendezvous instead of bridging nearby peer vertex";
 +  EXPECT_NEAR(route.back().x, -11.8, 1e-6);
 +  EXPECT_NEAR(route.back().y, -6.2, 1e-6);
++}
++
++TEST_F(PlannerNodeTest, DiscoveryTargetStaysFixedAcrossSmallPoseJitterUntilArrival) {
++  // Without coverage_ (hardware frontier tour), 1 Hz local-graph rebuilds shift
++  // leaf coordinates with small pose/scan jitter. refreshTour() must pin the
++  // committed discovery target's coordinates until the robot arrives (or the
++  // cluster disappears / is set aside) instead of superseding the route every 1 s.
++  auto node = makeNode("v2_discovery_stable", "world",
++      {rclcpp::Parameter("fleet.enabled", false)});
++  PlannerNodeTestPeer::seeAllRound(*node);
++  PlannerNodeTestPeer::setTour(*node, true, 1);
++  PlannerNodeTestPeer::observeFloor(*node, -1.0, 1.0, -1.0, 1.0);
++  PlannerNodeTestPeer::acceptOdometry(*node, 0.0, 0.0, 1);
++  // Paths of at most 0.71 m: shorter than principle_path_min_length so
++  // refreshTour() takes the unclustered local discovery path.
++  PlannerNodeTestPeer::setLattice(*node, {-0.5, -0.5}, {0.5, 0.5});
++  GuidanceListener listener("discovery_stable_listener");
++  const auto first = listener.cycle(*node);
++  ASSERT_EQ(first.kind, first.TARGET) << first.reason;
++  EXPECT_NE(first.reason.find("unclustered frontier target"), std::string::npos);
++  // Small 8 cm pose jitter shifts every local_graph_ vertex by 8 cm:
++  // committed discovery target coordinates must stay bit-identical.
++  PlannerNodeTestPeer::acceptOdometry(*node, 0.08, 0.03, 2);
++  const auto second = listener.cycle(*node);
++  ASSERT_EQ(second.kind, second.TARGET) << second.reason;
++  EXPECT_DOUBLE_EQ(second.target.x, first.target.x);
++  EXPECT_DOUBLE_EQ(second.target.y, first.target.y);
++  // Once the robot reaches within arrival radius of the discovery target,
++  // refreshTour() releases it and advances to a new target (or NONE).
++  PlannerNodeTestPeer::acceptOdometry(*node, first.target.x, first.target.y, 3);
++  const auto arrived = listener.cycle(*node);
++  if (arrived.kind == arrived.TARGET) {
++    EXPECT_GT(std::hypot(arrived.target.x - first.target.x,
++                         arrived.target.y - first.target.y), 0.3);
++  }
 +}
 +
  #endif  // MGG_DRONE_PLAN_REQUEST_FIXTURE_ONLY

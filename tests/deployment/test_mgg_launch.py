@@ -698,9 +698,9 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     )
     assert settings["hanging_root_edge_length_max"] == pytest.approx(1.6)
     assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
-    assert settings["local_map.resolution"] == pytest.approx(0.10)
-    assert settings["local_map.window_size_m"] == pytest.approx([9.0, 9.0, 3.6])
-    assert settings["local_map.max_step_height"] == pytest.approx(0.16)
+    assert settings["local_map.resolution"] == pytest.approx(0.15)
+    assert settings["local_map.window_size_m"] == pytest.approx([12.0, 12.0, 4.0])
+    assert settings["local_map.max_step_height"] == pytest.approx(0.17)
     assert settings["PlanningParams.v_max"] == pytest.approx(1.5)
     assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.25)
     assert settings["PlanningParams.max_footprint_tilt"] == pytest.approx(
@@ -710,7 +710,7 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.18)
     assert settings["RobotParams.size_extension"] == pytest.approx([0.01, 0.01, 0.05])
     assert settings["PlanningParams.departure_reverse_allowed"] is True
-    assert settings["ground_recheck_s"] == pytest.approx(0.08)
+    assert settings["ground_recheck_s"] == pytest.approx(0.05)
     assert settings["PlanningParams.max_inclination"] == pytest.approx(0.5236)
     assert settings["PlanningParams.max_cross_slope"] == pytest.approx(
         math.radians(25.0)
@@ -741,10 +741,10 @@ def test_hardware_launch_wires_shifted_odom_for_aslan(launch_module, monkeypatch
     assert "--odom-z-offset=-0.5050" in shim.cmd
     assert "/platform_0/mgg/odom" in shim.cmd
     assert "--self-box=-0.520,0.280,-0.360,0.360,-0.530,0.350" in shim.cmd
-    assert "--stride=6" in shim.cmd
+    assert "--stride=8" in shim.cmd
     assert "--min-period-s=0.25" in shim.cmd
     assert "--veil-jump-m=0.15" in shim.cmd
-    assert "--level-cloud" in shim.cmd
+    assert "--level-cloud" not in shim.cmd
     for exe in ("mggplanner_node", "mgg_local_planner_node"):
         node = next(n for n in nodes if getattr(n, "executable", "") == exe)
         assert ("odometry", "/platform_0/mgg/odom") in node.remappings

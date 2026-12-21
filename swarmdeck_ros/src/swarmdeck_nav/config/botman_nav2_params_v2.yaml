@@ -41,16 +41,16 @@ controller_server:
       max_angular_accel: 3.2
       transform_tolerance: 0.5
       min_approach_linear_velocity: 0.12
-      approach_velocity_scaling_dist: 1.3
+      approach_velocity_scaling_dist: 0.6
       # MGG certifies and continuously re-certifies paths against live scans;
       # RPP polygon collision detection double-inflates inscribed cells and
       # vetoes unknown terrain cells.
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
       regulated_linear_scaling_min_radius: 1.8
-      regulated_linear_scaling_min_speed: 0.20
+      regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
-      cost_scaling_dist: 1.0
+      cost_scaling_dist: 0.55
       cost_scaling_gain: 1.0
       inflation_cost_scaling_factor: 3.0
       max_robot_pose_search_dist: 10.0
@@ -67,13 +67,13 @@ controller_server:
       max_angular_accel: 3.2
       transform_tolerance: 0.5
       min_approach_linear_velocity: 0.12
-      approach_velocity_scaling_dist: 1.3
+      approach_velocity_scaling_dist: 0.6
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
       regulated_linear_scaling_min_radius: 1.8
-      regulated_linear_scaling_min_speed: 0.20
+      regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
-      cost_scaling_dist: 1.0
+      cost_scaling_dist: 0.55
       cost_scaling_gain: 1.0
       inflation_cost_scaling_factor: 3.0
       max_robot_pose_search_dist: 10.0
@@ -126,7 +126,11 @@ local_costmap:
           raytrace_min_range: 0.0
           raytrace_max_range: 10.0
           inf_is_valid: true
-          max_obstacle_height: 2.0
+          # footprint_cloud_to_scan already filters 0.15..1.80 m relative to
+          # the chassis plane; keep wide map-frame Z bounds for 3D outdoor
+          # elevation changes with planar:=false TF.
+          min_obstacle_height: -50.0
+          max_obstacle_height: 50.0
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0

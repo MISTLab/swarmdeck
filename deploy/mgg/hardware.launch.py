@@ -269,7 +269,6 @@ def generate_launch_description():
                     "--odom-output",
                     mgg_odom_topic,
                     f"--odom-z-offset={odom_z_offset:.4f}",
-                    "--level-cloud",
                 ]
             )
             odom_topic = mgg_odom_topic

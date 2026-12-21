@@ -248,7 +248,7 @@ services:
       - -p
       - child_frame:=aslan_base_link
       - -p
-      - planar:=true
+      - planar:=false
       - -p
       - use_receive_time:=${ASLAN_ODOM_TF_RECEIVE_TIME:-false}
     healthcheck:
