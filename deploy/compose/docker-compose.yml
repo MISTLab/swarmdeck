@@ -306,8 +306,8 @@ services:
       ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
       # Empty (the default) runs the adapters without a detector.
       SWARMDECK_DETECTOR_URL: "${SWARMDECK_DETECTOR_URL:-}"
-      # Longer CPU inference can be allowed without changing robot defaults.
-      SWARMDECK_DETECTOR_TIMEOUT_S: "${SWARMDECK_DETECTOR_TIMEOUT_S:-1.5}"
+      # CPU-only four-robot simulation needs a longer deadline than hardware.
+      SWARMDECK_DETECTOR_TIMEOUT_S: "${SWARMDECK_DETECTOR_TIMEOUT_S:-4.0}"
       SWARMDECK_DETECTION_PERIOD_S: "${SWARMDECK_DETECTION_PERIOD_S:-1.0}"
       VIDEO_BITRATE_KBPS: "${VIDEO_BITRATE_KBPS:-500}"
       VIDEO_FPS: "${VIDEO_FPS:-5}"
