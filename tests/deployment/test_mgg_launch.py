@@ -692,23 +692,23 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     assert settings["RobotParams.center_offset"] == pytest.approx([-0.12, 0.0, 0.0])
     assert hardware._odom_z_offset(config) == pytest.approx(-0.505)
     assert settings["SensorParams.VLP16.mount_height"] == pytest.approx(0.63)
-    assert settings["PlanningParams.max_step_height"] == pytest.approx(0.18)
+    assert settings["PlanningParams.max_step_height"] == pytest.approx(0.22)
     assert settings["PlanningParams.min_observed_ground_fraction"] == pytest.approx(
         0.50
     )
     assert settings["hanging_root_edge_length_max"] == pytest.approx(1.6)
     assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
-    assert settings["local_map.resolution"] == pytest.approx(0.15)
-    assert settings["local_map.window_size_m"] == pytest.approx([16.0, 16.0, 4.0])
-    assert settings["local_map.max_step_height"] == pytest.approx(0.17)
+    assert settings["local_map.resolution"] == pytest.approx(0.10)
+    assert settings["local_map.window_size_m"] == pytest.approx([9.0, 9.0, 3.6])
+    assert settings["local_map.max_step_height"] == pytest.approx(0.16)
     assert settings["PlanningParams.v_max"] == pytest.approx(1.5)
-    assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.4)
+    assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.25)
     assert settings["PlanningParams.max_footprint_tilt"] == pytest.approx(
-        math.radians(20.0)
+        math.radians(22.0)
     )
-    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
-    assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.16)
-    assert settings["RobotParams.size_extension"] == pytest.approx([0.04, 0.04, 0.05])
+    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.16)
+    assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.18)
+    assert settings["RobotParams.size_extension"] == pytest.approx([0.01, 0.01, 0.05])
     assert settings["PlanningParams.departure_reverse_allowed"] is True
     assert settings["ground_recheck_s"] == pytest.approx(0.05)
     assert settings["PlanningParams.max_inclination"] == pytest.approx(0.5236)
@@ -1806,14 +1806,33 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     (hw_local,) = _executables(description, "mgg_local_planner_node")
     hw_remaps = dict(hw_local.remappings)
     assert hw_remaps["pointcloud"] == "/botman_0/mgg/filtered_points"
-    assert hw_local.parameters[-1]["depth.enabled"] is True
-    assert hw_local.parameters[-1]["depth.frame_convention"] == "optical"
-    assert hw_remaps["depth_image"] == "/oak/stereo/image_raw"
-    assert hw_remaps["camera_info"] == "/oak/stereo/camera_info"
+    # Bunker hardware uses 64-beam Ouster OS0-64 and disables unsynced OAK depth
+    # in the local planner by default.
+    assert hw_local.parameters[-1]["depth.enabled"] is False
     assert hw_local.namespace == "botman_0/mgg/local_planner"
 
+    # When use_depth_in_local_planner is enabled with camera_depth, depth is wired.
+    depth_on_config = dict(config)
+    depth_on_config["exploration"] = {
+        **config["exploration"],
+        "planner": {
+            **config["exploration"]["planner"],
+            "use_depth_in_local_planner": True,
+        },
+    }
+    depth_on_path = tmp_path / "bunker_depth_on.yaml"
+    depth_on_path.write_text(yaml.safe_dump(depth_on_config))
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(depth_on_path))
+    depth_on_desc = hardware.generate_launch_description()
+    (depth_on_local,) = _executables(depth_on_desc, "mgg_local_planner_node")
+    depth_on_remaps = dict(depth_on_local.remappings)
+    assert depth_on_local.parameters[-1]["depth.enabled"] is True
+    assert depth_on_local.parameters[-1]["depth.frame_convention"] == "optical"
+    assert depth_on_remaps["depth_image"] == "/oak/stereo/image_raw"
+    assert depth_on_remaps["camera_info"] == "/oak/stereo/camera_info"
+
     # Without camera_depth configured, hardware local planner keeps depth disabled.
-    no_depth_config = dict(config)
+    no_depth_config = dict(depth_on_config)
     no_depth_config["topics"] = {
         k: v for k, v in config["topics"].items() if k != "camera_depth"
     }

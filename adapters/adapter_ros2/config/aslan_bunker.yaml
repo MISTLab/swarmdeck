@@ -101,15 +101,18 @@ exploration:
     cloud_topic: /ouster/points
     body_height_m: 0.4
     allow_unknown_lattice_body: true
-    local_map_resolution_m: 0.15
-    local_map_window_size_m: [16.0, 16.0, 4.0]
-    max_step_height_m: 0.18
-    path_clearance_margin_m: 0.4
-    max_footprint_tilt_deg: 20.0
-    max_footprint_step_m: 0.12
-    max_footprint_cell_rise_m: 0.16
+    use_depth_in_local_planner: false
+    local_map_resolution_m: 0.10
+    local_map_window_size_m: [9.0, 9.0, 3.6]
+    local_lattice_resolution_m: 0.35
+    max_step_height_m: 0.22
+    local_max_step_height_m: 0.16
+    path_clearance_margin_m: 0.25
+    max_footprint_tilt_deg: 22.0
+    max_footprint_step_m: 0.16
+    max_footprint_cell_rise_m: 0.18
     min_observed_ground_fraction: 0.50
-    size_extension_m: 0.04
+    size_extension_m: 0.01
     departure_reverse_allowed: true
     max_cross_slope_deg: 25.0
     bounds_min: [-60.0, -60.0, -3.0]
