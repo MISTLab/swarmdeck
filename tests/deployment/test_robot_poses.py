@@ -1,6 +1,7 @@
 """The inter-robot transforms MGG's roadmap merge receives, without ROS."""
 
 import importlib.util
+import json
 import math
 from pathlib import Path
 
@@ -196,3 +197,17 @@ def test_cslam_falls_back_to_shared_deployment_frame_and_prefers_same_component(
     clock.now += robot_poses.SOURCE_TTL_S + 0.1
     poses.update("robot_0", authority("robot_0", "c0", planar(0.0, 0.0, 0.0)))
     assert poses.transforms("robot_0")[1] == {}
+
+
+def test_should_relay_peer_pose_filters_self_and_malformed():
+    own = json.dumps({"robot_id": "aslan_0", "x": 1.0, "y": 2.0})
+    other = json.dumps({"robot_id": "botman_0", "x": 3.0, "y": 4.0})
+    assert robot_poses.should_relay_peer_pose(own, "aslan_0", outbound=True) is True
+    assert robot_poses.should_relay_peer_pose(other, "aslan_0", outbound=True) is False
+    assert robot_poses.should_relay_peer_pose(other, "aslan_0", outbound=False) is True
+    assert robot_poses.should_relay_peer_pose(own, "aslan_0", outbound=False) is False
+    assert (
+        robot_poses.should_relay_peer_pose("not json", "aslan_0", outbound=True)
+        is False
+    )
+    assert robot_poses.should_relay_peer_pose("{}", "aslan_0", outbound=False) is False

@@ -692,23 +692,23 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     assert settings["RobotParams.center_offset"] == pytest.approx([-0.12, 0.0, 0.0])
     assert hardware._odom_z_offset(config) == pytest.approx(-0.505)
     assert settings["SensorParams.VLP16.mount_height"] == pytest.approx(0.63)
-    assert settings["PlanningParams.max_step_height"] == pytest.approx(0.18)
+    assert settings["PlanningParams.max_step_height"] == pytest.approx(0.22)
     assert settings["PlanningParams.min_observed_ground_fraction"] == pytest.approx(
         0.50
     )
     assert settings["hanging_root_edge_length_max"] == pytest.approx(1.6)
     assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
     assert settings["local_map.resolution"] == pytest.approx(0.15)
-    assert settings["local_map.window_size_m"] == pytest.approx([16.0, 16.0, 4.0])
+    assert settings["local_map.window_size_m"] == pytest.approx([12.0, 12.0, 4.0])
     assert settings["local_map.max_step_height"] == pytest.approx(0.17)
     assert settings["PlanningParams.v_max"] == pytest.approx(1.5)
-    assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.4)
+    assert settings["PlanningParams.path_clearance_margin"] == pytest.approx(0.25)
     assert settings["PlanningParams.max_footprint_tilt"] == pytest.approx(
-        math.radians(20.0)
+        math.radians(22.0)
     )
-    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
-    assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.16)
-    assert settings["RobotParams.size_extension"] == pytest.approx([0.04, 0.04, 0.05])
+    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.16)
+    assert settings["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.18)
+    assert settings["RobotParams.size_extension"] == pytest.approx([0.01, 0.01, 0.05])
     assert settings["PlanningParams.departure_reverse_allowed"] is True
     assert settings["ground_recheck_s"] == pytest.approx(0.05)
     assert settings["PlanningParams.max_inclination"] == pytest.approx(0.5236)
@@ -741,10 +741,10 @@ def test_hardware_launch_wires_shifted_odom_for_aslan(launch_module, monkeypatch
     assert "--odom-z-offset=-0.5050" in shim.cmd
     assert "/platform_0/mgg/odom" in shim.cmd
     assert "--self-box=-0.520,0.280,-0.360,0.360,-0.530,0.350" in shim.cmd
-    assert "--stride=4" in shim.cmd
-    assert "--min-period-s=0.20" in shim.cmd
+    assert "--stride=8" in shim.cmd
+    assert "--min-period-s=0.25" in shim.cmd
     assert "--veil-jump-m=0.15" in shim.cmd
-    assert "--level-cloud" in shim.cmd
+    assert "--level-cloud" not in shim.cmd
     for exe in ("mggplanner_node", "mgg_local_planner_node"):
         node = next(n for n in nodes if getattr(n, "executable", "") == exe)
         assert ("odometry", "/platform_0/mgg/odom") in node.remappings
@@ -1806,14 +1806,33 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     (hw_local,) = _executables(description, "mgg_local_planner_node")
     hw_remaps = dict(hw_local.remappings)
     assert hw_remaps["pointcloud"] == "/botman_0/mgg/filtered_points"
-    assert hw_local.parameters[-1]["depth.enabled"] is True
-    assert hw_local.parameters[-1]["depth.frame_convention"] == "optical"
-    assert hw_remaps["depth_image"] == "/oak/stereo/image_raw"
-    assert hw_remaps["camera_info"] == "/oak/stereo/camera_info"
+    # Bunker hardware uses 64-beam Ouster OS0-64 and disables unsynced OAK depth
+    # in the local planner by default.
+    assert hw_local.parameters[-1]["depth.enabled"] is False
     assert hw_local.namespace == "botman_0/mgg/local_planner"
 
+    # When use_depth_in_local_planner is enabled with camera_depth, depth is wired.
+    depth_on_config = dict(config)
+    depth_on_config["exploration"] = {
+        **config["exploration"],
+        "planner": {
+            **config["exploration"]["planner"],
+            "use_depth_in_local_planner": True,
+        },
+    }
+    depth_on_path = tmp_path / "bunker_depth_on.yaml"
+    depth_on_path.write_text(yaml.safe_dump(depth_on_config))
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(depth_on_path))
+    depth_on_desc = hardware.generate_launch_description()
+    (depth_on_local,) = _executables(depth_on_desc, "mgg_local_planner_node")
+    depth_on_remaps = dict(depth_on_local.remappings)
+    assert depth_on_local.parameters[-1]["depth.enabled"] is True
+    assert depth_on_local.parameters[-1]["depth.frame_convention"] == "optical"
+    assert depth_on_remaps["depth_image"] == "/oak/stereo/image_raw"
+    assert depth_on_remaps["camera_info"] == "/oak/stereo/camera_info"
+
     # Without camera_depth configured, hardware local planner keeps depth disabled.
-    no_depth_config = dict(config)
+    no_depth_config = dict(depth_on_config)
     no_depth_config["topics"] = {
         k: v for k, v in config["topics"].items() if k != "camera_depth"
     }
@@ -2169,32 +2188,76 @@ def test_jazzy_humble_interop_dds_profile_isolates_ros_discovery_info():
     import xml.etree.ElementTree as ET
 
     repo = Path(__file__).parents[2]
-    xml_path = repo / "deploy/dds/fastdds_jazzy_humble_interop.xml"
-    assert xml_path.is_file()
-    root = ET.fromstring(xml_path.read_text())
     ns = {"f": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
-    writers = root.findall(".//f:data_writer[@profile_name='ros_discovery_info']", ns)
-    readers = root.findall(".//f:data_reader[@profile_name='ros_discovery_info']", ns)
-    assert len(writers) == 1 and len(readers) == 1
-    assert (
-        writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
-        == "jazzy_discovery"
-    )
-    assert (
-        readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
-        == "jazzy_discovery"
-    )
+    for filename in (
+        "fastdds_jazzy_humble_interop.xml",
+        "fastdds_local_jazzy_humble_interop.xml",
+        "fastdds_peer_eno1_interop.xml",
+    ):
+        xml_path = repo / "deploy/dds" / filename
+        assert xml_path.is_file(), filename
+        root = ET.fromstring(xml_path.read_text())
+        writers = root.findall(
+            ".//f:data_writer[@profile_name='ros_discovery_info']", ns
+        )
+        readers = root.findall(
+            ".//f:data_reader[@profile_name='ros_discovery_info']", ns
+        )
+        assert len(writers) == 1 and len(readers) == 1
+        assert (
+            writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+            == "jazzy_discovery"
+        )
+        assert (
+            readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+            == "jazzy_discovery"
+        )
 
     aslan_compose = (repo / "deploy/compose/docker-compose.robot-aslan.yml").read_text()
     botman_compose = (
         repo / "deploy/compose/docker-compose.robot-botman.yml"
     ).read_text()
     peer_compose = (repo / "deploy/compose/docker-compose.robot-peer.yml").read_text()
-    assert "fastdds_jazzy_humble_interop.xml" in aslan_compose
-    assert "fastdds_jazzy_humble_interop.xml" in botman_compose
+    assert "fastdds_local_jazzy_humble_interop.xml" in aslan_compose
+    assert "fastdds_peer_eno1_interop.xml" in aslan_compose
+    assert "fastdds_local_jazzy_humble_interop.xml" in botman_compose
+    assert "fastdds_peer_eno1_interop.xml" in botman_compose
     assert "fastdds_jazzy_humble_interop.xml" in peer_compose
     assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in aslan_compose
     assert "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}" in botman_compose
+
+
+def test_robot_poses_receives_peer_dds_profile_when_cross_domain(
+    launch_module, monkeypatch
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "339e3a8e-222f-433f-b948-fc9b2428d158")
+    monkeypatch.setenv("SWARMDECK_PEER_DOMAIN_ID", "60")
+    monkeypatch.setenv(
+        "SWARMDECK_PEER_DDS_PROFILE",
+        "/app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml",
+    )
+    nodes = launch_module.robot_nodes(
+        "aslan_0",
+        "map",
+        "/aslan_0/mgg/odom",
+        "/tf",
+        "/tf_static",
+        "/tmp/hardware.yaml",
+        False,
+        robot_index=1,
+        peers=["botman_0"],
+        robot_poses="cslam",
+    )
+    poses = [n for n in nodes if getattr(n, "name", "") == "aslan_0_robot_poses"]
+    assert len(poses) == 1
+    assert poses[0].additional_env == {
+        "FASTRTPS_DEFAULT_PROFILES_FILE": (
+            "/app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml"
+        )
+    }
+    for n in nodes:
+        if getattr(n, "name", "") != "aslan_0_robot_poses":
+            assert not getattr(n, "additional_env", None)
 
 
 def test_sim_fleet_communication_range_and_multi_drone_sharing(

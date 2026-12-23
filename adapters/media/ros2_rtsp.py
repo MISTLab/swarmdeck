@@ -9,6 +9,7 @@ a JPEG round trip. Prefer the compressed topic when both are present.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import threading
@@ -30,6 +31,7 @@ from jpeg_frame import raw_frame_bytes  # noqa: E402
 # Keep JPEG preferred through brief delivery gaps (20 frames at the default
 # 10 fps), but resume raw video if that camera's compressed stream disappears.
 COMPRESSED_PREFERENCE_TIMEOUT_S = 2.0
+PIPELINE_TEARDOWN_TIMEOUT_S = 5.0
 
 
 class Ros2JpegRtspPublisher(Node):
@@ -162,15 +164,33 @@ class Ros2JpegRtspPublisher(Node):
             self._failed.set()
 
     def close(self) -> None:
-        try:
-            self.source.emit("end-of-stream")
-            self.raw_source.emit("end-of-stream")
-        except Exception:
-            pass
-        try:
-            self.pipeline.set_state(Gst.State.NULL)
-        except Exception:
-            pass
+        # Never emit EOS onto an already-failed pipeline: rtspclientsink/input-selector
+        # teardown after a failed TCP connect can block indefinitely on EOS or set_state.
+        if not self._failed.is_set():
+            try:
+                self.source.emit("end-of-stream")
+                self.raw_source.emit("end-of-stream")
+            except Exception:
+                pass
+        done = threading.Event()
+
+        def _teardown() -> None:
+            try:
+                self.pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_teardown, daemon=True)
+        worker.start()
+        if not done.wait(PIPELINE_TEARDOWN_TIMEOUT_S):
+            print(
+                "RTSP pipeline teardown timed out; exiting for supervisor restart",
+                file=sys.stderr,
+                flush=True,
+            )
+            os._exit(1)
 
 
 def main() -> None:

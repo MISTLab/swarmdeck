@@ -56,3 +56,63 @@ def test_large_data_profile_keeps_udp_for_remote_participants():
     } == set(transports)
     udp = ET.parse(ROOT / "deploy/dds/fastdds_udp_only.xml").getroot()
     assert [item.text for item in udp.findall(".//dds:type", ns)] == ["UDPv4"]
+
+
+def test_loopback_and_peer_eno1_profiles_enforce_interface_whitelists():
+    ns = {"dds": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
+
+    def load(name):
+        root = ET.parse(ROOT / "deploy/dds" / name).getroot()
+        descriptors = root.findall(".//dds:transport_descriptor", ns)
+        transports = {
+            item.findtext("dds:transport_id", namespaces=ns): {
+                "type": item.findtext("dds:type", namespaces=ns),
+                "whitelist": [
+                    addr.text
+                    for addr in item.findall(
+                        ".//dds:interfaceWhiteList/dds:address", ns
+                    )
+                ],
+                "segment_size": item.findtext("dds:segment_size", namespaces=ns),
+            }
+            for item in descriptors
+        }
+        participant = root.find(".//dds:participant", ns)
+        assert participant.attrib["is_default_profile"] == "true"
+        assert (
+            participant.findtext(".//dds:useBuiltinTransports", namespaces=ns)
+            == "false"
+        )
+        used = {
+            item.text
+            for item in participant.findall(
+                ".//dds:userTransports/dds:transport_id", ns
+            )
+        }
+        assert used == set(transports)
+        return transports
+
+    local_large = load("fastdds_local_large_data.xml")
+    assert local_large["swarmdeck_shm"]["type"] == "SHM"
+    assert int(local_large["swarmdeck_shm"]["segment_size"]) >= 16777216
+    assert local_large["swarmdeck_udp_lo"]["type"] == "UDPv4"
+    assert local_large["swarmdeck_udp_lo"]["whitelist"] == ["127.0.0.1"]
+
+    for name in (
+        "fastdds_local_udp_only.xml",
+        "fastdds_local_jazzy_humble_interop.xml",
+    ):
+        local_only = load(name)
+        assert set(local_only) == {"swarmdeck_udp_lo"}
+        assert local_only["swarmdeck_udp_lo"]["type"] == "UDPv4"
+        assert local_only["swarmdeck_udp_lo"]["whitelist"] == ["127.0.0.1"]
+
+    peer_eno1 = load("fastdds_peer_eno1_interop.xml")
+    assert set(peer_eno1) == {"swarmdeck_udp_lo", "swarmdeck_udp_eno1"}
+    assert peer_eno1["swarmdeck_udp_lo"]["whitelist"] == ["127.0.0.1"]
+    assert peer_eno1["swarmdeck_udp_eno1"]["whitelist"] == ["eno1"]
+
+    peer_generic = load("fastdds_jazzy_humble_interop.xml")
+    assert set(peer_generic) == {"swarmdeck_udp_lo", "swarmdeck_udp"}
+    assert peer_generic["swarmdeck_udp_lo"]["whitelist"] == ["127.0.0.1"]
+    assert peer_generic["swarmdeck_udp"]["whitelist"] == []

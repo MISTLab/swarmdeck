@@ -33,6 +33,7 @@ centroid when the observer has actually changed where it is looking from.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import time
 from dataclasses import dataclass, field
@@ -81,6 +82,21 @@ class Sample:
 
 
 @dataclass
+class RobotAccum:
+    """Running sum in one robot's local navigation frame.
+
+    Storing local-frame sums per contributing robot makes the centroid an exact
+    O(#robots) linear transform whenever C-SLAM merges components or refines
+    ``T_component_navigation``, and lets 2D/3D views place every object in the
+    exact frame of the displayed map.
+    """
+
+    sum_x: float = 0.0
+    sum_y: float = 0.0
+    count: int = 0
+
+
+@dataclass
 class Accumulator:
     """Running centroid over every accepted observation."""
 
@@ -95,10 +111,18 @@ class Accumulator:
     samples: list[Sample] = field(default_factory=list)
     #: Where each robot was standing when it last moved this centroid.
     viewpoints: dict[str, tuple[float, float]] = field(default_factory=dict)
+    #: Per-robot local navigation-frame sums for exact reprojection across map frames.
+    by_robot: dict[str, RobotAccum] = field(default_factory=dict)
     first_seen: float = 0.0
     last_seen: float = 0.0
 
-    def add(self, sample: Sample, observer: tuple[float, float] | None = None) -> bool:
+    def add(
+        self,
+        sample: Sample,
+        observer: tuple[float, float] | None = None,
+        *,
+        local_point: tuple[float, float] | None = None,
+    ) -> bool:
         """Record a sighting. Returns whether it moved the centroid."""
         if not self.sightings:
             self.first_seen = sample.t
@@ -120,6 +144,14 @@ class Accumulator:
         self.sum_x += sample.x
         self.sum_y += sample.y
         self.count += 1
+        if local_point is not None:
+            bucket = self.by_robot.get(sample.robot_id)
+            if bucket is None:
+                bucket = RobotAccum()
+                self.by_robot[sample.robot_id] = bucket
+            bucket.sum_x += float(local_point[0])
+            bucket.sum_y += float(local_point[1])
+            bucket.count += 1
         self.samples.append(sample)
         if len(self.samples) > MAX_SAMPLES:
             del self.samples[0]
@@ -134,8 +166,54 @@ class Accumulator:
         self.robots |= other.robots
         self.samples = (self.samples + other.samples)[-MAX_SAMPLES:]
         self.viewpoints.update(other.viewpoints)
+        for rid, other_bucket in other.by_robot.items():
+            if other_bucket.count <= 0:
+                continue
+            bucket = self.by_robot.get(rid)
+            if bucket is None:
+                self.by_robot[rid] = RobotAccum(
+                    sum_x=other_bucket.sum_x,
+                    sum_y=other_bucket.sum_y,
+                    count=other_bucket.count,
+                )
+            else:
+                bucket.sum_x += other_bucket.sum_x
+                bucket.sum_y += other_bucket.sum_y
+                bucket.count += other_bucket.count
         self.first_seen = min(self.first_seen or other.first_seen, other.first_seen)
         self.last_seen = max(self.last_seen, other.last_seen)
+
+    def robot_positions_dict(self) -> dict[str, dict[str, Any]]:
+        return {
+            rid: {
+                "x": round(bucket.sum_x / bucket.count, 3),
+                "y": round(bucket.sum_y / bucket.count, 3),
+                "count": bucket.count,
+            }
+            for rid, bucket in sorted(self.by_robot.items())
+            if bucket.count > 0
+        }
+
+    def reproject(self, transforms: Mapping[str, tuple[float, float, float]]) -> bool:
+        """Recompute world sums from per-robot local sums under ``transforms``."""
+        if not self.count or not self.by_robot:
+            return False
+        local_count = sum(bucket.count for bucket in self.by_robot.values())
+        if local_count != self.count:
+            return False
+        if not all(rid in transforms for rid in self.by_robot):
+            return False
+        old_x, old_y = self.x, self.y
+        new_sum_x = 0.0
+        new_sum_y = 0.0
+        for rid, bucket in self.by_robot.items():
+            tx, ty, yaw = transforms[rid]
+            c, s = math.cos(yaw), math.sin(yaw)
+            new_sum_x += c * bucket.sum_x - s * bucket.sum_y + bucket.count * tx
+            new_sum_y += s * bucket.sum_x + c * bucket.sum_y + bucket.count * ty
+        self.sum_x = new_sum_x
+        self.sum_y = new_sum_y
+        return math.hypot(self.x - old_x, self.y - old_y) > 1e-4
 
     @property
     def x(self) -> float:
@@ -156,7 +234,7 @@ class Entity:
     image: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "class": self.cls,
             "position": {"x": round(self.acc.x, 3), "y": round(self.acc.y, 3)},
@@ -171,6 +249,10 @@ class Entity:
             "image": self.image,
             "samples": [s.as_dict() for s in self.acc.samples],
         }
+        robot_positions = self.acc.robot_positions_dict()
+        if robot_positions:
+            payload["robot_positions"] = robot_positions
+        return payload
 
 
 @dataclass
@@ -185,7 +267,7 @@ class Proposal:
     image: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "class": self.cls,
             "position": {"x": round(self.acc.x, 3), "y": round(self.acc.y, 3)},
@@ -203,10 +285,14 @@ class Proposal:
                 else None
             ),
         }
+        robot_positions = self.acc.robot_positions_dict()
+        if robot_positions:
+            payload["robot_positions"] = robot_positions
+        return payload
 
 
 def _acc_to_dict(acc: Accumulator) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "sum_x": acc.sum_x,
         "sum_y": acc.sum_y,
         "count": acc.count,
@@ -218,6 +304,17 @@ def _acc_to_dict(acc: Accumulator) -> dict[str, Any]:
         "first_seen": acc.first_seen,
         "last_seen": acc.last_seen,
     }
+    if acc.by_robot:
+        data["by_robot"] = {
+            rid: {
+                "sum_x": bucket.sum_x,
+                "sum_y": bucket.sum_y,
+                "count": bucket.count,
+            }
+            for rid, bucket in sorted(acc.by_robot.items())
+            if bucket.count > 0
+        }
+    return data
 
 
 def _acc_from_dict(raw: dict[str, Any]) -> Accumulator:
@@ -237,6 +334,20 @@ def _acc_from_dict(raw: dict[str, Any]) -> Accumulator:
         try:
             acc.viewpoints[str(robot)] = (float(point[0]), float(point[1]))
         except (TypeError, ValueError, IndexError):
+            continue
+    for robot, bucket in (raw.get("by_robot") or {}).items():
+        if not isinstance(bucket, dict):
+            continue
+        try:
+            count = int(bucket["count"])
+            if count <= 0:
+                continue
+            acc.by_robot[str(robot)] = RobotAccum(
+                sum_x=float(bucket["sum_x"]),
+                sum_y=float(bucket["sum_y"]),
+                count=count,
+            )
+        except (KeyError, TypeError, ValueError):
             continue
     for item in (raw.get("samples") or [])[-MAX_SAMPLES:]:
         try:
@@ -265,11 +376,30 @@ class IgnoreZone:
     x: float
     y: float
     radius: float
+    robot_id: str | None = None
+    local_x: float | None = None
+    local_y: float | None = None
 
     def contains(self, cls: str, x: float, y: float, cross_class: bool = False) -> bool:
         return (cross_class or cls == self.cls) and math.hypot(
             x - self.x, y - self.y
         ) <= self.radius
+
+    def reproject(self, transforms: Mapping[str, tuple[float, float, float]]) -> bool:
+        if (
+            self.robot_id is None
+            or self.local_x is None
+            or self.local_y is None
+            or self.robot_id not in transforms
+        ):
+            return False
+        tx, ty, yaw = transforms[self.robot_id]
+        c, s = math.cos(yaw), math.sin(yaw)
+        nx = tx + c * self.local_x - s * self.local_y
+        ny = ty + s * self.local_x + c * self.local_y
+        moved = math.hypot(nx - self.x, ny - self.y) > 1e-4
+        self.x, self.y = nx, ny
+        return moved
 
 
 class ReviewStore:
@@ -345,12 +475,16 @@ class ReviewStore:
         now: float | None = None,
         observer: tuple[float, float] | None = None,
         image: str | None = None,
+        local_position: tuple[float, float] | None = None,
     ) -> tuple[Outcome, Entity | Proposal | None]:
         """Route one located sighting to the map, the queue, or the bin.
 
         `observer` is where the reporting robot was standing. Passing it gates
         the centroid on viewpoint change; omitting it averages every frame,
         which is what let a parked robot own an object's position.
+        `local_position`, when provided, is the same sighting in `robot_id`'s
+        local navigation frame so later map merges or loop closures can
+        reproject the object cleanly.
         """
         now = time.time() if now is None else now
         sample = Sample(robot_id, float(x), float(y), float(score), now)
@@ -361,7 +495,7 @@ class ReviewStore:
 
         entity, distance = self._nearest_entity(cls, x, y)
         if entity is not None and distance <= self.same_radius:
-            entity.acc.add(sample, observer)
+            entity.acc.add(sample, observer, local_point=local_position)
             if image:
                 entity.image = image
             return "folded", entity
@@ -370,7 +504,7 @@ class ReviewStore:
         if proposal is not None and pdist <= self.same_radius:
             # Repeat sightings strengthen one pending item rather than filling
             # the queue with near-duplicates of the same question.
-            proposal.acc.add(sample, observer)
+            proposal.acc.add(sample, observer, local_point=local_position)
             if image:
                 proposal.image = image
             if entity is not None and distance <= self.ask_radius:
@@ -379,13 +513,40 @@ class ReviewStore:
             return "updated", proposal
 
         fresh = Proposal(id=self._mint("prop"), cls=cls, acc=Accumulator(), image=image)
-        fresh.acc.add(sample, observer)
+        fresh.acc.add(sample, observer, local_point=local_position)
         if entity is not None and distance <= self.ask_radius:
             fresh.suggested_entity_id = entity.id
             fresh.suggested_distance = distance
         self.proposals[fresh.id] = fresh
         self._trim_pending()
         return "proposed", fresh
+
+    def reproject(self, transforms: Mapping[str, tuple[float, float, float]]) -> bool:
+        """Re-express stored entities, proposals and ignore zones under new transforms."""
+        if not transforms:
+            return False
+        changed = False
+        for entity in self.entities.values():
+            if entity.acc.reproject(transforms):
+                changed = True
+        for proposal in self.proposals.values():
+            if proposal.acc.reproject(transforms):
+                changed = True
+        for zone in self.ignored:
+            if zone.reproject(transforms):
+                changed = True
+        if changed:
+            for proposal in self.proposals.values():
+                entity, distance = self._nearest_entity(
+                    proposal.cls, proposal.acc.x, proposal.acc.y
+                )
+                if entity is not None and distance <= self.ask_radius:
+                    proposal.suggested_entity_id = entity.id
+                    proposal.suggested_distance = distance
+                else:
+                    proposal.suggested_entity_id = None
+                    proposal.suggested_distance = None
+        return changed
 
     # -------------------------------------------------------------- decisions
 
@@ -425,8 +586,25 @@ class ReviewStore:
         proposal = self.proposals.pop(proposal_id, None)
         if proposal is None:
             return False
+        robot_id: str | None = None
+        local_x: float | None = None
+        local_y: float | None = None
+        if len(proposal.acc.by_robot) == 1:
+            rid, bucket = next(iter(proposal.acc.by_robot.items()))
+            if bucket.count > 0:
+                robot_id = rid
+                local_x = bucket.sum_x / bucket.count
+                local_y = bucket.sum_y / bucket.count
         self.ignored.append(
-            IgnoreZone(proposal.cls, proposal.acc.x, proposal.acc.y, self.ignore_radius)
+            IgnoreZone(
+                proposal.cls,
+                proposal.acc.x,
+                proposal.acc.y,
+                self.ignore_radius,
+                robot_id=robot_id,
+                local_x=local_x,
+                local_y=local_y,
+            )
         )
         return True
 
@@ -515,7 +693,23 @@ class ReviewStore:
                 for p in self.proposals.values()
             ],
             "ignored": [
-                {"class": z.cls, "x": z.x, "y": z.y, "radius": z.radius}
+                {
+                    "class": z.cls,
+                    "x": z.x,
+                    "y": z.y,
+                    "radius": z.radius,
+                    **(
+                        {
+                            "robot_id": z.robot_id,
+                            "local_x": z.local_x,
+                            "local_y": z.local_y,
+                        }
+                        if z.robot_id is not None
+                        and z.local_x is not None
+                        and z.local_y is not None
+                        else {}
+                    ),
+                }
                 for z in self.ignored
             ],
         }
@@ -563,12 +757,18 @@ class ReviewStore:
             if not isinstance(item, dict):
                 continue
             try:
+                robot_id = item.get("robot_id")
+                local_x = item.get("local_x")
+                local_y = item.get("local_y")
                 self.ignored.append(
                     IgnoreZone(
                         str(item.get("class", "object")),
                         float(item["x"]),
                         float(item["y"]),
                         float(item.get("radius", self.ignore_radius)),
+                        robot_id=str(robot_id) if robot_id is not None else None,
+                        local_x=float(local_x) if local_x is not None else None,
+                        local_y=float(local_y) if local_y is not None else None,
                     )
                 )
             except (KeyError, TypeError, ValueError):

@@ -345,29 +345,71 @@ def test_robot_health_probes_are_bounded_and_keep_cloud_transport_separate():
                     ]
             if robot in ("botman", "aslan"):
                 assert "export FASTRTPS_DEFAULT_PROFILES_FILE=" in check
-                assert "/fastdds_udp_only.xml" in check
+                assert "/fastdds_local_udp_only.xml" in check
                 assert any(":/app/swarmdeck:ro" in v for v in service["volumes"])
-        if robot == "botman":
+        if robot in ("botman", "aslan"):
             for name in ("adapter", "lidar", "slam", "nav2"):
                 assert services[name]["environment"][
                     "FASTRTPS_DEFAULT_PROFILES_FILE"
-                ].endswith("/fastdds_large_data.xml")
+                ].endswith("/fastdds_local_large_data.xml")
 
-    root = ET.parse(REPO / "deploy/dds/fastdds_udp_only.xml")
-    ns = {"dds": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
-    transports = root.findall(".//dds:transport_descriptor", ns)
-    assert [entry.findtext("dds:type", namespaces=ns) for entry in transports] == [
-        "UDPv4"
-    ]
-    participant = root.find(".//dds:participant", ns)
-    assert participant.attrib["is_default_profile"] == "true"
-    assert (
-        participant.findtext("dds:rtps/dds:useBuiltinTransports", namespaces=ns)
-        == "false"
-    )
-    assert participant.findtext(
-        "dds:rtps/dds:userTransports/dds:transport_id", namespaces=ns
-    ) == transports[0].findtext("dds:transport_id", namespaces=ns)
+    for profile_name in ("fastdds_udp_only.xml", "fastdds_local_udp_only.xml"):
+        root = ET.parse(REPO / "deploy/dds" / profile_name)
+        ns = {"dds": "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"}
+        transports = root.findall(".//dds:transport_descriptor", ns)
+        assert [entry.findtext("dds:type", namespaces=ns) for entry in transports] == [
+            "UDPv4"
+        ]
+        participant = root.find(".//dds:participant", ns)
+        assert participant.attrib["is_default_profile"] == "true"
+        assert (
+            participant.findtext("dds:rtps/dds:useBuiltinTransports", namespaces=ns)
+            == "false"
+        )
+        assert participant.findtext(
+            "dds:rtps/dds:userTransports/dds:transport_id", namespaces=ns
+        ) == transports[0].findtext("dds:transport_id", namespaces=ns)
+
+
+def test_hardware_robots_isolate_single_robot_fastdds_to_loopback():
+    import yaml
+
+    non_ros_services = {"duck_detector", "peer_mola_mapping"}
+    allowed_local_profiles = {
+        "/app/swarmdeck/deploy/dds/fastdds_local_large_data.xml",
+        "/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml",
+        "/app/swarmdeck/deploy/dds/fastdds_local_jazzy_humble_interop.xml",
+    }
+
+    for robot in ("aslan", "botman"):
+        services = yaml.safe_load(
+            (COMPOSE_DIR / f"docker-compose.robot-{robot}.yml").read_text()
+        )["services"]
+        for name, service in services.items():
+            if name in non_ros_services:
+                continue
+            env = service.get("environment") or {}
+            profile = env.get("FASTRTPS_DEFAULT_PROFILES_FILE")
+            if name == "peer_mapping":
+                assert profile == "/app/deploy/dds/fastdds_peer_eno1_interop.xml"
+                continue
+            assert (
+                profile in allowed_local_profiles
+            ), f"{robot}.{name} must use a loopback FastDDS profile, got {profile!r}"
+            volumes = service.get("volumes") or []
+            assert any(
+                ":/app/swarmdeck:ro" in v or ":/app/swarmdeck/deploy/dds:ro" in v
+                for v in volumes
+            ), f"{robot}.{name} must mount deploy/dds for {profile}"
+            if name == "mgg":
+                assert (
+                    profile
+                    == "/app/swarmdeck/deploy/dds/fastdds_local_jazzy_humble_interop.xml"
+                )
+                assert (
+                    env.get("SWARMDECK_PEER_DDS_PROFILE")
+                    == "/app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml"
+                )
 
 
 def test_healthcheck_deadline_kills_a_probe_that_ignores_shutdown(tmp_path):

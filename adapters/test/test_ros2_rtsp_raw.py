@@ -96,3 +96,55 @@ def test_raw_callback_pushes_rgb_directly_to_raw_input(monkeypatch):
     module.Ros2JpegRtspPublisher._on_raw_frame(publisher, image)
     pushed.assert_called_once_with(source, b"\x01\x02\x03", "sink_1")
     assert "format=RGB" in source.set_property.call_args.args[1]
+
+
+def test_close_skips_eos_on_failed_pipeline_and_exits_on_hung_teardown(monkeypatch):
+    import threading
+
+    media = Path(__file__).resolve().parents[1] / "media" / "ros2_rtsp.py"
+    gst_null = object()
+    gi = NS(
+        require_version=lambda *args: None,
+        repository=NS(Gst=NS(State=NS(NULL=gst_null))),
+    )
+    monkeypatch.setitem(sys.modules, "gi", gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", gi.repository)
+    monkeypatch.setitem(sys.modules, "rclpy", NS())
+    monkeypatch.setitem(sys.modules, "rclpy.node", NS(Node=object))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", NS(qos_profile_sensor_data=object()))
+    monkeypatch.setitem(
+        sys.modules, "sensor_msgs.msg", NS(CompressedImage=object, Image=object)
+    )
+    spec = importlib.util.spec_from_file_location("ros2_rtsp_test_close", media)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    source = NS(emit=Mock())
+    raw_source = NS(emit=Mock())
+    pipeline = NS(set_state=Mock())
+    failed = threading.Event()
+    failed.set()
+    publisher = NS(
+        _failed=failed, source=source, raw_source=raw_source, pipeline=pipeline
+    )
+    module.Ros2JpegRtspPublisher.close(publisher)
+    source.emit.assert_not_called()
+    raw_source.emit.assert_not_called()
+    pipeline.set_state.assert_called_once_with(gst_null)
+
+    # Hung set_state(NULL) triggers os._exit(1) after timeout instead of wedging forever.
+    blocker = threading.Event()
+    exited = []
+    monkeypatch.setattr(module, "PIPELINE_TEARDOWN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(module.os, "_exit", lambda code: exited.append(code))
+    hung_publisher = NS(
+        _failed=failed,
+        source=source,
+        raw_source=raw_source,
+        pipeline=NS(set_state=lambda state: blocker.wait(5.0)),
+    )
+    try:
+        module.Ros2JpegRtspPublisher.close(hung_publisher)
+        assert exited == [1]
+    finally:
+        blocker.set()

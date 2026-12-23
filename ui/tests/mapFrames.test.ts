@@ -18,6 +18,7 @@ import {
 import { globalMapMembers } from '../src/lib/components/map/mapMembership.ts';
 import {
   applyPlanarTransform,
+  detectionPositionInFrame,
   overlayFrameOnGlobalGrid,
   planarTransform,
   planarTransformFromMatrix,
@@ -382,4 +383,63 @@ test('replicaNetworkTransforms uses live telemetry when online and falls back cl
   );
   assert.ok(Math.abs(preFrame.botman_0.x - 9.0) < 1e-9);
   assert.ok(Math.abs(preFrame.botman_0.yaw - 2.4) < 1e-9);
+});
+
+test('detections project into the displayed 2D raster or 3D replica frame using per-robot local centroids', () => {
+  const botmanYaw = (122.51 * Math.PI) / 180;
+  const aslanYaw = (0.46 * Math.PI) / 180;
+  const mergedFrames = {
+    aslan_0: { x: -0.024, y: 0.022, yaw: aslanYaw },
+    botman_0: { x: 7.734, y: -17.496, yaw: botmanYaw }
+  };
+
+  // Single-robot detection from botman_0 placed on merged map (and on botman_0's own component raster).
+  const botmanSpool = {
+    position: { x: 8.465, y: -1.208 }, // stale pre-merge server position
+    robot_ids: ['botman_0'],
+    robot_positions: { botman_0: { x: 8.465, y: -1.208, count: 2 } }
+  };
+  const placedMerged = detectionPositionInFrame(botmanSpool, mergedFrames)!;
+  const expectedBotman = applyPlanarTransform(planarTransform(mergedFrames.botman_0), {
+    x: 8.465,
+    y: -1.208
+  });
+  assert.ok(Math.hypot(placedMerged.x - expectedBotman.x, placedMerged.y - expectedBotman.y) < 1e-9);
+
+  // Viewing aslan_0's local raster cannot place a botman_0-only object.
+  assert.equal(detectionPositionInFrame(botmanSpool, { aslan_0: mergedFrames.aslan_0 }), null);
+
+  // Multi-robot entity weights each robot's projected centroid by its viewpoint count,
+  // and in local view uses only the displayed robot's observations.
+  const sharedCone = {
+    position: { x: 0, y: 0 },
+    robot_ids: ['aslan_0', 'botman_0'],
+    robot_positions: {
+      aslan_0: { x: 5.791, y: -9.1, count: 1 },
+      botman_0: { x: 7.975, y: -2.807, count: 3 }
+    }
+  };
+  const aPlaced = applyPlanarTransform(planarTransform(mergedFrames.aslan_0), { x: 5.791, y: -9.1 });
+  const bPlaced = applyPlanarTransform(planarTransform(mergedFrames.botman_0), { x: 7.975, y: -2.807 });
+  const sharedPlaced = detectionPositionInFrame(sharedCone, mergedFrames)!;
+  assert.ok(Math.abs(sharedPlaced.x - (aPlaced.x + 3 * bPlaced.x) / 4) < 1e-9);
+  assert.ok(Math.abs(sharedPlaced.y - (aPlaced.y + 3 * bPlaced.y) / 4) < 1e-9);
+
+  const localOnly = detectionPositionInFrame(sharedCone, { botman_0: mergedFrames.botman_0 })!;
+  assert.ok(Math.hypot(localOnly.x - bPlaced.x, localOnly.y - bPlaced.y) < 1e-9);
+
+  // Legacy single-robot object without robot_positions still reprojects via navigation_transform.
+  const legacyObj = {
+    position: { x: 8.465, y: -1.208 },
+    robot_ids: ['botman_0']
+  };
+  const legacyPlaced = detectionPositionInFrame(
+    legacyObj,
+    mergedFrames,
+    () => ({ x: 0, y: 0, yaw: 0 })
+  )!;
+  assert.ok(Math.hypot(legacyPlaced.x - expectedBotman.x, legacyPlaced.y - expectedBotman.y) < 1e-9);
+
+  // Mock/legacy views without explicit frame transforms keep object.position unchanged.
+  assert.deepEqual(detectionPositionInFrame(botmanSpool, undefined), botmanSpool.position);
 });

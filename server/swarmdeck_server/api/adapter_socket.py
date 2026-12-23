@@ -128,6 +128,7 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
             await cached_map_epoch_async(robot_id, mission)
         robot = state.registry.update_state(msg)
         if robot is not None:
+            await state.sync_detection_transforms()
             await state.sync_navigation_alert(robot)
             await state.sync_flight_alerts(robot)
             await state.sync_home_connectivity_alert(robot)
@@ -162,6 +163,9 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
             previous = state._detections.get(detection_id)
             now = time.time()
             score = float(item.get("score", 0.0) or 0.0)
+            raw_map_position = item.get("map_position")
+            local_map_position = state.local_detection_position(rid, raw_map_position)
+            map_position = state.detection_position(rid, raw_map_position)
             det = {
                 "id": detection_id,
                 "class": item.get("class", "object"),
@@ -177,13 +181,15 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
                 "bbox": item.get("bbox"),
                 "polygon": item.get("polygon"),
                 "image": item.get("image"),
-                "map_position": state.detection_position(rid, item.get("map_position")),
+                "map_position": map_position,
                 "first_seen": previous["first_seen"] if previous else now,
                 "last_seen": now,
                 "observations": (previous["observations"] + 1) if previous else 1,
             }
             det["hidden"] = state.detection_hidden(det, state.settings_store.value)
             state._detections[detection_id] = det
+            if local_map_position is not None:
+                state._detection_local_positions[detection_id] = local_map_position
 
             # Route the located sighting to the operator's review queue. Only
             # evidence that clears the display floor is worth asking about: a
@@ -207,6 +213,7 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
                         else None
                     ),
                     image=det.get("image"),
+                    local_position=local_map_position,
                 )
                 # A new question goes out at once — the operator is waiting on
                 # it. Folds and updates only shift a centroid, arrive at frame

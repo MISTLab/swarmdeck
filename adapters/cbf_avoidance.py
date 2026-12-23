@@ -255,10 +255,10 @@ class StaticPointCloudBarrier3D:
         self._snapshot: tuple[np.ndarray, float] | None = None
 
     def update(self, points_xyz: np.ndarray, stamp_s: float = 0.0) -> None:
-        pts = np.asarray(points_xyz, dtype=float)
+        pts = np.asarray(points_xyz, dtype=np.float32)
         if pts.ndim != 2 or pts.shape[1] < 3 or pts.shape[0] == 0:
             return
-        self._snapshot = (pts[:, :3].copy(), float(stamp_s))
+        self._snapshot = (np.ascontiguousarray(pts[:, :3]), float(stamp_s))
 
     def nearest_obstacles(
         self,
@@ -278,48 +278,55 @@ class StaticPointCloudBarrier3D:
         if now_s is not None and updated_at > 0.0:
             if now_s - updated_at > max_age_s:
                 return []
-        p0 = np.asarray(pos, dtype=float)
-        diff = points - p0[None, :]
-        d2 = np.sum(diff * diff, axis=1)
-        mask = (d2 <= search_radius_m * search_radius_m) & (
-            d2 >= min_self_radius_m * min_self_radius_m
-        )
+        px0 = np.float32(pos[0])
+        py0 = np.float32(pos[1])
+        pz0 = np.float32(pos[2])
+        dx = points[:, 0] - px0
+        dy = points[:, 1] - py0
+        dz = points[:, 2] - pz0
+        d2 = dx * dx + dy * dy + dz * dz
+        r_max2 = np.float32(search_radius_m * search_radius_m)
+        r_min2 = np.float32(min_self_radius_m * min_self_radius_m)
+        mask = (d2 <= r_max2) & (d2 >= r_min2)
         if not np.any(mask):
             return []
         pts = points[mask]
-        diff = diff[mask]
+        dx = dx[mask]
+        dy = dy[mask]
+        dz = dz[mask]
         d2 = d2[mask]
 
         if peers:
             keep = np.ones(pts.shape[0], dtype=bool)
             for peer in peers:
-                pr = peer.radius_m + peer_mask_margin_m
-                p_diff = pts - np.array([peer.x, peer.y, peer.z], dtype=float)[None, :]
-                keep &= np.sum(p_diff * p_diff, axis=1) > pr * pr
+                pr = np.float32(peer.radius_m + peer_mask_margin_m)
+                pdx = pts[:, 0] - np.float32(peer.x)
+                pdy = pts[:, 1] - np.float32(peer.y)
+                pdz = pts[:, 2] - np.float32(peer.z)
+                keep &= (pdx * pdx + pdy * pdy + pdz * pdz) > pr * pr
             if not np.any(keep):
                 return []
-            pts, diff, d2 = pts[keep], diff[keep], d2[keep]
+            pts = pts[keep]
+            dx = dx[keep]
+            dy = dy[keep]
+            dz = dz[keep]
+            d2 = d2[keep]
 
-        # 8 directional octants (+/-x, +/-y, +/-z)
+        # 8 directional octants (+/-x, +/-y, +/-z), vectorized across octants
         octant = (
-            ((diff[:, 0] >= 0.0).astype(int) << 2)
-            | ((diff[:, 1] >= 0.0).astype(int) << 1)
-            | (diff[:, 2] >= 0.0).astype(int)
+            ((dx >= 0.0).astype(np.int8) << 2)
+            | ((dy >= 0.0).astype(np.int8) << 1)
+            | (dz >= 0.0).astype(np.int8)
         )
-        best: dict[int, tuple[float, float, float, float]] = {}
-        for i in range(pts.shape[0]):
-            key = int(octant[i])
-            dist2 = float(d2[i])
-            prev = best.get(key)
-            if prev is None or dist2 < prev[0]:
-                best[key] = (
-                    dist2,
-                    float(pts[i, 0]),
-                    float(pts[i, 1]),
-                    float(pts[i, 2]),
-                )
-        ordered = sorted(best.values(), key=lambda t: t[0])[: self.max_points]
-        return [(ox, oy, oz) for _d2, ox, oy, oz in ordered]
+        best: list[tuple[float, float, float, float]] = []
+        for key in range(8):
+            in_oct = octant == key
+            if np.any(in_oct):
+                idx = int(np.argmin(np.where(in_oct, d2, np.inf)))
+                p = pts[idx]
+                best.append((float(d2[idx]), float(p[0]), float(p[1]), float(p[2])))
+        best.sort(key=lambda t: t[0])
+        return [(ox, oy, oz) for _d2, ox, oy, oz in best[: self.max_points]]
 
 
 @dataclass(frozen=True)
@@ -387,8 +394,15 @@ class GroundCbfFilter:
             if max_angular_radps is None
             else max(0.0, float(max_angular_radps))
         )
-        v_min = -max(cfg.max_reverse_mps, abs(min(0.0, float(v_nom))))
-        v_max = max(0.0, v_lim)
+        # Never invent reverse velocity on a forward command (FollowPath is
+        # forward-only and MGG only certifies the path ahead), and never flip a
+        # certified reverse escape forward.
+        if float(v_nom) >= 0.0:
+            v_min = 0.0
+            v_max = max(0.0, v_lim)
+        else:
+            v_min = -max(cfg.max_reverse_mps, abs(float(v_nom)))
+            v_max = 0.0
 
         # Filter relevant peers within detection range (skip high-flying drones).
         active_peers: list[tuple[PeerKinematics, float]] = []
@@ -422,7 +436,8 @@ class GroundCbfFilter:
 
         c = math.cos(ego_yaw)
         s = math.sin(ego_yaw)
-        ell = cfg.lookahead_m
+        reversing = float(v_nom) < 0.0
+        ell = -cfg.lookahead_m if reversing else cfg.lookahead_m
         # Shifted lookahead point p_e and Jacobian J: dp_e/dt = J @ [v, omega]^T
         pe_x = ego_x + ell * c
         pe_y = ego_y + ell * s
@@ -455,6 +470,7 @@ class GroundCbfFilter:
 
         # Symmetry-breaking passing bias (shifts nominal omega without relaxing any constraint).
         omega_bias = 0.0
+        peer_violated = False
         for p, d_c in active_peers:
             # Use exact center-to-center normal n_c = (p_i - p_j)/d_c so
             # n_{ij} == -n_{ji} identically for distributed reciprocal CBF!
@@ -485,9 +501,14 @@ class GroundCbfFilter:
             a_v = nx * c + ny * s
             a_w = ell * (-nx * s + ny * c)
             rhs = (nx * v_ref_x + ny * v_ref_y) - alpha * gamma * h
+            if a_v * v_nom_c + a_w * w_nom_c < rhs - 1e-6:
+                peer_violated = True
             a_rows.append([a_v, a_w])
             b_vals.append(rhs)
             w_slacks.append(cfg.peer_slack_weight)
+
+            if reversing:
+                continue
 
             # COLREGs right-hand passing bias (-omega = turn starboard/right):
             # - Head-on: both turn right -> symmetric port-to-port pass.
@@ -496,8 +517,11 @@ class GroundCbfFilter:
             # Only flip left (+omega) when a static wall blocks the right side.
             ahead = -(nx * c + ny * s)
             closing = -(nx * (ve_nom_x - p.vx) + ny * (ve_nom_y - p.vy))
-            if d_c < 4.2 and ahead > 0.25 and closing > 0.08:
-                prox = max(0.0, min(1.0, (4.2 - d_c) / 3.0))
+            bias_range = min(4.2, max(2.6, d_safe + 1.2 * max(0.0, closing)))
+            if d_c < bias_range and ahead > 0.25 and closing > 0.08:
+                prox = max(
+                    0.0, min(1.0, (bias_range - d_c) / max(0.8, bias_range - 1.2))
+                )
                 direction = -1.0
                 wall_tight = cfg.ego_radius_m + 0.65
                 if (
@@ -509,8 +533,25 @@ class GroundCbfFilter:
                 if abs(cand) > abs(omega_bias):
                     omega_bias = cand
 
+        # If no peer barrier is active and no passing maneuver is warranted,
+        # trust MGG's certified nominal command untouched: never let circular
+        # static wall barriers stall or reverse a robot in a narrow corridor
+        # just because a peer is 4-5 m away in another part of the map.
+        if not peer_violated and abs(omega_bias) <= 1e-6:
+            return GroundCbfResult(
+                float(v_nom), float(omega_nom), False, nearest_dist, nearest_id, 0.0
+            )
+
+        # On a certified MGG reverse escape, never swerve the rear overhang off
+        # the certified track into a wall: if a peer blocks the rear, stop cleanly.
+        if reversing:
+            return GroundCbfResult(0.0, 0.0, True, nearest_dist, nearest_id, 0.0)
+
         # Static wall / cliff barriers (stiffer than peer barriers so evasive
-        # steering never pushes the robot into a wall or drop-off).
+        # steering never pushes the robot into a wall or drop-off). Clamp h_o
+        # at 0 so a corridor wall inside the circular buffer blocks steering
+        # closer into the wall without ever actively shoving the robot backward.
+        static_radius = min(cfg.ego_radius_m, 0.42) + cfg.static_margin_m
         for ox, oy in static_obstacles:
             dx_o = pe_x - ox
             dy_o = pe_y - oy
@@ -519,7 +560,7 @@ class GroundCbfFilter:
                 continue
             nx = dx_o / d_o
             ny = dy_o / d_o
-            h_o = d_o - (cfg.ego_radius_m + cfg.static_margin_m)
+            h_o = max(0.0, d_o - static_radius)
             a_v = nx * c + ny * s
             a_w = ell * (-nx * s + ny * c)
             a_rows.append([a_v, a_w])
@@ -635,6 +676,7 @@ class AerialCbfFilter:
         w_slacks: list[float] = []
 
         bias = np.zeros(3, dtype=float)
+        peer_violated = False
         for peer, d3 in active_peers:
             r_xy = cfg.ego_radius_xy_m + peer.radius_m + cfg.peer_margin_xy_m
             r_z = cfg.drone_sep_z_m if peer.is_aerial else cfg.ground_sep_z_m
@@ -660,6 +702,8 @@ class AerialCbfFilter:
             gamma = cfg.gamma_peer if h >= 0.0 else cfg.gamma_recovery
 
             rhs = float(np.dot(grad, v_ref)) - alpha * gamma * h
+            if float(np.dot(grad, vn)) < rhs - 1e-6:
+                peer_violated = True
             a_rows.append([float(grad[0]), float(grad[1]), float(grad[2])])
             b_vals.append(rhs)
             w_slacks.append(cfg.peer_slack_weight)
@@ -699,14 +743,24 @@ class AerialCbfFilter:
                     elif p0[2] > cfg.min_altitude_m + 0.6:
                         bias[2] -= 0.8 * cfg.vertical_bias_mps * prox
 
-        # Static 3D obstacle barriers (walls, ceiling, floor).
+        if not peer_violated and float(np.linalg.norm(bias)) <= 1e-6:
+            return AerialCbfResult(
+                (float(vn[0]), float(vn[1]), float(vn[2])),
+                False,
+                nearest_dist,
+                nearest_id,
+                0.0,
+            )
+
+        # Static 3D obstacle barriers (walls, ceiling, floor), clamped at h_o >= 0
+        # so tight passages prevent moving closer without shoving the drone off-path.
         for ox, oy, oz in static_obstacles:
             do = np.array([p0[0] - ox, p0[1] - oy, p0[2] - oz], dtype=float)
             dist = float(np.linalg.norm(do))
             if dist < 1e-4 or dist > 2.4:
                 continue
             n = do / dist
-            h_o = dist - cfg.static_radius_m
+            h_o = max(0.0, dist - cfg.static_radius_m)
             a_rows.append([float(n[0]), float(n[1]), float(n[2])])
             b_vals.append(-cfg.gamma_static * h_o)
             w_slacks.append(cfg.static_slack_weight)

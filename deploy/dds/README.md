@@ -5,7 +5,32 @@ It explicitly enables 16 MiB shared-memory segments and UDPv4, without adding
 Fast DDS's smaller built-in SHM transport. UDP remains available for discovery
 and participants on other hosts. The planning-test overlay inherits this profile.
 `fast_livo2` stays in its separate domain with `/tools/fastdds_large.xml`;
-ARGoS itself does not use ROS/DDS. Hardware Compose profiles are unchanged.
+ARGoS itself does not use ROS/DDS.
+
+## Hardware loopback isolation (Aslan, Botman)
+
+Single-robot Humble containers on Jetson robots (`robot_stack`, `lidar`,
+`vectornav`, `slam`, `odom_tf`, `nav2`, `adapter`, `oak_camera`, static TF
+broadcasters, `media`, and health probes) never exchange DDS traffic off-host.
+They use loopback-whitelisted profiles (`<address>127.0.0.1</address>`) so
+their SPDP multicast (`239.255.0.1`) stays off the ad-hoc mesh (`eno1`), Ouster
+VLAN (`eno1.2`), and Docker bridges:
+
+- `fastdds_local_large_data.xml`: 16 MiB SHM + `127.0.0.1` UDPv4 for cloud and
+  RGB-D publishers/consumers (`lidar`, `slam`, `nav2`, `adapter`, `oak_camera`).
+- `fastdds_local_udp_only.xml`: `127.0.0.1` UDPv4 only for health probes and
+  lightweight Humble nodes (TF broadcasters, CAN base, IMU, RTSP media).
+- `fastdds_local_jazzy_humble_interop.xml`: `127.0.0.1` UDPv4 + `jazzy_discovery`
+  partition for single-robot Jazzy processes inside `mgg` (`mggplanner_node`,
+  `mgg_local_planner_node`, `mgg_pci_node`, `cloud_filter_sync`).
+
+Cross-robot Jazzy peer processes (`peer_mapping` and `mgg`'s `robot_poses.py`
+via `SWARMDECK_PEER_DDS_PROFILE`) use `fastdds_peer_eno1_interop.xml`, which
+declares two separate UDPv4 transports (`127.0.0.1` and `eno1`). Fast DDS 2.14
+skips loopback locators when `127.0.0.1` shares a transport descriptor with a
+non-loopback interface, so separating them preserves local discovery with
+loopback-isolated Humble containers while restricting inter-robot domain-60
+traffic to `eno1`.
 
 Sim owns a private, shareable 2 GiB `/dev/shm`; peers and MGG join it with
 `ipc: service:sim`, just as they join its network namespace. They depend on sim

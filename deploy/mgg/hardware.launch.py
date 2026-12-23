@@ -256,8 +256,8 @@ def generate_launch_description():
             "--base-frame",
             config["base_frame"],
             f"--self-box={_self_mask_box_arg(config)}",
-            "--stride=4",
-            "--min-period-s=0.20",
+            f"--stride={int(planner.get('cloud_stride', 4))}",
+            f"--min-period-s={float(planner.get('cloud_min_period_s', 0.20)):.2f}",
             "--veil-jump-m=0.15",
         ]
         if abs(odom_z_offset) > 1e-6:
@@ -269,7 +269,6 @@ def generate_launch_description():
                     "--odom-output",
                     mgg_odom_topic,
                     f"--odom-z-offset={odom_z_offset:.4f}",
-                    "--level-cloud",
                 ]
             )
             odom_topic = mgg_odom_topic
@@ -286,14 +285,17 @@ def generate_launch_description():
         if config.get("lidar_height_m")
         else -0.6
     )
+    planner_cfg = (config.get("exploration") or {}).get("planner") or {}
+    lattice_res = float(planner_cfg.get("local_lattice_resolution_m", 0.5))
     local_lattice_overrides = {
         "BoundedSpaceParams.GridGraphLocal.min_val": [-4.0, -4.0, local_z_min],
         "BoundedSpaceParams.GridGraphLocal.max_val": [4.0, 4.0, 0.3],
-        "BoundedSpaceParams.GridGraphLocal.resolution": [0.5, 0.5, 0.1],
+        "BoundedSpaceParams.GridGraphLocal.resolution": [lattice_res, lattice_res, 0.1],
         "PlanningParams.num_vertices_max": 350,
     }
-    depth_topic = topics.get("camera_depth") or None
-    camera_info_topic = topics.get("camera_info") or None
+    use_depth = bool(planner_cfg.get("use_depth_in_local_planner", True))
+    depth_topic = (topics.get("camera_depth") or None) if use_depth else None
+    camera_info_topic = (topics.get("camera_info") or None) if use_depth else None
     nodes = module.robot_nodes(
         robot,
         config["navigation_frame"],

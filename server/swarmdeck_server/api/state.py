@@ -6,6 +6,7 @@ import asyncio
 import itertools
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,12 @@ _alert_suppress_until: dict[str, float] = {}
 _nav_failure_alerts: dict[str, str] = {}
 _nav_failure_serial = itertools.count(1)
 _detections: dict[str, dict[str, Any]] = {}
+# Local navigation-frame coordinates for live tracks in `_detections` so C-SLAM
+# merges or loop closures can re-express active tracks without changing the wire schema.
+_detection_local_positions: dict[str, tuple[float, float]] = {}
+# Last known fleet SE(2) transform (tx, ty, yaw) per robot used to project detections.
+_last_detection_transforms: dict[str, tuple[float, float, float]] = {}
+_applied_detection_transforms: dict[str, tuple[float, float, float]] = {}
 # Live camera tracks above; operator-validated map objects below. They are
 # deliberately separate stores: a track is "what a camera can see right now",
 # an entity is "what the fleet agreed is there". See detect/review.py.
@@ -108,6 +115,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         )
     map_service.__dict__.update(new_service.__dict__)
     _detections.clear()
+    _detection_local_positions.clear()
+    _last_detection_transforms.clear()
+    _applied_detection_transforms.clear()
     # Deliberately does NOT persist. This runs at startup, before load_review(),
     # so writing here would truncate the saved objects on every boot and then
     # read the file it had just emptied. Config selection clears the in-memory
@@ -153,6 +163,7 @@ def discard_disabled_detections(settings: dict[str, Any]) -> list[str]:
     ]
     for detection_id in stale:
         _detections.pop(detection_id, None)
+        _detection_local_positions.pop(detection_id, None)
     return stale
 
 
@@ -590,8 +601,114 @@ def fleet_snapshot() -> list[dict[str, Any]]:
     return [robot_state(robot) for robot in registry.robots.values()]
 
 
+def _se2_from_matrix(matrix: Any) -> tuple[float, float, float] | None:
+    """Extract planar (tx, ty, yaw) from a 4x4 SE(3) matrix, or None if invalid."""
+    try:
+        tx = float(matrix[0][3])
+        ty = float(matrix[1][3])
+        r00 = float(matrix[0][0])
+        r10 = float(matrix[1][0])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (tx, ty, r00, r10)):
+        return None
+    return (tx, ty, math.atan2(r10, r00))
+
+
+def _live_component_transforms() -> dict[str, tuple[float, float, float]]:
+    """Active SE(2) transforms placing each robot's navigation frame in the fleet map.
+
+    Matches the 2D deployment raster and 3D live replica frame:
+    - Robots sharing a multi-robot C-SLAM component use ``T_component_navigation``.
+    - A robot alone in its component uses ``map_service.transforms`` when a
+      surveyed deployment placement exists (matching the deployment composite),
+      otherwise its own ``T_component_navigation``.
+    - Robots without live C-SLAM authority fall back to ``map_service.transforms``.
+    """
+    active_mission = os.environ.get("SWARMDECK_MISSION_ID") or None
+    live_entries: dict[str, tuple[tuple[str, str], tuple[float, float, float]]] = {}
+    group_counts: dict[tuple[str, str], int] = {}
+
+    for robot in list(registry.robots.values()):
+        if robot.coordinate_frame == "merged":
+            continue
+        live = robot.live_mapping
+        if not isinstance(live, dict):
+            continue
+        mission_id = str(live.get("mission_id") or "")
+        component_id = str(live.get("component_id") or "")
+        if not component_id:
+            continue
+        if active_mission is not None and mission_id != active_mission:
+            continue
+        se2 = _se2_from_matrix(live.get("T_component_navigation"))
+        if se2 is None:
+            continue
+        key = (mission_id, component_id)
+        live_entries[robot.robot_id] = (key, se2)
+        group_counts[key] = group_counts.get(key, 0) + 1
+
+    with map_service._state_lock:
+        map_transforms = dict(map_service.transforms)
+
+    resolved: dict[str, tuple[float, float, float]] = {}
+    for rid, values in map_transforms.items():
+        tx, ty, _tz, yaw = map_service._placement(values)
+        resolved[rid] = (tx, ty, yaw)
+
+    for robot in list(registry.robots.values()):
+        rid = robot.robot_id
+        if robot.coordinate_frame == "merged":
+            resolved[rid] = (0.0, 0.0, 0.0)
+            continue
+        entry = live_entries.get(rid)
+        if entry is None:
+            resolved.setdefault(rid, (0.0, 0.0, 0.0))
+            continue
+        key, se2 = entry
+        if group_counts.get(key, 0) >= 2 or rid not in map_transforms:
+            resolved[rid] = se2
+        # Single-robot component with a surveyed map_service placement keeps
+        # its deployment-composite placement already stored in `resolved[rid]`.
+
+    for rid, se2 in resolved.items():
+        _last_detection_transforms[rid] = se2
+    return {**_last_detection_transforms, **resolved}
+
+
+def robot_detection_transform(robot_id: str) -> tuple[float, float, float]:
+    robot = registry.robots.get(robot_id)
+    if robot is not None and robot.coordinate_frame == "merged":
+        return (0.0, 0.0, 0.0)
+    return _live_component_transforms().get(robot_id, (0.0, 0.0, 0.0))
+
+
+def _apply_se2(se2: tuple[float, float, float], x: float, y: float) -> dict[str, float]:
+    tx, ty, yaw = se2
+    c, s = math.cos(yaw), math.sin(yaw)
+    return {"x": tx + x * c - y * s, "y": ty + x * s + y * c}
+
+
+def local_detection_position(
+    robot_id: str, position: Any
+) -> tuple[float, float] | None:
+    """Return finite (x, y) in ``robot_id``'s local navigation frame, or None."""
+    if not isinstance(position, dict) or "x" not in position or "y" not in position:
+        return None
+    try:
+        x, y = float(position["x"]), float(position["y"])
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or not math.isfinite(y):
+        return None
+    robot = registry.robots.get(robot_id)
+    if robot is None or robot.coordinate_frame == "merged":
+        return None
+    return (x, y)
+
+
 def detection_position(robot_id: str, position: Any) -> dict[str, float] | None:
-    """Normalize an adapter-local detection point into the merged-map frame."""
+    """Normalize an adapter-local detection point into the active fleet map frame."""
     if not isinstance(position, dict) or "x" not in position or "y" not in position:
         return None
     try:
@@ -604,7 +721,50 @@ def detection_position(robot_id: str, position: Any) -> dict[str, float] | None:
     robot = registry.robots.get(robot_id)
     if robot is None or robot.coordinate_frame == "merged":
         return normalized
-    return map_service.robot_to_world(robot_id, normalized)
+    return _apply_se2(robot_detection_transform(robot_id), x, y)
+
+
+def _transform_moved(
+    before: tuple[float, float, float] | None,
+    after: tuple[float, float, float],
+) -> bool:
+    if before is None:
+        return True
+    dyaw = math.atan2(math.sin(after[2] - before[2]), math.cos(after[2] - before[2]))
+    return (
+        math.hypot(after[0] - before[0], after[1] - before[1]) > 1e-2
+        or abs(dyaw) > 5e-3
+    )
+
+
+async def sync_detection_transforms() -> bool:
+    """Reproject stored detections when C-SLAM merges or refines robot transforms."""
+    global _review_dirty
+    transforms = _live_component_transforms()
+    moved_robots = [
+        rid
+        for rid, se2 in transforms.items()
+        if _transform_moved(_applied_detection_transforms.get(rid), se2)
+    ]
+    if not moved_robots:
+        return False
+    for rid in moved_robots:
+        _applied_detection_transforms[rid] = transforms[rid]
+
+    for det_id, local in list(_detection_local_positions.items()):
+        det = _detections.get(det_id)
+        if det is None:
+            _detection_local_positions.pop(det_id, None)
+            continue
+        rid = det.get("robot_id")
+        if rid in transforms:
+            det["map_position"] = _apply_se2(transforms[rid], local[0], local[1])
+
+    changed = review_store.reproject(transforms)
+    if changed:
+        _review_dirty = True
+        await broadcast_review("soon")
+    return changed
 
 
 # ----------------------------------------------------------------- reset

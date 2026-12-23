@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side hardware reset supervisor for real robots (e.g., aslan_0).
+"""Host-side hardware reset supervisor for real robots (e.g., aslan_0, botman_0).
 
 Watches the shared ``SWARMDECK_SIM_RESET_DIR`` directory mounted into
 ``swarmdeck-server-1``, publishes a fresh ``supervisor.json`` heartbeat so
@@ -9,9 +9,11 @@ and executes targeted onboard map resets over SSH by:
 1. Writing ``/maps/reset/robots/<robot_id>/request.json`` inside the robot's
    ``onboard_peer_maps`` volume so ``peer.launch.py::reset_minimum`` claims the
    fenced ``map_epoch``.
-2. Restarting the robot's active odometry container (``swarmdeck-aslan-ultrafusion``
-   or ``swarmdeck-aslan-slam``) together with ``swarmdeck-peer_mapping-1`` and
-   ``swarmdeck-peer_mola_mapping-1`` (if running).
+2. Restarting the robot's active odometry container
+   (``swarmdeck-<robot>-ultrafusion`` or ``swarmdeck-<robot>-slam``) and MGG
+   container (``swarmdeck-<robot>-mgg``) together with
+   ``swarmdeck-peer_mapping-1`` and ``swarmdeck-peer_mola_mapping-1`` (if
+   running).
 3. Waiting for ``/api/fleet`` to report the robot back online with
    ``peer_slam.robot_map_epoch >= map_epoch``.
 """
@@ -23,6 +25,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -139,6 +142,31 @@ def _write_robot_status(robot_dir: Path, payload: dict) -> None:
     _atomic_json(robot_dir / "status.json", payload)
 
 
+_CONTAINER_SLUG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
+
+
+def _restart_candidates(robot_id: str, ssh_host: str) -> list[str]:
+    """Return candidate onboard mapping/odometry container names for a robot."""
+    prefixes: list[str] = []
+    robot_base = robot_id.rsplit("_", 1)[0] if "_" in robot_id else robot_id
+    host_part = ssh_host.rsplit("@", 1)[-1].split(".", 1)[0]
+    for raw in (robot_base, robot_id, host_part):
+        slug = raw.strip().lower()
+        if slug and _CONTAINER_SLUG_RE.match(slug) and slug not in prefixes:
+            prefixes.append(slug)
+
+    candidates: list[str] = []
+    for prefix in prefixes:
+        for suffix in ("ultrafusion", "slam", "mgg"):
+            name = f"swarmdeck-{prefix}-{suffix}"
+            if name not in candidates:
+                candidates.append(name)
+    for shared in ("swarmdeck-peer_mapping-1", "swarmdeck-peer_mola_mapping-1"):
+        if shared not in candidates:
+            candidates.append(shared)
+    return candidates
+
+
 def _remote_reset_robot(
     ssh_host: str,
     robot_id: str,
@@ -185,11 +213,14 @@ def _remote_reset_robot(
     status_updater("starting")
 
     # 2. Restart active odometry container + peer mapping + MGG containers
+    candidates_str = " ".join(
+        shlex.quote(name) for name in _restart_candidates(robot_id, ssh_host)
+    )
     remote_restart_cmd = (
         "set -e; "
         "running=$(docker ps --format '{{.Names}}'); "
         "targets=''; "
-        "for c in swarmdeck-aslan-ultrafusion swarmdeck-aslan-slam swarmdeck-aslan-mgg swarmdeck-peer_mapping-1 swarmdeck-peer_mola_mapping-1; do "
+        f"for c in {candidates_str}; do "
         '  if echo "$running" | grep -qx "$c"; then targets="$targets $c"; fi; '
         "done; "
         "if [ -z \"$targets\" ]; then echo 'no running mapping containers found' >&2; exit 1; fi; "
@@ -264,7 +295,7 @@ def _wait_for_epoch(
     root: Path,
     mission_id: str,
     robot_ids: list[str],
-    timeout_s: float = 50.0,
+    timeout_s: float = 75.0,
 ) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout_s
     last_hb = 0.0
@@ -300,14 +331,86 @@ def _wait_for_epoch(
     return False, last_state
 
 
+def _execute_robot_reset(
+    root: Path,
+    server_url: str,
+    mission_id: str,
+    robot_ids: list[str],
+    robot_id: str,
+    ssh_host: str,
+    robot_dir: Path,
+    request: dict,
+    base: dict,
+) -> None:
+    req_id = base["request_id"]
+    log.info(
+        "Executing hardware reset for %s (host=%s, request_id=%s, map_epoch=%s)",
+        robot_id,
+        ssh_host,
+        req_id,
+        request.get("map_epoch"),
+    )
+
+    def update_phase(phase: str) -> None:
+        _publish_heartbeat(root, mission_id, robot_ids)
+        with _protocol_lock(robot_dir):
+            _write_robot_status(robot_dir, {**base, "phase": phase, "ok": None})
+
+    try:
+        _remote_reset_robot(
+            ssh_host, robot_id, request, base.get("run_id"), update_phase
+        )
+        update_phase("verifying")
+        ok, detail = _wait_for_epoch(
+            server_url=server_url,
+            robot_id=robot_id,
+            target_epoch=int(request.get("map_epoch") or 1),
+            root=root,
+            mission_id=mission_id,
+            robot_ids=robot_ids,
+        )
+        with _protocol_lock(robot_dir):
+            if ok:
+                _write_robot_status(
+                    robot_dir,
+                    {**base, "phase": "done", "ok": True},
+                )
+                log.info("Reset done for %s (%s)", robot_id, detail)
+            else:
+                _write_robot_status(
+                    robot_dir,
+                    {
+                        **base,
+                        "phase": "failed",
+                        "ok": False,
+                        "error": f"verification timed out: {detail}",
+                    },
+                )
+                log.error("Reset verification failed for %s: %s", robot_id, detail)
+    except Exception as exc:
+        log.exception("Reset failed for %s", robot_id)
+        with _protocol_lock(robot_dir):
+            _write_robot_status(
+                robot_dir,
+                {**base, "phase": "failed", "ok": False, "error": str(exc)},
+            )
+
+
 def _handle_robot_requests(
     root: Path,
     server_url: str,
     mission_id: str,
     robot_map: dict[str, str],
-) -> None:
+    in_flight: set[str] | None = None,
+    in_flight_lock: threading.Lock | None = None,
+) -> list[threading.Thread]:
     robot_ids = sorted(robot_map)
+    started_threads: list[threading.Thread] = []
     for robot_id, ssh_host in robot_map.items():
+        if in_flight is not None and in_flight_lock is not None:
+            with in_flight_lock:
+                if robot_id in in_flight:
+                    continue
         robot_dir = root / "robots" / robot_id
         _ensure_shared_dir(robot_dir)
         _ensure_shared_dir(robot_dir / "requests")
@@ -332,61 +435,56 @@ def _handle_robot_requests(
                 "map_epoch": request.get("map_epoch"),
                 "requested_at_ns": request.get("requested_at_ns", time.time_ns()),
                 "run_id": status.get("run_id"),
-                "deadline_at_ns": time.time_ns() + 90_000_000_000,
+                "deadline_at_ns": time.time_ns() + 120_000_000_000,
             }
             _write_robot_status(robot_dir, {**base, "phase": "stopping", "ok": None})
 
-        log.info(
-            "Executing hardware reset for %s (host=%s, request_id=%s, map_epoch=%s)",
-            robot_id,
-            ssh_host,
-            req_id,
-            request.get("map_epoch"),
-        )
-
-        def update_phase(phase: str) -> None:
-            _publish_heartbeat(root, mission_id, robot_ids)
-            with _protocol_lock(robot_dir):
-                _write_robot_status(robot_dir, {**base, "phase": phase, "ok": None})
-
-        try:
-            _remote_reset_robot(
-                ssh_host, robot_id, request, base.get("run_id"), update_phase
+        if in_flight is None or in_flight_lock is None:
+            _execute_robot_reset(
+                root,
+                server_url,
+                mission_id,
+                robot_ids,
+                robot_id,
+                ssh_host,
+                robot_dir,
+                request,
+                base,
             )
-            update_phase("verifying")
-            ok, detail = _wait_for_epoch(
-                server_url=server_url,
-                robot_id=robot_id,
-                target_epoch=int(request.get("map_epoch") or 1),
-                root=root,
-                mission_id=mission_id,
-                robot_ids=robot_ids,
-            )
-            with _protocol_lock(robot_dir):
-                if ok:
-                    _write_robot_status(
-                        robot_dir,
-                        {**base, "phase": "done", "ok": True},
-                    )
-                    log.info("Reset done for %s (%s)", robot_id, detail)
-                else:
-                    _write_robot_status(
-                        robot_dir,
-                        {
-                            **base,
-                            "phase": "failed",
-                            "ok": False,
-                            "error": f"verification timed out: {detail}",
-                        },
-                    )
-                    log.error("Reset verification failed for %s: %s", robot_id, detail)
-        except Exception as exc:
-            log.exception("Reset failed for %s", robot_id)
-            with _protocol_lock(robot_dir):
-                _write_robot_status(
-                    robot_dir,
-                    {**base, "phase": "failed", "ok": False, "error": str(exc)},
+            continue
+
+        with in_flight_lock:
+            if robot_id in in_flight:
+                continue
+            in_flight.add(robot_id)
+
+        def _worker(
+            _rid=robot_id,
+            _host=ssh_host,
+            _rdir=robot_dir,
+            _req=request,
+            _base=base,
+        ) -> None:
+            try:
+                _execute_robot_reset(
+                    root,
+                    server_url,
+                    mission_id,
+                    robot_ids,
+                    _rid,
+                    _host,
+                    _rdir,
+                    _req,
+                    _base,
                 )
+            finally:
+                with in_flight_lock:
+                    in_flight.discard(_rid)
+
+        thread = threading.Thread(target=_worker, name=f"reset-{robot_id}", daemon=True)
+        thread.start()
+        started_threads.append(thread)
+    return started_threads
 
 
 def _parse_robots(entries: list[str]) -> dict[str, str]:
@@ -477,12 +575,22 @@ def main() -> int:
     hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
     hb_thread.start()
 
+    in_flight: set[str] = set()
+    in_flight_lock = threading.Lock()
+
     try:
         while True:
             try:
                 mid = mission_holder["mission_id"]
                 if mid:
-                    _handle_robot_requests(root, args.server_url, mid, robot_map)
+                    _handle_robot_requests(
+                        root,
+                        args.server_url,
+                        mid,
+                        robot_map,
+                        in_flight=in_flight,
+                        in_flight_lock=in_flight_lock,
+                    )
             except Exception:
                 log.exception("Supervisor loop error")
             time.sleep(0.5)

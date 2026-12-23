@@ -106,7 +106,7 @@ def generate_launch_description() -> LaunchDescription:
                 "odom_topic": "/laser_odometry",
                 "navigation_frame": "map",
                 "child_frame": _BASE_FRAME,
-                "planar": True,
+                "planar": False,
                 "use_receive_time": True,
             }
         ],

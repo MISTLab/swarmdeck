@@ -39,6 +39,7 @@
   import { droneGoalRefusal, mapClickGoal } from '../fleet/flightStatus';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { replicaNetworkTransforms } from './mapFrames';
+  import { detectionPositionInFrame } from '../map/overlayFrame';
   import { Map3DScene } from './Map3DScene';
   import { GaussianFetch } from './gaussianFetch';
   import { RenderLoop } from './renderLoop';
@@ -570,16 +571,17 @@
       }
     });
 
+    const replicaTransforms = tacticalReplica
+      ? replicaNetworkTransforms(
+          mapRobots.live?.frame,
+          tacticalReplica.componentId,
+          fleet.robots,
+          (robotId) => mapRobots.telemetry(robotId),
+          performance.now()
+        )
+      : undefined;
+
     if (updateLayers) {
-      const networkTransforms = tacticalReplica
-        ? replicaNetworkTransforms(
-            mapRobots.live?.frame,
-            tacticalReplica.componentId,
-            fleet.robots,
-            (robotId) => mapRobots.telemetry(robotId),
-            performance.now()
-          )
-        : undefined;
       scene.layers.update({
         robots,
         trails,
@@ -588,18 +590,26 @@
         showPlans: showPlans && (!tacticalReplica || liveTactical),
         showSensors: showSensors && (!tacticalReplica || liveTactical),
         showNetwork: showNetwork && (!tacticalReplica || liveTactical),
-        networkTransforms,
+        networkTransforms: replicaTransforms,
+        detectionTransforms: replicaTransforms,
         time,
         getGroundZ
       });
     }
     // Update active detection screen projection for popover
-    const activeDetId = tacticalReplica ? null : review.selected ?? review.focused;
+    const activeDetId = review.selected ?? review.focused;
     if (activeDetId) {
       const activeObj = review.proposalOf(activeDetId) ?? review.entityOf(activeDetId);
-      if (activeObj) {
-        const gz = getGroundZ(activeObj.position.x, activeObj.position.y);
-        const v = new THREE.Vector3(activeObj.position.x, activeObj.position.y, gz + 0.4);
+      const activePos = activeObj
+        ? detectionPositionInFrame(
+            activeObj,
+            replicaTransforms,
+            (id) => fleet.get(id)?.navigation_transform
+          )
+        : null;
+      if (activeObj && activePos) {
+        const gz = getGroundZ(activePos.x, activePos.y);
+        const v = new THREE.Vector3(activePos.x, activePos.y, gz + 0.4);
         const screenProj = scene.worldToScreen(v);
         detectionScreenPos = screenProj.visible ? { sx: screenProj.sx, sy: screenProj.sy } : null;
       } else {
@@ -1011,7 +1021,7 @@
   {/if}
 
   <!-- Active Reviewed Object Detection Preview Card in 3D -->
-  {#if !tacticalReplica && (review.selected || review.focused) && detectionScreenPos}
+  {#if (review.selected || review.focused) && detectionScreenPos}
     {@const activeDetectionId = review.selected ?? review.focused}
     {@const activeObj = activeDetectionId
       ? (review.proposalOf(activeDetectionId) ?? review.entityOf(activeDetectionId))

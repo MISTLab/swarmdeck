@@ -26,7 +26,7 @@ SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 # (params, (vx max, vx min, yaw rate max)).
 V2_PARAMS = {
     "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (1.5, -1.5, 0.85)),
-    "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (1.5, -1.5, 0.85)),
+    "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (1.5, -1.5, 0.90)),
 }
 
 # nav2_costmap_2d cost values.
@@ -151,7 +151,10 @@ def test_v2_controller_contract(target):
         assert follow["allow_reversing"] is False
         assert follow["use_rotate_to_heading"] is True
         assert follow["rotate_to_heading_angular_vel"] == wz_max
-        assert follow["rotate_to_heading_min_angle"] <= math.radians(15.0)
+        assert follow["rotate_to_heading_min_angle"] <= math.radians(45.0)
+        # Prevent RPP's closed-loop angular accel clamp from stalling Bunker
+        # Mini tracked rotations at 0.16 rad/s when /laser_odometry twist is 0.
+        assert follow["max_angular_accel"] >= 16.0
         assert (
             follow["desired_linear_vel"] / follow["regulated_linear_scaling_min_radius"]
             <= wz_max + 1e-9
