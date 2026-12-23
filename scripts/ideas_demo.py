@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -524,8 +524,13 @@ def create_app(console, backend, dist, client, media):
         ):
             pass
         finally:
-            if channel.client_state.name == "CONNECTED":
-                await channel.close()
+            if (
+                channel.application_state.name == "CONNECTED"
+                and channel.client_state.name == "CONNECTED"
+            ):
+                # A browser can close between the state check and ASGI send.
+                with suppress(WebSocketDisconnect, OSError):
+                    await channel.close()
 
     return app
 

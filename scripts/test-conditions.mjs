@@ -1,6 +1,22 @@
-import { goalPolicy, participantCommandAllowed, setCondition, trialSummary } from '../ui/src/lib/stores/station.ts';
+import { goalPolicy, participantCommandAllowed, setCondition, trialSummary, trialPerimeter } from '../ui/src/lib/stores/station.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+
+test('the initial perimeter uses only the current unreset raster frame', () => {
+  const perimeter = {mission_id:'trial',width:24,depth:26,
+    starts:{robot_0:{x:0,y:-9,yaw:Math.PI/2}}};
+  const frame = {x:1,y:2,yaw:0};
+  setCondition({phase:'running',perimeter});
+  const pts = trialPerimeter('trial','robot_0',0,frame);
+  assert.deepEqual(pts.map(p=>[Math.round(p.x),Math.round(p.y)]),[[-3,14],[-3,-10],[23,-10],[23,14]]);
+  assert.equal(trialPerimeter('other','robot_0',0,frame),undefined);
+  assert.equal(trialPerimeter('trial','robot_0',1,frame),undefined);
+  assert.equal(trialPerimeter('trial','robot_1',0,frame),undefined);
+  assert.equal(trialPerimeter('trial','robot_0',0,undefined),undefined);
+  setCondition({phase:'ended',perimeter});
+  assert.equal(trialPerimeter('trial','robot_0',0,frame),undefined);
+  setCondition();
+});
 
 test('restrictions apply only during paired trials, including outages and dead battery', () => {
   assert.equal(goalPolicy('robot_0').blocked, false);

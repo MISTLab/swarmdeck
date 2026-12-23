@@ -154,6 +154,7 @@ class Station:
         self.prepared = encode(meta)
         publish(out / "metadata.json", self.prepared)
         self.out, self.meta = out, meta
+        self.starts = cfg["map"]["start_poses"]
         self.mission = mission
         self.confirmed = set()
         self.transitions = []
@@ -334,6 +335,14 @@ class Station:
             elif self.phase in ("ready", "running", "ended"):
                 extra["event_count"] = len(self.receipts)
                 extra["mirror_available"] = self.phase in ("ready", "running")
+                if self.phase == "running" and self.meta.get("simulator_mission_id"):
+                    scene = self.meta["layout"]
+                    extra["perimeter"] = dict(
+                        mission_id=self.meta["simulator_mission_id"],
+                        width=scene["width"],
+                        depth=scene["depth"],
+                        starts=self.starts,
+                    )
             return dict(
                 phase=self.phase,
                 remaining=max(0, remaining),
@@ -566,6 +575,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != self.server.host:
             return self.reply(404, b"{}")
+        if self.path == "/replay":
+            return self.reply(
+                200,
+                Path(__file__).with_name("ideas_replay.html").read_bytes(),
+                "text/html; charset=utf-8",
+            )
         if self.path == "/preview.js":
             return self.reply(
                 200,

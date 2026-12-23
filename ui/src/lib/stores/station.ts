@@ -7,7 +7,14 @@ type Status = {id: string; phase: string; remaining: number; event_count?: numbe
   mode?: 'inherit' | 'known' | 'disabled'; charge?: number | null; fault?: string | null;
   scoreboard?: {confirmed: number; score: number | null};
   mirror_available?: boolean;
+  perimeter?: {
+    mission_id: string;
+    width: number;
+    depth: number;
+    starts: Record<string, { x: number; y: number; yaw: number }>;
+  };
   mission?: {
+    interrupted?: boolean;
     found: number; decoys: number; gain_cents: number; loss_cents: number | null;
     net_cents: number | null; observed_robots: number; missing_robots: string[]; exited: string[];
   }
@@ -16,6 +23,23 @@ type Status = {id: string; phase: string; remaining: number; event_count?: numbe
 let current: Status | undefined;
 export function setCondition(value?: Status) {
   current = value;
+}
+
+// The exterior is known at setup. No interior geometry or package labels
+// cross the participant boundary. Use the current raster's own transform.
+export function trialPerimeter(mission: string, robot: string, epoch: number,
+  frame: {x: number; y: number; yaw: number} | undefined) {
+  const outline = current?.perimeter;
+  if (current?.phase !== 'running' || !outline || outline.mission_id !== mission ||
+      epoch !== 0 || !frame || !Object.hasOwn(outline.starts, robot)) return;
+  const home = outline.starts[robot];
+  const angle = frame.yaw - home.yaw;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const w = outline.width / 2, h = outline.depth / 2;
+  return [[-w,-h],[w,-h],[w,h],[-w,h]].map(([x,y]) => ({
+    x: frame.x + c*(x-home.x) - s*(y-home.y),
+    y: frame.y + s*(x-home.x) + c*(y-home.y)
+  }));
 }
 
 export function participantCommandAllowed(msg: ClientMessage) {
@@ -58,6 +82,7 @@ export function trialSummary(s: Status) {
     if (m.net_cents != null) parts.push('Net ' + amount(m.net_cents));
     parts.push('Observed ' + m.observed_robots, 'Exited ' + m.exited.length);
     if (m.missing_robots.length) parts.push('Missing ' + m.missing_robots.join(', '));
+    if (m.interrupted) parts.push('Simulator feed interrupted. Score incomplete.');
   }
   if (s.scoreboard) {
     parts.push('Confirmed targets ' + s.scoreboard.confirmed);

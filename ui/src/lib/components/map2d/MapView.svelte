@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { CanvasViewport, type CanvasView } from './canvasViewport';
-  import { goalPolicy, participantMode } from '$lib/stores/station';
+  import { goalPolicy, participantMode, trialPerimeter } from '$lib/stores/station';
   import { record } from '$lib/stores/ideas';
   import {
     loadNorthRotation,
@@ -260,6 +260,17 @@
   function fitMap() {
     const info = mapStore.info;
     if (!info || !host) return;
+    const bounds = perimeter();
+    if (bounds) {
+      const a = bounds[0], b = bounds[2];
+      const diagonal = Math.hypot(a.gx - b.gx, a.gy - b.gy);
+      if (diagonal > 0) {
+        view.scale = Math.max(0.12, Math.min(6, (Math.min(host.clientWidth, host.clientHeight) - 48) / diagonal));
+        viewport.centreAt((a.gx+b.gx)/2, (a.gy+b.gy)/2, host.clientWidth, host.clientHeight);
+        follow = false;
+        return;
+      }
+    }
     viewport.fit(host.clientWidth, host.clientHeight, info);
     if (view.rotation) {
       viewport.centreAt(info.width / 2, info.height / 2, host.clientWidth, host.clientHeight);
@@ -359,6 +370,17 @@
   }
 
   // Canvas layers live in mapLayers.ts; this component owns only viewport state.
+  function perimeter() {
+    const info = mapStore.info;
+    if (!participantMode || !info?.transforms) return;
+    for (const id of Object.keys(info.transforms).sort()) {
+      const mapping = fleet.get(id)?.live_mapping;
+      if (!mapping) continue;
+      const points = trialPerimeter(mapping.mission_id, id, mapping.robot_map_epoch, info.transforms[id]);
+      if (points) return points.map(({x,y}) => mapStore.worldToGrid(x,y)!);
+    }
+  }
+
   function draw() {
     if(show3D || document.hidden) return;
     if (!canvas || !host) return;
@@ -384,7 +406,7 @@
       // A local map belongs to one robot. Centre it on that robot when the
       // async map load completes, even if the operator had panned the prior
       // robot's map.
-      if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
+      if (!perimeter() && mapStore.viewMode === 'local' && mapStore.viewRobot) {
         centreOnFleet();
       }
     }
@@ -408,6 +430,22 @@
     }
 
     drawMetricGrid(ctx, w, h, info, view, screenOf, showGrid);
+    const boundary = perimeter();
+    if (boundary) {
+      ctx.save();
+      ctx.beginPath();
+      boundary.forEach(({gx,gy}, i) => {
+        const {sx, sy} = screenOf(gx, gy);
+        if (i === 0) ctx.moveTo(sx,sy);
+        else ctx.lineTo(sx,sy);
+      });
+      ctx.closePath();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#256489';
+      ctx.setLineDash([7, 4]);
+      ctx.stroke();
+      ctx.restore();
+    }
     drawLoopClosures(ctx, screenOf, showPlans);
     if (!participantMode) drawReviewedObjects(ctx, screenOf);
     if (info) {
