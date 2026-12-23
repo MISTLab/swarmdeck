@@ -271,6 +271,12 @@ def robot_nodes(
             and os.getenv("SWARMDECK_SIM_PLANNER_DEPTH") == "1"
         ):
             depth_topic = f"/{robot}/camera/planner_depth"
+        if (
+            sim_time
+            and not cloud_topic
+            and os.getenv("SWARMDECK_SIM_PLANNER_CLOUD") == "1"
+        ):
+            cloud_topic = f"/{robot}/scan/planner_points"
         nodes.append(
             Node(
                 package="mgg_ros",

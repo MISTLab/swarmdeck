@@ -181,9 +181,23 @@ def test_planner_depth_bounds_backlog_and_discards_stale_frames(rig):
     assert list(robot.planner_depth) == [86, 87, 88, 89]
     robot.pub_depth.publish.assert_not_called()
     robot.last_odom_tick = 89
-    node._flush_planner_depth(robot, 150, 100)
+    node._flush_planner_inputs(robot, 150, 100)
     assert not robot.planner_depth
     robot.pub_planner_depth.publish.assert_not_called()
+
+
+def test_planner_cloud_never_delays_estimator_or_relabels_scans(rig):
+    node, robot = rig
+    robot.planner_points = {}
+    robot.pub_planner_points = Mock()
+    robot.pub_planner_points.get_subscription_count.return_value = 1
+    read(node, Socket(packet(90, hits=1)))
+    cloud = robot.pub_points.publish.call_args.args[0]
+    robot.pub_planner_points.publish.assert_not_called()
+    read(node, Socket(packet(90, hits=1)), 110)
+    robot.pub_planner_points.publish.assert_called_once_with(cloud)
+    assert cloud.header.stamp.nanosec == 900000000
+    assert not robot.planner_points
 
 
 def test_camera_diagnostic_distinguishes_payload_from_ros_subscription(rig):
