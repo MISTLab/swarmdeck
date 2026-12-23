@@ -1,16 +1,18 @@
 """Offline geometry screening only. Does not invoke or replace SwarmDeck planning."""
 
 from collections import deque
-from math import ceil, floor, hypot
+from itertools import combinations
+from math import ceil, floor, hypot, isfinite
 
 from indoor_geometry import plan_furniture, walls
 
 GRID = 0.2
 # Bunker circumscribed circle plus half a grid diagonal for discretization.
-MARGIN = hypot(1.023, 0.778) / 2 + GRID / 2**0.5
+ROBOT_RADIUS = hypot(1.023, 0.778) / 2
+MARGIN = ROBOT_RADIUS + GRID / 2**0.5
 
 
-def assess(cfg, *, return_grid=False):
+def assess(cfg, *, return_grid=False, from_first=False):
     scene = cfg["map"]["ideas"]
     width, depth = scene["width"], scene["depth"]
     layout = walls(scene["layout"], width, depth, scene.get("version", 3))
@@ -34,7 +36,21 @@ def assess(cfg, *, return_grid=False):
                 ):
                     if hypot(x * GRID - cx, y * GRID - cy) <= limit:
                         blocked.add((x, y))
-    starts = [(p["x"], p["y"]) for p in cfg["map"]["start_poses"].values()]
+    poses = cfg["map"]["start_poses"]
+    names = [f"robot_{i}" for i in range(cfg["fleet"]["robot_count"])]
+    if set(poses) != set(names):
+        raise ValueError("Provide one start pose per robot")
+    starts = [(poses[name]["x"], poses[name]["y"]) for name in names]
+    if not starts or any(
+        not (isfinite(x) and isfinite(y) and abs(x) < width / 2 and abs(y) < depth / 2)
+        for x, y in starts
+    ):
+        raise ValueError("Place all robot starts within the generated floor")
+    if any(
+        hypot(x - a, y - b) < 2 * ROBOT_RADIUS
+        for (x, y), (a, b) in combinations(starts, 2)
+    ):
+        raise ValueError("Robot start footprints overlap")
     cells = [(round(x / GRID), round(y / GRID)) for x, y in starts]
 
     def flood(sources):
@@ -54,7 +70,9 @@ def assess(cfg, *, return_grid=False):
     connected = flood(cells[:1])
     if any(c not in connected for c in cells):
         raise ValueError("Spawn isolated by geometry")
-    costs = flood(cells)
+    if return_grid and from_first:
+        return connected
+    costs = connected if len(cells) == 1 else flood(cells)
     if return_grid:
         return costs
     routes = []

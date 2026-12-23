@@ -144,6 +144,9 @@ def test_retry_before_timing_and_stop_every_accepted_robot():
         ws.send = AsyncMock(side_effect=lambda raw: sent.append(json.loads(raw)))
 
         async def respond():
+            if len(sent) == 5 and ws.recv.await_count > 5:
+                # Waiting for the next broadcast after the final acceptance.
+                await asyncio.Event().wait()
             request = sent[-1]
             return json.dumps(
                 {
@@ -174,5 +177,67 @@ def test_retry_before_timing_and_stop_every_accepted_robot():
         assert [m["robot_id"] for m in sent if m["type"] == "stop_explore"] == sorted(
             ids
         )
+
+    asyncio.run(exercise())
+
+
+def test_exploration_drains_telemetry_and_reconnects_only_to_stop():
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock, MagicMock, patch
+    import websockets
+    from adapters.adapter_sim import explore_schedule as schedule
+
+    async def exercise():
+        row = dict(
+            robot_id="robot_0",
+            online=True,
+            capabilities=["explore"],
+            live_mapping=dict(mission_id="A", telemetry_age_s=0.1, robot_map_epoch=0),
+            peer_slam=dict(mission_id="A", robot_map_epoch=0),
+        )
+        connections = [MagicMock(), MagicMock()]
+        first, second = [c.__aenter__.return_value for c in connections]
+        sent = []
+
+        async def first_send(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "stop_explore":
+                raise ConnectionError("simulated socket interruption")
+            sent.append(msg)
+
+        first.send = AsyncMock(side_effect=first_send)
+        second.send = AsyncMock(side_effect=lambda raw: sent.append(json.loads(raw)))
+        received = []
+
+        async def incoming():
+            if not received:
+                received.append("accepted")
+                return json.dumps(
+                    dict(
+                        type="command_result",
+                        command="explore",
+                        robot_id="robot_0",
+                        request_id=sent[0]["command_id"],
+                        outcome="accepted",
+                    )
+                )
+            if len(received) < 80:
+                received.append("telemetry")
+                return '{"type":"robot_state"}'
+            await asyncio.Event().wait()
+
+        first.recv = AsyncMock(side_effect=incoming)
+        with (
+            patch.object(asyncio.get_running_loop(), "add_signal_handler"),
+            patch.object(websockets, "connect", side_effect=connections),
+            patch.object(schedule, "read_fleet", return_value={"robots": [row]}),
+            patch.object(asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            await asyncio.wait_for(
+                schedule.run("ws://localhost/ws", 0.05, {"robot_0"}), 2
+            )
+        assert len(received) == 80
+        assert [msg["type"] for msg in sent] == ["start_explore", "stop_explore"]
 
     asyncio.run(exercise())

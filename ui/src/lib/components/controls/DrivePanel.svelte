@@ -17,6 +17,7 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { navigation } from '$lib/stores/navigation.svelte';
   import { settings } from '$lib/stores/settings.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import Badge from '../ui/Badge.svelte';
@@ -576,7 +577,7 @@
         <input
           type="range"
           min="0.1"
-          max="1.0"
+          max={participantMode ? '0.8' : '1.0'}
           step="0.05"
           value={maxSpeed}
           disabled={!canDrive}
@@ -585,7 +586,7 @@
           oninput={changeMaxSpeed}
         />
         <div class="mt-0.5 flex justify-between text-[8px] text-fg-dim">
-          <span>0.10</span><span>m/s</span><span>1.00</span>
+          <span>0.10</span><span>m/s</span><span>{participantMode ? '0.80' : '1.00'}</span>
         </div>
 
         <div class="mb-2 mt-3 border-t border-border pt-3 text-[10px] font-semibold uppercase tracking-[0.06em] text-fg-muted">
@@ -614,7 +615,7 @@
           <CircleSlash class="h-3 w-3" /> Cancel
         </button>
 
-        {#if robot.capabilities.includes('body')}
+        {#if !participantMode && robot.capabilities.includes('body')}
           <div class="mb-2 mt-3 border-t border-border pt-3">
             <div class="mb-1.5 flex items-center justify-between">
               <span class="text-[10px] font-semibold uppercase tracking-[0.06em] text-fg-muted">

@@ -112,6 +112,34 @@ async def start_robot(ws: Any, robot_id: str, stopped: asyncio.Event) -> bool:
     return False
 
 
+async def drain_until(ws, stopped, duration):
+    """Keep reading fleet broadcasts so a full receive queue cannot starve pongs."""
+
+    async def consume():
+        while True:
+            await ws.recv()
+
+    reader = asyncio.create_task(consume())
+    shutdown = asyncio.create_task(stopped.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {reader, shutdown}, timeout=duration, return_when=asyncio.FIRST_COMPLETED
+        )
+        if reader in done:
+            reader.result()
+    finally:
+        reader.cancel()
+        shutdown.cancel()
+        await asyncio.gather(reader, shutdown, return_exceptions=True)
+
+
+async def send_stops(ws, pending):
+    for robot_id in sorted(pending):
+        await ws.send(json.dumps({"type": "stop_explore", "robot_id": robot_id}))
+        pending.remove(robot_id)
+    print("[sim] sent fleet exploration stops", flush=True)
+
+
 async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
     import websockets
 
@@ -120,53 +148,71 @@ async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stopped.set)
 
-    while not stopped.is_set():
+    pending = set()
+    mission = None
+    finished = False
+    stop_deadline = None
+    fleet_url = ws_url.replace("ws://", "http://", 1).removesuffix("/ws") + "/api/fleet"
+    while pending or (not finished and not stopped.is_set()):
+        if pending:
+            if stop_deadline is None:
+                stop_deadline = loop.time() + 10
+            if loop.time() >= stop_deadline:
+                raise RuntimeError(
+                    f"Could not deliver exploration stops: {sorted(pending)}"
+                )
         try:
+            # Do not subscribe to an unread telemetry stream while waiting
+            # through the startup delay. Re-check authority before reconnecting.
+            frame = await asyncio.to_thread(read_fleet, fleet_url)
+            if pending:
+                # Stale map authority must not prevent stopping the original
+                # mission. Never start again on this recovery connection.
+                owners = {
+                    r.get("robot_id"): (r.get("live_mapping") or {}).get("mission_id")
+                    for r in frame.get("robots", [])
+                    if isinstance(r, dict)
+                }
+                if any(owners.get(r) != mission for r in pending):
+                    await asyncio.sleep(1)
+                    continue
+            elif not fleet_ready(frame, robot_ids):
+                await asyncio.sleep(1)
+                continue
+            current = next(
+                r["live_mapping"]["mission_id"]
+                for r in frame["robots"]
+                if r.get("robot_id") in (pending or robot_ids)
+            )
+            if mission is not None and current != mission:
+                print("[sim] mission changed, leaving the new fleet alone", flush=True)
+                return
+            mission = current
             async with websockets.connect(
                 ws_url, open_timeout=5, ping_interval=20
             ) as ws:
-                fleet_url = ws_url.replace("ws://", "http://").replace(
-                    "/ws", "/api/fleet"
-                )
-                print(
-                    f"[sim] waiting for fresh mapping authority: {sorted(robot_ids)}",
-                    flush=True,
-                )
-                while not stopped.is_set():
-                    try:
-                        frame = await asyncio.to_thread(read_fleet, fleet_url)
-                    except Exception:
-                        await asyncio.sleep(1)
-                        continue
-                    if fleet_ready(frame, robot_ids):
-                        started = set()
-                        try:
-                            for robot_id in sorted(robot_ids):
-                                if not await start_robot(ws, robot_id, stopped):
-                                    raise RuntimeError(
-                                        f"exploration was not accepted by {robot_id}"
-                                    )
-                                started.add(robot_id)
-                            print(
-                                f"[sim] all robots accepted exploration for {duration:g}s",
-                                flush=True,
+                if pending:
+                    await send_stops(ws, pending)
+                    return
+                try:
+                    for robot_id in sorted(robot_ids):
+                        if not await start_robot(ws, robot_id, stopped):
+                            raise RuntimeError(
+                                f"exploration was not accepted by {robot_id}"
                             )
-                            await asyncio.wait_for(stopped.wait(), timeout=duration)
-                        except asyncio.TimeoutError:
-                            pass
-                        finally:
-                            for robot_id in sorted(started):
-                                await ws.send(
-                                    json.dumps(
-                                        {"type": "stop_explore", "robot_id": robot_id}
-                                    )
-                                )
-                            if started:
-                                print("[sim] stopped fleet exploration", flush=True)
-                        return
-                    await asyncio.sleep(1)
+                        pending.add(robot_id)
+                    finished = True
+                    print(
+                        f"[sim] all robots accepted exploration for {duration:g}s",
+                        flush=True,
+                    )
+                    await drain_until(ws, stopped, duration)
+                finally:
+                    if pending:
+                        await send_stops(ws, pending)
+                return
         except Exception as exc:
-            if not stopped.is_set():
+            if pending or (not finished and not stopped.is_set()):
                 print(f"[sim] exploration control reconnecting: {exc}", flush=True)
                 await asyncio.sleep(2)
 

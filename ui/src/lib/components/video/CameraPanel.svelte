@@ -7,6 +7,7 @@
   import { session } from '$lib/stores/session.svelte';
   import { detectionCatalog } from '$lib/stores/detection.svelte';
   import { navigation } from '$lib/stores/navigation.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import {
@@ -19,6 +20,7 @@
     cameraRetryDelayMs,
     decodedFrameIsStalled,
     hlsCameraUrl,
+    initialCameraTransport,
     type CameraStreamAttempt
   } from '$lib/video/cameraStream';
   import { droneGoalRefusal } from '$lib/components/fleet/flightStatus';
@@ -42,8 +44,8 @@
 
   /**
    * H.264 camera view.
-   * Streams prefer MediaMTX WHEP at /whep/<robot_id>. If ICE is unreachable,
-   * the same H.264 stream falls back to same-origin HLS at /hls/<robot_id>/.
+   * Prefer MediaMTX WHEP, except for the forwarded simulator dashboard.
+   * A failed first HLS attempt still runs the full WHEP/HLS retry sequence.
   */
 
   let video = $state<HTMLVideoElement | null>(null);
@@ -243,7 +245,7 @@
   const FRAME_RECONNECT_TIMEOUT_MS = 10_000;
   const activeId = $derived(fleet.activeCamera);
   const color = $derived(activeId ? fleet.colorOf(activeId) : 'var(--color-fg-dim)');
-  const boxes = $derived(activeId ? session.bboxesFor(activeId) : []);
+  const boxes = $derived(!participantMode && activeId ? session.bboxesFor(activeId) : []);
 
   // Goal mode also works on the camera view, for the robot shown only.
   const canCameraGoal = (id: string) => fleet.can(id, 'project_pixel') && fleet.can(id, 'plan_objective');
@@ -430,8 +432,8 @@
     }
   }
 
-  async function connectHls(robotId: string, failedWhep: CameraStreamAttempt) {
-    if (!streamGate.isCurrent(failedWhep, activeId)) return;
+  async function connectHls(robotId: string, failedWhep?: CameraStreamAttempt) {
+    if (failedWhep && !streamGate.isCurrent(failedWhep, activeId)) return;
     const attempt = beginAttempt(robotId, 'hls');
     const target = video;
     if (!target) {
@@ -577,7 +579,11 @@
     // Keep the backend's selected-camera state in sync while negotiating the
     // H.264 stream. No camera frame travels over the adapter websocket.
     untrack(() => actions.switchCamera(id));
-    untrack(() => connectWhep(id));
+    untrack(() => {
+      const transport = initialCameraTransport(location.hostname, fleet.get(id)?.adapter);
+      if (transport === 'hls') void connectHls(id);
+      else void connectWhep(id);
+    });
     return () => untrack(teardown);
   });
 
@@ -722,7 +728,11 @@
           <span>{fps > 0 ? Math.round(fps) : '--'} FPS</span>
         </span>
         <span class="text-white/30">·</span>
-        <span class="text-white/80">{pingLatencyMs > 0 ? `${Math.round(pingLatencyMs)} ms` : '-- ms'}</span>
+        {#if streamSource === 'hls'}
+          <span class="text-white/80">Buffered video</span>
+        {:else}
+          <span class="text-white/80">{pingLatencyMs > 0 ? `${Math.round(pingLatencyMs)} ms` : '-- ms'}</span>
+        {/if}
       </div>
     {/if}
   </div>

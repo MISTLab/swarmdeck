@@ -1,4 +1,4 @@
-import { goalPolicy, setCondition, trialSummary } from '../ui/src/lib/stores/station.ts';
+import { goalPolicy, participantCommandAllowed, setCondition, trialSummary } from '../ui/src/lib/stores/station.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -28,4 +28,36 @@ test('scoreboard distinguishes disabled scoring from zero points', () => {
   assert.doesNotMatch(summary(null), /Points/);
   assert.match(summary(0), /Points 0/);
   assert.match(summary(10), /Confirmed targets 2 .*Points 10/);
+});
+
+test('participant commands require a running trial and cannot reconfigure the simulation', () => {
+  const drive = {type:'drive',robot_id:'robot_0',payload:{linear:0.1, angular:0}};
+  for (const phase of ['ready', 'offline', 'ended']) {
+    setCondition({phase});
+    assert.equal(participantCommandAllowed(drive), false);
+    assert.equal(participantCommandAllowed({...drive,payload:{linear:0, angular:0}}), true);
+    assert.equal(participantCommandAllowed({type:'start_explore'}), false);
+  }
+  setCondition({phase:'running'});
+  assert.equal(participantCommandAllowed(drive), true);
+  for (const type of ['start_explore','stop_explore','cancel_goal','return_home',
+                      'switch_camera','arm_camera_goal','select_robots']) {
+    assert.equal(participantCommandAllowed({type}), true);
+  }
+  for (const type of ['stop_all','discard_robot','reset_sim','detection_forget_all',
+                      'body_command','flight_command','report_target','unexpected']) {
+    assert.equal(participantCommandAllowed({type}), false);
+  }
+  setCondition();
+});
+
+test('mission amounts distinguish missing deadline observations from zero losses', () => {
+  const mission = {found:2, decoys:1, gain_cents:150, loss_cents:null, net_cents:null,
+    observed_robots:3, missing_robots:['robot_1'], exited:['robot_2']};
+  const summary = trialSummary({phase:'running', remaining:12, mission});
+  assert.match(summary, /Found 2 .*Decoys 1 .*Gain 1.50/);
+  assert.match(summary, /Missing robot_1/);
+  assert.doesNotMatch(summary, /Loss|Net/);
+  assert.match(trialSummary({phase:'ended',remaining:0,mission:{...mission,
+    loss_cents:0,net_cents:150}}), /Loss 0.00 .*Net 1.50/);
 });

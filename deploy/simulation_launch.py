@@ -389,6 +389,11 @@ def process_environment(
             raise ValueError("Expected a boolean inter_robot_closures override")
         environment["SWARMDECK_INTER_ROBOT_CLOSURES"] = "true" if closures else "false"
     environment.update(sim_slot.compose_environment(SIM_SLOT))
+    if environment.get("SWARMDECK_SIM_LOOPBACK") == "1":
+        if host_network_requested():
+            raise ValueError("Loopback-only publication requires an isolated network")
+        for key in sim_slot.HOST_PORTS:
+            environment[key] = "127.0.0.1:" + environment[key]
     if epoch:
         environment.update(
             SWARMDECK_MISSION_ID=epoch["SWARMDECK_MISSION_ID"],
@@ -815,7 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         return result.returncode
     save_state(spec)
     if args.detach:
-        print("SwarmDeck is running at http://localhost:5173")
+        port = sim_slot.compose_environment(SIM_SLOT)["SWARMDECK_UI_PORT"]
+        print(f"SwarmDeck is running at http://localhost:{port}")
     return 0
 
 

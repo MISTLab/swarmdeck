@@ -6,6 +6,7 @@ import { session } from '$lib/stores/session.svelte';
 import { settings } from '$lib/stores/settings.svelte';
 import { detectionCatalog } from '$lib/stores/detection.svelte';
 import { review } from '$lib/stores/review.svelte';
+import { participantCommandAllowed, participantMode } from '$lib/stores/station';
 import { robotDisplayName } from '$lib/robotDisplayName';
 import { takeoffControl } from '$lib/components/fleet/flightStatus';
 import type { MockFleet } from './mock';
@@ -21,7 +22,7 @@ import { canResetSimulation, fetchJsonWithTimeout, resetRequestId, resetRobotMap
  */
 
 const MOCK_PARAM = new URLSearchParams(location.search).get('mock');
-const FORCE_MOCK = MOCK_PARAM !== null && MOCK_PARAM !== '0';
+const FORCE_MOCK = !participantMode && MOCK_PARAM !== null && MOCK_PARAM !== '0';
 const MOCK_ROBOTS = Number(new URLSearchParams(location.search).get('robots') ?? 4);
 
 let ws: WebSocket | null = null;
@@ -169,6 +170,9 @@ async function resumeReset() {
 }
 
 function dispatch(msg: ServerMessage) {
+  // The restricted proxy independently filters these. A directly opened pretest
+  // also must not populate overlays or disclose the operator's session details.
+  if (participantMode && ['detection', 'detection_review', 'settings_state', 'session_state', 'sim_reset'].includes(msg.type)) return;
   switch (msg.type) {
     case 'robot_state':
       fleet.apply(msg);
@@ -252,7 +256,7 @@ function connect() {
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = null;
     session.setConnection('live');
-    void resumeReset();
+    if (!participantMode) void resumeReset();
     // Re-announce what this dashboard is showing.
     //
     // The backend keys camera interest by the websocket, so the old socket
@@ -305,6 +309,7 @@ function send(msg: ClientMessage & { command_id?: string }) {
 
 /** THE chokepoint. Nothing else in the UI may talk to the backend. */
 export function sendAction(msg: ClientMessage) {
+  if (participantMode && !participantCommandAllowed(msg)) return;
   if (!mock && observedCommands.has(msg.type)) {
     const robotId = 'robot_id' in msg ? msg.robot_id : '';
     if (ws?.readyState !== WebSocket.OPEN) {
@@ -391,6 +396,7 @@ export const actions = {
     sendAction({ type: 'report_target', robot_id: robotId, payload: p });
   },
   async resetMap(robotId?: string) {
+    if (participantMode) throw Error('Map resets require the experimenter dashboard.');
     if (robotId) return resetRobotMap(robotId);
     const response = await fetch('/api/map/reset', { method: 'POST' });
     const result = (await response.json()) as { error?: string; robots?: string[] };
@@ -443,6 +449,7 @@ export const actions = {
    * fails must leave the map it failed to clear on screen.
    */
   async resetSim() {
+    if (participantMode) throw Error('Simulation resets require the experimenter dashboard.');
     const requestId = resetRequestId();
     const deadline = Date.now() + RESET_POLL_TIMEOUT_MS;
     let response: Response;
@@ -496,6 +503,7 @@ export const actions = {
     sendAction({ type: 'detection_unignore' });
   },
   discardRobot(robotId: string) {
+    if (participantMode) return;
     fleet.remove(robotId);
     mapStore.clearNetwork(robotId);
     sendAction({ type: 'discard_robot', robot_id: robotId });
@@ -508,11 +516,13 @@ export function startConnection() {
   started = true;
   // Static for the life of the backend, so it is fetched once rather than
   // pushed: the websocket carries what changes, not what a class is called.
-  void detectionCatalog.load();
-  void resumeReset();
+  if (!participantMode) {
+    void detectionCatalog.load();
+    void resumeReset();
+  }
   connect();
   tickTimer = setInterval(() => session.tick(1), 1000) as unknown as number;
-  resetAvailabilityTimer = setInterval(() => {
+  if (!participantMode) resetAvailabilityTimer = setInterval(() => {
     if (session.connection === 'live') void resumeReset();
   }, 30_000) as unknown as number;
   // The map view owns the map's polling: it is the only thing that displays a
@@ -528,6 +538,18 @@ export function teardown() {
   retryTimer = null;
   tickTimer = null;
   resetAvailabilityTimer = null;
+  if (participantMode) {
+    for (const robot_id of driveStreams) {
+      send({ type: 'drive', robot_id, payload: { linear: 0, angular: 0 } });
+    }
+    driveStreams.clear();
+    for (const timer of commandTimers.values()) clearTimeout(timer);
+    commandTimers.clear();
+    fleet.reset();
+    mapStore.reset();
+    session.reset();
+    review.clear();
+  }
   if (ws) ws.onclose = null;
   ws?.close();
   ws = null;

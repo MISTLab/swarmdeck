@@ -12,7 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from ideas_session import build
+from ideas_session import plan, write_plan
 from ideas_clock import sample
 from ideas_review import export_csv
 
@@ -23,6 +23,22 @@ def encode(value):
 
 class RoleDenied(PermissionError):
     """Authorization failure, distinct from storage permission errors."""
+
+
+def scenario_plan(data):
+    return plan(
+        data["layout"],
+        data["robots"],
+        data["width"],
+        data["depth"],
+        data["seed"],
+        furnished=data.get("furnished", True),
+        count=data.get("count", 10),
+        model=data.get("model", "mixed"),
+        positions=data.get("positions"),
+        spawn=data.get("spawn", "preset"),
+        moves=data.get("moves"),
+    )
 
 
 def publish(path, payload):
@@ -47,11 +63,14 @@ def publish(path, payload):
 class Station:
     def __init__(self, directory, clock=time.monotonic, eye_host=None):
         self.eye_host = eye_host
+        self.runtime = None
         self.directory = directory
         self.clock = clock
         self.phase = "idle"
-        self.key = secrets.token_urlsafe()
+        self.preview_frame = None
+        self.key = secrets.token_urlsafe(32)
         self.operator = None
+        self.mission = None
         self.events = []
 
     def prepare(self, data):
@@ -108,19 +127,15 @@ class Station:
             raise ValueError("targets required")
         uid = str(uuid.uuid4())
         out = self.directory / uid
-        cfg = build(
-            out,
-            data["layout"],
-            data["robots"],
-            data["width"],
-            data["depth"],
-            data["seed"],
-            furnished=data.get("furnished", True),
-            count=count,
-            model=data.get("model", "mixed"),
-            positions=data.get("positions"),
-        )
-        geometry = json.loads((out / "routes.json").read_text())
+        cfg, geometry = scenario_plan(data)
+        mission = None
+        if data.get("mission") is not None:
+            from ideas_mission import Mission
+
+            if settings["finish"] != "timer" or settings["points"] is not None:
+                raise ValueError("Package trials use proximity and dollar values")
+            mission = Mission(data["mission"], cfg)
+        write_plan(out, cfg, geometry)
         meta = dict(
             geometry=geometry,
             settings=settings,
@@ -134,9 +149,12 @@ class Station:
                 (out / "session.yaml").read_bytes()
             ).hexdigest(),
         )
+        if mission is not None:
+            meta["mission"] = mission.settings
         self.prepared = encode(meta)
         publish(out / "metadata.json", self.prepared)
         self.out, self.meta = out, meta
+        self.mission = mission
         self.confirmed = set()
         self.transitions = []
         if settings["fault"]:
@@ -148,7 +166,7 @@ class Station:
                 (60 * settings["battery"] / settings["drain"], "battery_empty")
             )
         self.transitions.sort()
-        self.operator = secrets.token_urlsafe()
+        self.operator = secrets.token_urlsafe(32)
         self.delivery = "untracked"
         self.receipt = None
         self.phase, self.events, self.receipts = "ready", [], {}
@@ -176,6 +194,8 @@ class Station:
         if self.phase != "running":
             return
         elapsed = self.clock() - self.started
+        if self.runtime:
+            self.runtime.collect(self)
         while self.transitions and self.transitions[0][0] <= min(
             elapsed, self.meta["duration"]
         ):
@@ -211,6 +231,7 @@ class Station:
             raise ValueError("Prepared configuration changed")
 
     def stop(self, reason):
+        self.preview_frame = None
         self.phase = "finalizing"
         try:
             self.finalize(reason)
@@ -220,6 +241,8 @@ class Station:
         self.phase = "ended"
 
     def finalize(self, reason):
+        if self.mission is not None:
+            self.meta["mission_result"] = self.mission.summary(reason == "timeout")
         points = self.meta["settings"]["points"]
         self.meta["result"] = dict(
             confirmed=len(self.confirmed),
@@ -278,18 +301,48 @@ class Station:
                     self.meta["duration"] - (self.clock() - self.started)
                 )
             extra = self.display() if self.phase in ("running", "ended") else {}
+            if self.mission is not None:
+                if self.phase == "running":
+                    extra["mission"] = self.mission.summary()
+                elif self.phase == "ended":
+                    extra["mission"] = self.meta["mission_result"]
+                    extra.pop("scoreboard", None)
             if admin:
                 extra["clockAvailable"] = bool(self.eye_host)
-                if self.phase != "idle":
+                if self.runtime and self.phase in ("ready", "running", "ended"):
+                    extra["simulator"] = self.runtime.state(self.meta)
+                if self.phase in ("ready", "running"):
+                    # An authenticated experimenter can reopen the original URL
+                    # after preparation without invalidating an existing pairing.
+                    extra["operator"] = self.operator
+                    extra["scenario"] = str(self.out / "session.yaml")
+                    extra["setup"] = {
+                        "participant": self.meta["participant"],
+                        "layout": self.meta["layout"]["name"],
+                        "robots": self.meta["robots"],
+                        "duration": self.meta["duration"],
+                        "packages": self.mission is not None,
+                    }
+                if self.phase in ("ready", "running", "ended"):
                     extra["delivery"] = self.delivery
                     extra["geometry"] = self.meta["geometry"]
                     extra["objects"] = self.meta["layout"]["objects"]
                     extra["confirmed"] = sorted(self.confirmed)
+                    if self.mission is not None:
+                        extra["mission_settings"] = self.mission.settings
+                        extra["confirmed"] = sorted(self.mission.visited)
+            elif self.phase in ("ready", "running", "ended"):
+                extra["event_count"] = len(self.receipts)
+                extra["mirror_available"] = self.phase in ("ready", "running")
             return dict(
                 phase=self.phase,
                 remaining=max(0, remaining),
                 **extra,
-                id=self.meta["id"] if self.phase != "idle" else None,
+                id=(
+                    getattr(self, "meta", {}).get("id")
+                    if self.phase != "idle"
+                    else None
+                ),
             )
         if path == "/receipt":
             if admin:
@@ -412,16 +465,42 @@ class Station:
             return {"ack": seq}
         if not admin:
             raise RoleDenied()
+        if path == "/preview" and self.phase in ("idle", "ended"):
+            cfg, geometry = scenario_plan(data)
+            return {"geometry": geometry, "objects": cfg["map"]["ideas"]["objects"]}
         if path == "/prepare":
             return self.prepare(data)
+        if self.runtime and (
+            path == "/launch"
+            and self.phase == "ready"
+            or path == "/shutdown"
+            and self.phase in ("ready", "ended")
+        ):
+            payload = None
+            if path == "/launch":
+                self.check_inputs()
+                payload = (self.out / "session.yaml").read_bytes()
+                if hashlib.sha256(payload).hexdigest() != self.meta["config_sha256"]:
+                    raise ValueError("Prepared configuration changed")
+            self.runtime.change(payload)
+            if self.phase == "ready":
+                self.operator = secrets.token_urlsafe(32)
+                self.delivery = "untracked"
+                self.receipt = self.preview_frame = None
+            return {"phase": self.phase}
         if path == "/cancel" and self.phase == "ready":
             self.phase = "idle"
             self.operator = None
+            self.mission = None
             return {"phase": self.phase}
         if path == "/start" and self.phase == "ready":
             self.check_inputs()
             if (self.out / "events.jsonl").exists():
                 raise FileExistsError("Unexpected journal")
+            if self.runtime:
+                self.runtime.begin(self)
+            elif self.mission:
+                raise ValueError("Package trials require the managed simulation")
             if self.meta["settings"]["eye"]:
                 try:
                     self.meta["smart_eye"] = sample(self.eye_host)
@@ -432,6 +511,8 @@ class Station:
             self.append("start")
             self.phase = "running"
         elif path == "/confirm" and self.phase == "running":
+            if self.mission is not None:
+                raise ValueError("Package collection requires simulator positions")
             index = data["index"]
             count = len(self.meta["layout"]["objects"])
             if (
@@ -483,7 +564,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(204, b"")
 
     def do_GET(self):
-        if self.path != "/" or self.headers.get("Host") != self.server.host:
+        if self.headers.get("Host") != self.server.host:
+            return self.reply(404, b"{}")
+        if self.path == "/preview.js":
+            return self.reply(
+                200,
+                Path(__file__).with_name("ideas_preview.js").read_bytes(),
+                "text/javascript",
+            )
+        if self.path != "/":
             return self.reply(404, b"{}")
         self.reply(
             200,
@@ -511,6 +600,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, b"{}")
         try:
             size = int(self.headers["Content-Length"])
+            if self.path == "/mirror":
+                station.expire()
+                if admin:
+                    frame = station.preview_frame
+                    if (
+                        station.phase != "running"
+                        or not frame
+                        or station.clock() - frame[0] > 4
+                    ):
+                        return self.reply(204, b"")
+                    return self.reply(200, frame[1], "image/jpeg")
+                if (
+                    station.phase != "running"
+                    or self.headers.get_content_type() != "image/jpeg"
+                    or not 0 < size <= 250000
+                ):
+                    return self.reply(400, b"{}")
+                image = self.rfile.read(size)
+                if (
+                    len(image) != size
+                    or not image.startswith(b"\xff\xd8\xff")
+                    or not image.endswith(b"\xff\xd9")
+                ):
+                    return self.reply(400, b"{}")
+                station.preview_frame = (station.clock(), image)
+                return self.reply(204, b"")
             if not 0 < size <= 8192:
                 raise ValueError()
             try:
@@ -524,11 +639,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             encode(data)
             result = station.handle(self.path, data, admin)
+            if admin and self.path == "/status" and "operator" in result:
+                result["dashboard"] = self.server.dashboard + "/?ideas=1"
+                if hasattr(self.server, "pairing_port"):
+                    result["pairing_port"] = self.server.pairing_port
             output = encode(result)
         except RoleDenied:
             self.reply(403, b"{}")
-        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
-            self.reply(400, b'{"error":"Check inputs, trial state or event order"}')
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            message = "Check inputs, trial state or event order"
+            if (
+                admin
+                and self.path
+                in ("/preview", "/prepare", "/start", "/launch", "/shutdown")
+                and type(exc) is ValueError
+            ):
+                message = str(exc)
+            self.reply(400, encode({"error": message}))
         except OSError:
             station.phase = "error"
             self.reply(500, b'{"error":"Storage failure"}')
@@ -549,7 +676,7 @@ class Server(HTTPServer):
     def service_actions(self):
         try:
             self.station.expire()
-        except OSError:
+        except (OSError, ValueError):
             self.station.phase = "error"
 
 

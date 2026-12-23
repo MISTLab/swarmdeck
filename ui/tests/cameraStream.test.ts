@@ -4,7 +4,8 @@ import {
   CameraStreamGate,
   cameraRetryDelayMs,
   decodedFrameIsStalled,
-  hlsCameraUrl
+  hlsCameraUrl,
+  initialCameraTransport
 } from '../src/lib/video/cameraStream.ts';
 
 test('switching robot or transport fences stale decoded-frame callbacks', () => {
@@ -39,6 +40,16 @@ test('a continuation resolving after fallback cannot reclaim the stream', async 
 test('HLS camera paths encode the robot id as one path segment', () => {
   assert.equal(hlsCameraUrl('robot_1'), '/hls/robot_1/index.m3u8');
   assert.equal(hlsCameraUrl('robot/odd'), '/hls/robot%2Fodd/index.m3u8');
+});
+
+test('only simulated cameras on loopback start over the forwarded HTTP port', () => {
+  for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+    assert.equal(initialCameraTransport(host, 'adapter_sim/0.1.0'), 'hls');
+    assert.equal(initialCameraTransport(host, 'adapter_ros2/0.1.0'), 'webrtc');
+    assert.equal(initialCameraTransport(host, 'adapter_similar/0.1.0'), 'webrtc');
+    assert.equal(initialCameraTransport(host), 'webrtc');
+  }
+  assert.equal(initialCameraTransport('benchbot', 'adapter_sim/0.1.0'), 'webrtc');
 });
 
 test('camera retry delay is bounded exponential backoff', () => {

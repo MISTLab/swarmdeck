@@ -5,7 +5,7 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { connect } from '../ui/src/lib/stores/station.ts';
+import { connect, PairingExpired } from '../ui/src/lib/stores/station.ts';
 import { record, selection, setRecorder } from '../ui/src/lib/stores/ideas.ts';
 import { recover, verify } from './ideas-review.mjs';
 
@@ -44,6 +44,7 @@ try {
   globalThis.fetch = async (input,options) => {
     if (typeof input==='string' && options?.redirect==='error') {
       options.headers.Origin=dashboard;
+      assert.equal(options.credentials, 'same-origin');
       const response=await native(input,options);
       if(input.endsWith('/receipt') && ++receiptAttempts===1) throw Error('Lost final response');
       if(input.endsWith('/event') && !replay) {
@@ -55,13 +56,22 @@ try {
     return native(input,options);
   };
   const errors=[];
-  const station=connect(url.port+'.'+key,e=>errors.push(e));
+  assert.throws(() => connect('0.'+key,()=>{}));
+  await assert.rejects(connect(url.port+'.'+canceled.operator,()=>{}).status(), PairingExpired);
+  const station=connect(' '+url.port+'.'+key+'\n',e=>errors.push(e));
   setRecorder(station.record);
   assert.equal((await station.status()).phase,'ready');
+  const image=new Blob([Uint8Array.from([255,216,255,217])],{type:'image/jpeg'});
+  const signal=new AbortController().signal;
+  await station.mirror(image,signal); // Must not POST to the ready station.
   selection([],['robot_0']);
   await request('start');
   assert.equal((await station.status()).phase,'running');
   const state=await station.status();
+  assert.equal(state.mirror_available,true);
+  assert.equal(state.event_count,0);
+  await station.mirror(image,signal);
+  await station.mirror(new Blob([new Uint8Array(250001)],{type:'image/jpeg'}),signal);
   assert.equal(state.charge,75);
   assert.equal(state.mode,'known');
   assert.equal('objects' in state,false);
@@ -81,6 +91,7 @@ try {
   await request('confirm',{index:0});
   await request('stop');
   assert.equal((await station.status()).phase,'ended');
+  await station.mirror(image,signal); // Station no longer accepts previews.
   await station.flush();
   assert.equal(receiptAttempts,2);
   assert.equal((await request('status')).delivery,'matched');
@@ -127,6 +138,43 @@ try {
   assert.equal(receipt.failed,true);
   await request('receipt',{},admin,url.origin,403);
   await request('receipt',{id:race.id,queued:0,acknowledged:0,failed:false},race.operator,dashboard,400);
+  // The first write was durable, but two HTTP responses were lost. On
+  // reconnection the same event must be acknowledged only once.
+  const recovery=await request('prepare',cfg);
+  const notices=[];
+  const code=url.port+'.'+recovery.operator;
+  const first=connect(code,message=>notices.push(message));
+  await first.status();
+  await request('start');
+  await first.status();
+  let dropped=0;
+  globalThis.fetch=async(input,options)=>{
+    const response=await previous(input,options);
+    if(String(input).endsWith('/event') && dropped<2) {
+      dropped++;
+      throw Error('Synthetic interruption');
+    }
+    return response;
+  };
+  first.record('selection',{before:[],after:['robot_0']});
+  first.record('robot_switch',{before:['robot_0'],after:['robot_1']});
+  await first.flush();
+  assert.equal(dropped,2);
+  assert.equal((await first.status()).event_count,1);
+  await first.flush();
+  assert.equal((await first.status()).event_count,2);
+  // A page reload must not restart the sequence, or certify the gap.
+  const resumed=connect(code,message=>notices.push(message));
+  assert.equal((await resumed.status()).event_count,2);
+  resumed.record('robot_switch',{before:['robot_1'],after:['robot_2']});
+  await resumed.flush();
+  await request('stop');
+  await resumed.status();
+  await resumed.flush();
+  const recovered=verify(JSON.stringify(await request('export')));
+  assert.deepEqual(recovered.events.slice(1,-1).map(e=>e.data.seq),[0,1,2]);
+  assert.equal((await request('status')).delivery,'incomplete');
+  assert.ok(notices.some(message=>message.includes('Joined after')));
   const next=await request('prepare',{...cfg,duration:1});
   assert.notEqual(next.id,trial.id);
   await request('status',{},key,dashboard,403);

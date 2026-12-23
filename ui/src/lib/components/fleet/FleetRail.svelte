@@ -7,6 +7,7 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { settings } from '$lib/stores/settings.svelte';
   import { cortexStore } from '$lib/stores/agent.svelte';
+  import { participantMode } from '$lib/stores/station';
 
   let { oncollapse = () => {} }: { oncollapse?: () => void } = $props();
   const exploring = $derived(fleet.robots.some((robot) => robot.mode === 'explore'));
@@ -39,6 +40,7 @@
         <span class="tabular text-[10px] opacity-75">{fleet.online}/{fleet.count}</span>
       </button>
 
+      {#if !participantMode}
       <button
         role="tab"
         aria-selected={cortexStore.activeTab === 'cortex'}
@@ -53,10 +55,11 @@
           <span class="h-1.5 w-1.5 rounded-full bg-cyan-300 animate-ping"></span>
         {/if}
       </button>
+      {/if}
     </div>
 
     <div class="flex items-center gap-0.5">
-      {#if cortexStore.activeTab === 'cortex'}
+      {#if !participantMode && cortexStore.activeTab === 'cortex'}
         <button
           class="grid h-7 w-7 place-items-center rounded-md text-fg-dim hover:bg-surface-3 hover:text-fg transition-colors"
           title="Clear chat history"
@@ -77,7 +80,7 @@
     </div>
   </header>
 
-  {#if cortexStore.activeTab === 'fleet'}
+  {#if participantMode || cortexStore.activeTab === 'fleet'}
     <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2">
       {#each fleet.robots as robot (robot.robot_id)}
         <RobotCard {robot} unattendedThreshold={settings.value.unattended_threshold_s} />
@@ -92,6 +95,7 @@
         </div>
       {/if}
     </div>
+    {#if !participantMode}
     <footer class="shrink-0 border-t border-border/70 p-2">
       <DeployPanel />
       <button
@@ -104,6 +108,7 @@
         {exploring ? 'Stop exploration' : 'Explore'}
       </button>
     </footer>
+    {/if}
   {:else}
     <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
       <CortexChatView />

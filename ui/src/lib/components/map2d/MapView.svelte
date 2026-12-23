@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { CanvasViewport, type CanvasView } from './canvasViewport';
-  import { goalPolicy } from '$lib/stores/station';
+  import { goalPolicy, participantMode } from '$lib/stores/station';
   import { record } from '$lib/stores/ideas';
   import {
     loadNorthRotation,
@@ -104,11 +104,10 @@
   let follow = $state(true);
   let cursorWorld = $state<{ x: number; y: number } | null>(null);
   let layersOpen = $state(false);
-  // Open the tactical map directly; both dimensions retain the same source.
-  // Preserve the explicit 2D URL override for lightweight saved views.
-  let show3D = $state(
-    typeof location === 'undefined' || new URLSearchParams(location.search).get('view') !== '2d'
-  );
+  // Begin participant trials with the lightweight lidar raster so the initial
+  // reconstruction download does not compete with the selected camera.
+  const initialView = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('view');
+  let show3D = $state(participantMode ? initialView === '3d' : initialView !== '2d');
   function setShow3D(next: boolean) {
     if (next === show3D) return;
     if (!next) {
@@ -409,7 +408,7 @@
 
     drawMetricGrid(ctx, w, h, info, view, screenOf, showGrid);
     drawLoopClosures(ctx, screenOf, showPlans);
-    drawReviewedObjects(ctx, screenOf);
+    if (!participantMode) drawReviewedObjects(ctx, screenOf);
     if (info) {
       drawRobots(ctx, robotsOnMap(), {
         info,
@@ -857,6 +856,7 @@
           </div>
         {/if}
 
+        {#if !participantMode}
         <ReplicaCatalogueSelector />
 
         <div class="my-2 border-t border-border"></div>
@@ -888,6 +888,7 @@
         </button>
         {#if resetError}
           <div class="mt-1 rounded-[--radius-control] bg-danger/8 px-1.5 py-1 text-danger">{resetError}</div>
+        {/if}
         {/if}
 
         {#if mapStore.status}
@@ -1050,7 +1051,7 @@
     </button>
   </div>
 
-  {#if review.selected || review.focused}
+  {#if !participantMode && (review.selected || review.focused)}
     {@const activeDetectionId = review.selected ?? review.focused}
     {@const activeObj = activeDetectionId
       ? (review.proposalOf(activeDetectionId) ?? review.entityOf(activeDetectionId))

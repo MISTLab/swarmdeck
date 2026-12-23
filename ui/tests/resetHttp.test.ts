@@ -67,6 +67,7 @@ test('connection refreshes reset availability every 30 seconds only while live a
     compilerOptions: { target: ts.ScriptTarget.ESNext }
   });
   const run = new Function('session', 'setInterval', 'clearInterval', 'resumeReset', `
+    const participantMode = false;
     let started = false, tickTimer = null, resetAvailabilityTimer = null;
     let retryTimer = null, ws = null, mock = null, retry = 0;
     const detectionCatalog = { load() {} };

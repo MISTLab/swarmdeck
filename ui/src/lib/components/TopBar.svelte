@@ -18,6 +18,7 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { mapStore } from '$lib/stores/mapstore.svelte';
   import { session } from '$lib/stores/session.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { cortexStore } from '$lib/stores/agent.svelte';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import { actions } from '$lib/api/connection';
@@ -213,7 +214,7 @@
     </button>
   </div>
 
-  {#if session.recording}
+  {#if !participantMode && session.recording}
     <Badge tone="danger">
       <Circle class="h-2 w-2 fill-current" /> REC
     </Badge>
@@ -222,6 +223,7 @@
   <div class="flex-1"></div>
 
   <div class="flex shrink-0 items-center gap-2">
+    {#if !participantMode}
     {#if session.name}
       <span class="hidden text-[11px] text-fg-dim sm:inline">{session.name}</span>
     {/if}
@@ -243,6 +245,7 @@
         </span>
       {/if}
     </Button>
+    {/if}
     <Button
       variant="ghost"
       size="sm"
@@ -256,6 +259,7 @@
         <Maximize2 class="h-4 w-4" />
       {/if}
     </Button>
+    {#if !participantMode}
     <Button
       variant="ghost"
       size="sm"
@@ -269,9 +273,11 @@
     <Button variant="ghost" size="sm" title="Settings" onclick={onsettings} class="px-2">
       <Settings2 class="h-4 w-4" />
     </Button>
+    {/if}
     <Button variant="outline" size="sm" onclick={() => fleet.selectAll()} class="hidden xl:inline-flex">
       {fleet.selected.length === fleet.count && fleet.count > 0 ? 'Deselect' : 'Select all'}
     </Button>
+    {#if !participantMode}
     {#if canReset}
       <Button
         variant={armed ? 'danger' : 'outline'}
@@ -288,5 +294,6 @@
     <Button variant="danger" size="sm" onclick={() => actions.stopAll()}>
       <Octagon class="h-3.5 w-3.5" /> Stop all
     </Button>
+    {/if}
   </div>
 </header>

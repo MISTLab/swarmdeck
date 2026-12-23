@@ -1,7 +1,7 @@
 <script lang="ts">
   import TrialBar from '$lib/components/TrialBar.svelte';
-  const pretest = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('ideas') === '1';
-  import { onMount } from 'svelte';
+  import { participantMode } from '$lib/stores/station';
+  import { untrack } from 'svelte';
   import TopBar from '$lib/components/TopBar.svelte';
   import FleetRail from '$lib/components/fleet/FleetRail.svelte';
   import MapView from '$lib/components/map2d/MapView.svelte';
@@ -19,6 +19,15 @@
   import { Brain, PanelLeftOpen } from 'lucide-svelte';
 
   let videoExpanded = $state(false);
+  let workspaceVisible = $state(!participantMode);
+  function trialRunning(running: boolean) {
+    if (workspaceVisible === running) return;
+    workspaceVisible = running;
+    if (!running) {
+      navigation.cancelGoalMode();
+      videoExpanded = false;
+    }
+  }
   let compactLayout = $state(false);
   let responsiveLayoutInitialised = false;
   let settingsOpen = $state(false);
@@ -52,8 +61,11 @@
     videoExpanded = false;
   }
 
-  onMount(() => {
-    startConnection();
+  // The participant proxy enables robot access only after successful pairing.
+  // Unmount controls, keyboard listeners and the socket between trials.
+  $effect(() => {
+    if (!workspaceVisible) return;
+    untrack(startConnection);
     return () => teardown();
   });
 
@@ -70,7 +82,7 @@
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (!participantMode && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         cortexStore.toggleCortex();
         return;
@@ -99,7 +111,8 @@
 </script>
 
 <div class="flex h-full flex-col overflow-hidden">
-  {#if pretest}<TrialBar />{/if}
+  {#if participantMode}<TrialBar onrunning={trialRunning} />{/if}
+  {#if workspaceVisible}
   <TopBar
     onsettings={() => (settingsOpen = true)}
     onswarmslam={() => (swarmSlamOpen = true)}
@@ -130,6 +143,7 @@
           <span>Fleet</span>
           <span class="panel-tab-count">{fleet.count}</span>
         </button>
+        {#if !participantMode}
         <div class="h-3.5 w-px bg-border/80"></div>
         <button
           class="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors hover:bg-cyan-950/60 text-cyan-300"
@@ -142,13 +156,14 @@
             <span class="h-1.5 w-1.5 rounded-full bg-cyan-300 animate-ping"></span>
           {/if}
         </button>
+        {/if}
       </div>
     {/if}
 
     <section class="map-workspace" aria-label="Fleet map workspace">
       <MapView />
       <AlertStack />
-      <DetectionReview />
+      {#if !participantMode}<DetectionReview />{/if}
     </section>
 
     <aside
@@ -162,8 +177,10 @@
       {/if}
     </aside>
   </main>
+  {/if}
 </div>
 
+{#if !participantMode}
 <SettingsModal open={settingsOpen} onclose={() => (settingsOpen = false)} />
 <SwarmGraphPanel open={swarmSlamOpen} onclose={() => (swarmSlamOpen = false)} />
 {#if replicaModule}
@@ -177,4 +194,5 @@
       </div>
     {/if}
   {/await}
+{/if}
 {/if}
