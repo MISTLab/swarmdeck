@@ -637,3 +637,167 @@ def test_simulated_camera_goals_need_the_planner_in_the_navigation_frame(sim_mod
 
     bridge.objective_planner = types.SimpleNamespace(frame="robot_0/map")
     assert "project_pixel" not in bridge.capabilities()
+
+
+def test_fleet_busy_retries_newest_frame_without_consuming_period(sim_module):
+    bridge = _camera_bridge(sim_module)
+    gate = bridge._fleet_inference_gate = sim_module.FairInferenceGate()
+    bridge._fleet_inference_deferrals = 0
+    bridge._detection_enabled = True
+    bridge._last_detection_at = 0.0
+    bridge._detection_period_s = 0.0
+    bridge._camera_dirty = True
+    bridge._camera_frame = types.SimpleNamespace(header=1)
+    bridge._image_to_bgr = lambda msg: msg.header
+    assert gate.try_acquire("robot_busy")
+    bridge.process_camera()
+    assert bridge.frames == []
+    assert bridge._camera_dirty
+    assert bridge._fleet_inference_deferrals == 1
+    assert bridge._last_detection_at == 0.0
+    bridge._camera_frame = types.SimpleNamespace(header=2)
+    gate.release("robot_busy")
+    bridge.process_camera()
+    assert bridge.frames == [2]
+    assert not bridge._camera_dirty
+    assert gate.try_acquire("robot_busy")
+    gate.release("robot_busy")
+
+
+def test_fleet_inference_gate_serves_waiters_fifo_without_starvation(sim_module):
+    gate = sim_module.FairInferenceGate(stale_after_s=10.0)
+    assert gate.try_acquire("robot_0", now=0.0)
+    assert not gate.try_acquire("robot_1", now=0.1)
+    assert not gate.try_acquire("robot_2", now=0.2)
+    assert not gate.try_acquire("robot_3", now=0.3)
+
+    served = []
+    gate.release("robot_0")
+    for robot_id, now in (("robot_1", 0.4), ("robot_2", 0.5), ("robot_3", 0.6)):
+        assert gate.try_acquire(robot_id, now=now)
+        served.append(robot_id)
+        gate.release(robot_id)
+    assert served == ["robot_1", "robot_2", "robot_3"]
+
+
+def test_fleet_inference_gate_is_fifo_under_thread_contention(sim_module):
+    import threading
+    import time
+
+    gate = sim_module.FairInferenceGate(stale_after_s=5.0)
+    assert gate.try_acquire("owner")
+    served = []
+    served_lock = threading.Lock()
+    threads = []
+
+    def wait_for_turn(robot_id, queued):
+        assert not gate.try_acquire(robot_id)
+        queued.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if gate.try_acquire(robot_id):
+                with served_lock:
+                    served.append(robot_id)
+                gate.release(robot_id)
+                return
+            time.sleep(0.001)
+        raise AssertionError(f"{robot_id} starved behind the inference gate")
+
+    for robot_id in ("robot_1", "robot_2", "robot_3"):
+        queued = threading.Event()
+        worker = threading.Thread(target=wait_for_turn, args=(robot_id, queued))
+        worker.start()
+        threads.append(worker)
+        assert queued.wait(1.0)
+
+    gate.release("owner")
+    for worker in threads:
+        worker.join(3.0)
+        assert not worker.is_alive()
+    assert served == ["robot_1", "robot_2", "robot_3"]
+
+
+def test_fleet_inference_gate_drops_inactive_waiter(sim_module):
+    gate = sim_module.FairInferenceGate(stale_after_s=1.0)
+    assert gate.try_acquire("robot_0", now=0.0)
+    assert not gate.try_acquire("robot_1", now=0.1)
+    assert not gate.try_acquire("robot_2", now=0.2)
+
+    # robot_1 disappeared; robot_2 remains active and refreshes its waiter.
+    assert not gate.try_acquire("robot_2", now=1.11)
+    gate.release("robot_0")
+    assert gate.try_acquire("robot_2", now=1.12)
+    gate.release("robot_2")
+
+
+def test_fleet_gate_released_on_camera_failure(sim_module):
+    bridge = _camera_bridge(sim_module)
+    bridge._fleet_inference_gate = sim_module.FairInferenceGate()
+    bridge._detection_enabled = True
+    bridge._last_detection_at = 0.0
+    bridge._detection_period_s = 0.0
+    bridge._camera_dirty = True
+    bridge._camera_frame = types.SimpleNamespace(header=1)
+    bridge._image_to_bgr = MagicMock(side_effect=ValueError("bad frame"))
+    bridge.process_camera()
+    assert bridge._fleet_inference_gate.try_acquire("robot_0")
+    bridge._fleet_inference_gate.release("robot_0")
+    bridge.node.get_logger().warn.assert_called_once()
+
+
+def test_fleet_gate_logs_deferrals_and_age_of_newest_frame(sim_module):
+    import time
+
+    bridge = _camera_bridge(sim_module)
+    gate = bridge._fleet_inference_gate = sim_module.FairInferenceGate()
+    bridge._fleet_inference_deferrals = 0
+    bridge._detection_enabled = True
+    bridge._last_detection_at = 0.0
+    bridge._detection_period_s = 0.0
+    bridge._camera_dirty = True
+    bridge._camera_frame = types.SimpleNamespace(header=1)
+    bridge._camera_received_monotonic = time.monotonic() - 0.25
+    bridge._image_to_bgr = lambda msg: msg.header
+    bridge._fleet_inference_last_report_at = time.monotonic() - 31.0
+    assert gate.try_acquire("robot_busy")
+    bridge.process_camera()
+    gate.release("robot_busy")
+    assert "deferrals=1" in bridge.node.get_logger().info.call_args.args[0]
+
+    bridge._camera_frame = types.SimpleNamespace(header=2)
+    bridge._camera_received_monotonic = time.monotonic()
+    bridge._fleet_inference_last_report_at = time.monotonic() - 31.0
+    bridge.process_camera()
+    report = bridge.node.get_logger().info.call_args.args[0]
+    assert "grants=1" in report
+    assert "max_frame_age_ms=" in report
+    assert bridge.frames == [2]
+
+
+def test_gate_releases_after_metrics_failure(sim_module):
+    bridge = _camera_bridge(sim_module)
+    gate = bridge._fleet_inference_gate = sim_module.FairInferenceGate()
+    bridge._detection_enabled = bridge._camera_dirty = True
+    bridge._camera_frame = object()
+    bridge._last_detection_at = bridge._detection_period_s = 0.0
+    bridge._report_fleet_inference_window = MagicMock(side_effect=RuntimeError("log"))
+    try:
+        bridge.process_camera()
+    except RuntimeError as exc:
+        assert str(exc) == "log"
+    else:
+        raise AssertionError("metrics failure not exercised")
+    assert gate.try_acquire("robot_1")
+    gate.release("robot_1")
+
+
+def test_retry_behind_disconnected_head_keeps_fifo_position(sim_module):
+    gate = sim_module.FairInferenceGate(stale_after_s=1)
+    assert gate.try_acquire("a", 0)
+    assert not gate.try_acquire("b", 0.1)
+    assert not gate.try_acquire("c", 0.2)
+    gate.release("a")
+    assert not gate.try_acquire("c", 0.9)
+    assert not gate.try_acquire("d", 1.3)
+    assert gate.try_acquire("c", 1.4)
+    gate.release("c")

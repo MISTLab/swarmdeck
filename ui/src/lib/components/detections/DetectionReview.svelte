@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { record } from '$lib/stores/ideas';
   import { flip } from 'svelte/animate';
   import { Check, GitMerge, EyeOff, RotateCcw, MapPin, Trash2 } from 'lucide-svelte';
   import { review } from '$lib/stores/review.svelte';
@@ -61,10 +62,18 @@
     return names.length ? names.join(', ') : 'Unknown robot';
   }
 
+  function noteReview(p: DetectionProposal, action: string, entity?: string) {
+    record('detection_review', {
+      action, proposal: p.id, label: p.class, confidence: p.best_score,
+      robots: [...p.robot_ids], x: p.position.x, y: p.position.y, entity
+    });
+  }
+
   function accept(p: DetectionProposal) {
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'accept');
     actions.acceptDetection(p.id);
   }
 
@@ -72,6 +81,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'ignore');
     actions.ignoreDetection(p.id);
   }
 
@@ -79,6 +89,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'merge', entityId);
     actions.mergeDetection(p.id, entityId);
   }
 
@@ -86,6 +97,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'forget');
     actions.forgetProposal(p.id);
   }
 
@@ -94,6 +106,7 @@
       review.select(null);
       review.focus(null);
     } else {
+      noteReview(p, 'open');
       review.select(p.id);
       const robotId = p.robot_ids[0];
       if (robotId) actions.focusRobot(robotId);

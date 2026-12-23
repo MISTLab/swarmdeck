@@ -1,4 +1,5 @@
 import { fleet } from './fleet.svelte';
+import { participantMode } from './station';
 
 export interface ImageAttachment {
   imageId: string;
@@ -76,6 +77,7 @@ class CortexStore {
   private abortController: AbortController | null = null;
 
   constructor() {
+    if (participantMode) return;
     this.initThreads();
     this.fetchSkills();
   }

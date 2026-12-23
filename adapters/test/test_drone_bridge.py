@@ -1154,28 +1154,35 @@ def test_a_landing_away_never_picks_a_site_by_a_fresh_peer(
 
 
 def test_a_peer_arriving_at_the_site_during_the_descent_stops_it_and_another_site_is_chosen(
-    drone_module, sim_module
+    drone_module, sim_module, monkeypatch
 ):
     """Review r0 #1 (return-persist): aerial platforms have no peer
     separation monitor, so the landing site is checked against fresh peers
     every tick of a non-emergency approach and descent."""
+    # Back-to-back wall-clock reads can coincide, yielding a zero descent step.
+    clock = fake_clock(monkeypatch, drone_module, start=time.monotonic())
     bridge = land_away_rig(drone_module, sim_module)
     landing_peers(bridge, 96.0, 5.0)  # stale: not there yet
+    clock[0] += 0.05
     bridge._flight_tick()
+    clock[0] += 0.05
     bridge._flight_tick()
     sup = bridge.supervisor
     assert sup.state == LANDING
     assert math.hypot(sup._landing_site[0] - 5.0, sup._landing_site[1]) <= 0.2
+    clock[0] += 0.05
     bridge._flight_tick()
     descending = bridge._publish_setpoint.call_args.args[0]
     assert descending.z < 1.3
     bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.0, "yaw": 0.0}
     landing_peers(bridge, 99.0, 5.0)  # the peer drives under the drone
+    clock[0] += 0.05
     bridge._flight_tick()
     assert sup.state == RETURNING
     held = bridge._publish_setpoint.call_args.args[0]
     assert held.z == pytest.approx(1.0)
     assert "landing_site_taken" in [a.code for a in sup.alerts()]
+    clock[0] += 0.05
     bridge._flight_tick()
     assert sup.state == LANDING
     x, y, _ground = sup._landing_site

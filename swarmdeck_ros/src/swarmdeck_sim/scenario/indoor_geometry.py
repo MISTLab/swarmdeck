@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import random
+from itertools import combinations
 from pathlib import Path
 
 WALL_H = 2.4
@@ -27,17 +28,19 @@ DIVIDERS_N = (-7.0, -1.0, 4.5)  # rooms above: 5.0, 6.0, 5.5, 7.5 m wide
 DIVIDERS_S = (-4.5, 2.0, 7.0)  # rooms below: 7.5, 6.5, 5.0, 5.0 m wide
 
 
-def _segments() -> list[tuple[float, float, float, float]]:
+def _segments(
+    width=24.0, depth=24.0, offsets=(0, 0, 0, 0)
+) -> list[tuple[float, float, float, float]]:
     """Axis-aligned wall rectangles (x0, y0, x1, y1)."""
     S: list[tuple[float, float, float, float]] = []
-    h, t = HALF, WALL_T
+    w, h, t = width / 2, depth / 2, WALL_T
 
     # Outer shell
     S += [
-        (-h, -h, h, -h + t),
-        (-h, h - t, h, h),
-        (-h, -h, -h + t, h),
-        (h - t, -h, h, h),
+        (-w, -h, w, -h + t),
+        (-w, h - t, w, h),
+        (-w, -h, -w + t, h),
+        (w - t, -h, w, h),
     ]
 
     def h_wall_with_doors(y: float, x0: float, x1: float, doors: list[float]) -> None:
@@ -54,9 +57,9 @@ def _segments() -> list[tuple[float, float, float, float]]:
             S.append((cursor, y, x1, y + t))
 
     # Corridor walls, with a door into every room
-    room_centres = [-9.0, -3.0, 3.0, 9.0]
-    h_wall_with_doors(CORR, -h, h, room_centres)
-    h_wall_with_doors(-CORR - t, -h, h, room_centres)
+    room_centres = [x + dx for x, dx in zip((-9, -3, 3, 9), offsets)]
+    h_wall_with_doors(CORR, -w, w, room_centres)
+    h_wall_with_doors(-CORR - t, -w, w, room_centres)
 
     # Room dividers above and below the corridor, at different x positions
     for x in DIVIDERS_N:
@@ -75,6 +78,131 @@ def _segments() -> list[tuple[float, float, float, float]]:
     S.append((9.0, -5.0, 9.0 + t, -1.8))  # SE subdivision
 
     return S
+
+
+# Balance two left and two right doorway shifts across the four bays.
+LAYOUTS = tuple(combinations(range(4), 2))
+
+
+PLAN_NAMES = ("Courtyard", "Clinic", "Switchbacks", "Four wings", "Spiral", "Warehouse")
+
+# Ordered spawns preserve the first four positions as fleet size increases.
+PLAN_STARTS = (
+    ((-9, 0), (0, 9), (9, 0), (0, -9), (-9, -9), (9, 9)),
+    ((0, -9), (0, 9), (-9, 0), (9, 0), (0, -3), (0, 3)),
+    ((-10, -9), (10, 9), (-10, 1), (10, -1), (-5, -9), (5, 9)),
+    ((-9, -9), (9, 9), (-9, 9), (9, -9), (0, -9), (0, 9)),
+    ((-10, -10), (10, 10), (-5, 5), (5, -5), (-10, 0), (10, 0)),
+    ((-10, 0), (10, 0), (0, 10), (0, -10), (-10, 10), (10, -10)),
+)
+
+
+def plan_walls(index, width, depth):
+    w, h = width / 2, depth / 2
+    result = [
+        (-w, -h, w, -h + WALL_T),
+        (-w, h - WALL_T, w, h),
+        (-w, -h, -w + WALL_T, h),
+        (w - WALL_T, -h, w, h),
+    ]
+
+    def horizontal(y, a, b):
+        result.append((a, y - WALL_T / 2, b, y + WALL_T / 2))
+
+    def vertical(x, a, b):
+        result.append((x - WALL_T / 2, a, x + WALL_T / 2, b))
+
+    if index == 1:
+        # Two opposite entrances into a central hall; uninterrupted outer loop.
+        for y in (-6, 6):
+            horizontal(y, -6, 6)
+        for x in (-6, 6):
+            vertical(x, -6, -1.6)
+            vertical(x, 1.6, 6)
+        horizontal(2.5, -6, -1)
+        horizontal(-2.5, 1, 6)
+        for sign in (-1, 1):
+            horizontal(sign * 6, -w, -9.3)
+            horizontal(-sign * 6, 9.3, w)
+    elif index == 2:
+        # Offset treatment rooms open onto a north-south spine.
+        for sign in (-1, 1):
+            x = sign * 2.1
+            cuts = [-8.8, -2.7, 2.8, 8.8] if sign < 0 else [-9.6, -3.7, 3.7, 9.6]
+            last = -h
+            for y in cuts:
+                vertical(x, last, y - 1.35)
+                last = y + 1.35
+            vertical(x, last, h)
+            for y in (-6, -1.2 if sign < 0 else 1.2, 6):
+                horizontal(y, min(x, sign * w), max(x, sign * w))
+    elif index == 3:
+        # Alternating end-around walls, with one central bypass.
+        horizontal(-7, -w, 7)
+        horizontal(-2.5, -7, w)
+        horizontal(2.5, -w, -1.7)
+        horizontal(2.5, 1.7, 7)
+        horizontal(7, -7, w)
+    elif index == 4:
+        # Four L-shaped suites around a central crossroads.
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                horizontal(2.4 * sy, *sorted((2.4 * sx, w * sx)))
+                vertical(2.4 * sx, *sorted((2.4 * sy, 5.3 * sy)))
+                vertical(2.4 * sx, *sorted((8.5 * sy, h * sy)))
+                vertical(6.4 * sx, *sorted((2.4 * sy, 7 * sy)))
+    elif index == 5:
+        # Continuous inward route with an offset shortcut.
+        horizontal(8, -8, 8)
+        vertical(-8, -8, 8)
+        horizontal(-8, -8, 8)
+        vertical(8, -8, 4)
+        horizontal(4, -4, 1)
+        horizontal(4, 4, 8)
+        vertical(-4, -4, 4)
+        horizontal(-4, -4, 4)
+        vertical(4, -4, 0)
+    else:
+        # Solid racks rather than rooms. Keep the cross-aisle open.
+        for n, x in enumerate((-7.5, -2.5, 2.5, 7.5)):
+            for sign in (-1, 1):
+                y0, y1 = sorted(
+                    (sign * (1.6 + (n % 2) * 1.1), sign * (8.6 - (n % 2) * 0.6))
+                )
+                result.append((x - 0.85, y0, x + 0.85, y1))
+    return result
+
+
+def walls(index, width, depth, version=5):
+    if index not in range(1, 7) or not (24 <= width <= 26 and 24 <= depth <= 26):
+        raise ValueError("layout 1..6 and dimensions 24..26 metres required")
+    if version == 5:
+        return plan_walls(index, width, depth)
+    shifts = tuple(0.35 if i in LAYOUTS[index - 1] else -0.35 for i in range(4))
+    if version == 3:
+        return _segments(width, depth, shifts)
+    if version != 4:
+        raise ValueError("Unsupported layout version")
+    # Keep the outer walls and eight corridor doors. Each wing has
+    # one through-passage, in a different pair of bays in each condition.
+    shell = _segments(width, depth, shifts)[:14]
+    north, south = ((0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1))[index - 1]
+    for sign, passage in ((1, north), (-1, south)):
+        xs = (-6.8, -0.6, 5.8) if sign > 0 else (-6.2, 0.4, 6.6)
+        for bay, x in enumerate(xs):
+            spans = [(CORR, depth / 2)]
+            if bay == passage:
+                spans = [(CORR, 3.15), (5.55, depth / 2)]
+            for start, stop in spans:
+                lo, hi = sorted((sign * start, sign * stop))
+                shell.append((x, lo, x + WALL_T, hi))
+        # Equal-length interior partitions, attached to different dividers.
+        for bay in (0, 2):
+            x = xs[bay]
+            y = sign * (6.1 if passage == bay else 8.6)
+            a, b = sorted((x, x + (2.4 if bay == 0 else -2.4)))
+            shell.append((a, y, b, y + WALL_T))
+    return shell
 
 
 LAYOUT = _segments()
@@ -228,6 +356,17 @@ FURNITURE: list[tuple[str, int, tuple]] = [
     ("plant", 1, (4.9, -10.5)),
     ("plant", 2, (10.6, 2.8)),
 ]
+
+
+def plan_furniture(scene):
+    if not scene["furnished"]:
+        return []
+    if scene.get("version", 3) < 5:
+        return FURNITURE
+    return [
+        (item["kind"], i, tuple(item["args"]))
+        for i, item in enumerate(scene["fixtures"])
+    ]
 
 
 def place_targets(seed: int, count: int) -> list[tuple[float, float, float]]:

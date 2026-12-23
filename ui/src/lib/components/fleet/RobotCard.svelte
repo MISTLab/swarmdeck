@@ -8,6 +8,7 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { actions } from '$lib/api/connection';
   import { session } from '$lib/stores/session.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import type { RobotState } from '$lib/types/protocol';
   import { explorationLabel, navigationFailureTooltip, robotExplorationControl } from './navigationStatus';
@@ -98,6 +99,7 @@
           {#if robot.capabilities.includes('flight')}<Plane class="mr-0.5 inline h-3 w-3" />{/if}
           {shortName}
         </span>
+        {#if !participantMode}
         <span
           class="inline-flex h-4.5 shrink-0 items-center gap-1 rounded-full bg-surface-3 px-1.5
                  text-[8.5px] font-semibold tabular text-fg-muted"
@@ -107,6 +109,7 @@
           <ScanSearch class="h-2.5 w-2.5" />
           {detectionCount}
         </span>
+        {/if}
         {#if robot.robot_type !== 'diffdrive'}
           <span class="truncate text-[9.5px] font-medium tracking-wide text-fg-dim">
             {robot.robot_type}
@@ -166,6 +169,7 @@
       {/if}
       {#if !robot.online}
         <Badge tone="danger">OFFLINE</Badge>
+        {#if !participantMode}
         <button
           class="inline-flex h-5 items-center gap-1 rounded-full bg-surface-3 px-2 text-[9px] font-semibold text-fg-dim transition-colors hover:bg-danger/15 hover:text-danger active:scale-95"
           title="Dismiss {shortName} from dashboard (reappears automatically when reconnected)"
@@ -177,8 +181,9 @@
           <X class="h-2.5 w-2.5" />
           Dismiss
         </button>
+        {/if}
       {/if}
-      {#if fleet.can(robot.robot_id, 'body')}
+      {#if !participantMode && fleet.can(robot.robot_id, 'body')}
         <button
           class="inline-flex h-5 items-center gap-1 rounded-full bg-surface-3 px-2 text-[9px] font-semibold text-fg-muted transition-colors hover:bg-surface-4 hover:text-fg active:scale-95"
           title="Open {shortName} body actions"
@@ -193,7 +198,7 @@
       {/if}
     </div>
   </div>
-  {#if robot.flight}
+  {#if !participantMode && robot.flight}
     <DroneFlightPanel {robot} />
   {/if}
 </Card>

@@ -14,6 +14,20 @@ def arguments(*values):
     return launch.parser().parse_args(list(values))
 
 
+def test_loopback_is_opt_in_and_incompatible_with_host_network(monkeypatch):
+    monkeypatch.setenv("SWARMDECK_HOST_NETWORK", "0")
+    monkeypatch.delenv("SWARMDECK_SIM_LOOPBACK", raising=False)
+    spec = launch.build_spec(arguments("--drift", "--no-build"), "test")
+    normal = launch.process_environment(spec)
+    monkeypatch.setenv("SWARMDECK_SIM_LOOPBACK", "1")
+    local = launch.process_environment(spec)
+    for key in launch.sim_slot.HOST_PORTS:
+        assert local[key] == "127.0.0.1:" + normal[key]
+    monkeypatch.setenv("SWARMDECK_HOST_NETWORK", "1")
+    with pytest.raises(ValueError, match="isolated network"):
+        launch.process_environment(spec)
+
+
 def test_default_stack_has_one_backend_and_all_products():
     spec = launch.build_spec(arguments("--drift", "--no-build"), "test")
     assert spec["version"] == 2
@@ -63,7 +77,10 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
         "peer1",
     ]
     overlay = Path(spec["compose_files"][-1])
-    assert str(config) in overlay.read_text()
+    overlay_text = overlay.read_text()
+    assert str(config) in overlay_text
+    assert "target: /tmp/swarmdeck-launch.yaml" in overlay_text
+    assert spec["container_config"] == "/tmp/swarmdeck-launch.yaml"
 
 
 def test_custom_scenario_rejects_more_than_six_peers(tmp_path):

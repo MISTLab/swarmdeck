@@ -35,6 +35,7 @@ import datetime as dt
 import json
 import math
 import os
+import shutil
 import re
 import statistics
 import subprocess
@@ -556,7 +557,14 @@ def browser_cpu(
         None,
     )
     if node is None:
-        return {"error": "node not found"}
+        executable = shutil.which("node")
+        if not executable:
+            return {"error": "node not found"}
+        node = Path(executable)
+    if not hasattr(os, "sysconf"):
+        return {
+            "error": "browser CPU profiling requires POSIX clock ticks and Linux /proc"
+        }
     env = {
         **os.environ,
         "PW_MODULES": str(pw_modules),

@@ -26,7 +26,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    # Allow isolated verification runs to use candidate-specific tags without
+    # retagging images consumed by another Compose project on the same daemon.
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     command:
       - python
       - -m
@@ -74,7 +76,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.agent
-    image: swarmdeck-agent:local
+    image: "${SWARMDECK_AGENT_IMAGE:-swarmdeck-agent:local}"
     ports:
       - "8085:8085"
     environment:
@@ -159,7 +161,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.ui
-    image: swarmdeck-ui:local
+    image: "${SWARMDECK_UI_IMAGE:-swarmdeck-ui:local}"
     depends_on:
       server:
         condition: service_healthy
@@ -203,7 +205,7 @@ services:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
         ARGOS_REF: "${ARGOS_REF:-2e39a386}"
-    image: swarmdeck-argos:local
+    image: "${SWARMDECK_ARGOS_IMAGE:-swarmdeck-argos:local}"
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other
       # containers and it dials them, but the entrypoint does the real waiting:
@@ -246,7 +248,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.sim
-    image: swarmdeck-sim:local
+    image: "${SWARMDECK_SIM_IMAGE:-swarmdeck-sim:local}"
     # Peers/MGG join both this network and this private /dev/shm (see deploy/dds).
     ipc: shareable
     depends_on:
@@ -273,6 +275,8 @@ services:
       SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
       SWARMDECK_CAMERA_HZ: "${SWARMDECK_CAMERA_HZ:-4}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
+      SWARMDECK_SIM_PLANNER_CLOUD: "${SWARMDECK_SIM_PLANNER_CLOUD:-0}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"
       SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
@@ -304,6 +308,8 @@ services:
       ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
       # Empty (the default) runs the adapters without a detector.
       SWARMDECK_DETECTOR_URL: "${SWARMDECK_DETECTOR_URL:-}"
+      # CPU-only four-robot simulation needs a longer deadline than hardware.
+      SWARMDECK_DETECTOR_TIMEOUT_S: "${SWARMDECK_DETECTOR_TIMEOUT_S:-4.0}"
       SWARMDECK_DETECTION_PERIOD_S: "${SWARMDECK_DETECTION_PERIOD_S:-1.0}"
       VIDEO_BITRATE_KBPS: "${VIDEO_BITRATE_KBPS:-500}"
       VIDEO_FPS: "${VIDEO_FPS:-5}"
@@ -334,7 +340,7 @@ services:
     build:
       context: ./../docker/fast_livo2
       dockerfile: Dockerfile
-    image: swarmdeck-fast-livo2:local
+    image: "${SWARMDECK_FAST_LIVO2_IMAGE:-swarmdeck-fast-livo2:local}"
     environment:
       IMG_EN: "${IMG_EN:-0}"
       RUNTIME_DIR: /run/swarmdeck
@@ -361,7 +367,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.duck-detector
       args:
         ULTRALYTICS_IMAGE: "${ULTRALYTICS_IMAGE:-ultralytics/ultralytics:8.4.14-cpu}"
-    image: swarmdeck-duck-detector:cpu
+    image: "${SWARMDECK_DUCK_DETECTOR_IMAGE:-swarmdeck-duck-detector:cpu}"
     # Bounded, because nothing in torch bounds it. Measured unrestricted on a
     # 20-core host: 727% CPU for a best-effort perception sidecar, which
     # starved the estimator and the simulator sharing the machine and dropped
@@ -386,7 +392,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     depends_on:
       server:
         condition: service_healthy
@@ -422,6 +428,8 @@ services:
       # Inter-robot transforms for roadmap sharing: cslam or ground_truth
       # (`sim-up --robot-poses`, deploy/mgg/robot_poses.py).
       SWARMDECK_ROBOT_POSES: "${SWARMDECK_ROBOT_POSES:-cslam}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
+      SWARMDECK_SIM_PLANNER_CLOUD: "${SWARMDECK_SIM_PLANNER_CLOUD:-0}"
       # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
       SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
       SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"
@@ -448,7 +456,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.drone
-    image: swarmdeck-drone:local
+    image: "${SWARMDECK_DRONE_IMAGE:-swarmdeck-drone:local}"
     network_mode: service:sim
     ipc: service:sim
     # A runaway EGO stops at this cgroup bound, killed by the container's
@@ -486,7 +494,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.cslam
-    image: swarmdeck-cslam:planning
+    image: "${SWARMDECK_CSLAM_IMAGE:-swarmdeck-cslam:planning}"
     network_mode: service:sim
     ipc: service:sim
     environment: &peer-env
@@ -561,7 +569,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.mapping
-    image: swarmdeck-mapping:mola-native
+    image: "${SWARMDECK_MAPPING_IMAGE:-swarmdeck-mapping:mola-native}"
     environment:
       SWARMDECK_MAPS_ROOT: /maps
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"

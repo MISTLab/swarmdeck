@@ -1756,6 +1756,34 @@ def test_aerial_planner_runs_no_local_planner(launch_module):
     assert _executables(nodes, "mgg_local_planner_node") == []
 
 
+def test_sim_planner_depth_is_opt_in_and_preserves_explicit_topics(
+    launch_module, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("SWARMDECK_MAPS_ROOT", str(tmp_path))
+    monkeypatch.setenv("SWARMDECK_SIM_PLANNER_DEPTH", "1")
+    monkeypatch.setenv("SWARMDECK_SIM_PLANNER_CLOUD", "1")
+    for sim_time, topic, expected in (
+        (True, None, "/robot_0/camera/planner_depth"),
+        (True, "/explicit", "/explicit"),
+        (False, None, "/robot_0/camera/depth_image"),
+    ):
+        nodes = launch_module.robot_nodes(
+            "robot_0",
+            "robot_0/odom",
+            "/robot_0/odom",
+            "/robot_0/tf",
+            "/robot_0/tf_static",
+            "params.yaml",
+            sim_time,
+            depth_topic=topic,
+        )
+        (local,) = _executables(nodes, "mgg_local_planner_node")
+        assert dict(local.remappings)["depth_image"] == expected
+        assert dict(local.remappings)["pointcloud"] == (
+            "/robot_0/scan/planner_points" if sim_time else "/robot_0/scan/points"
+        )
+
+
 def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     nodes = launch_module.robot_nodes(
         "robot_0",

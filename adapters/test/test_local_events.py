@@ -177,11 +177,11 @@ class BlockedLogHandler(logging.Handler):
 
     def __init__(self):
         super().__init__(logging.WARNING)
-        self.entered, self.release = threading.Event(), threading.Event()
+        self.entered, self.unblock = threading.Event(), threading.Event()
 
     def emit(self, record):
         self.entered.set()
-        self.release.wait(5)
+        self.unblock.wait(5)
 
 
 def within(seconds, action):
@@ -229,11 +229,11 @@ def test_full_queue_never_blocks_executor_and_reports_loss(local_rig, monkeypatc
             assert not executor.active and executor.session_id is None
             assert writer.dropped == 2 and writer.failed == 0
             assert not blocked_log.entered.is_set()  # Submitters never log.
-            blocked_log.release.set()
+            blocked_log.unblock.set()
             release.set()
             assert writer.flush()
     finally:
-        blocked_log.release.set()
+        blocked_log.unblock.set()
         release.set()
         logger.removeHandler(blocked_log)
     kinds = [(e["kind"], e["payload"].get("telemetry_dropped")) for e in events]

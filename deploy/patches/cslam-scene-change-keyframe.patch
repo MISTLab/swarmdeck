@@ -69,7 +69,7 @@
 +        if previous is None or fraction <= 0.0 or range_m <= 0.0:
 +            return False
 +        both = np.isfinite(previous) & np.isfinite(current)
-+        moved = both & (np.abs(previous - current) > range_m)
++        moved = np.abs(np.subtract(previous, current, where=both, out=np.zeros_like(current))) > range_m
 +        appeared = np.isfinite(previous) != np.isfinite(current)
 +        return float(np.count_nonzero(moved | appeared)) >= fraction * len(current)
 +

@@ -28,10 +28,15 @@ def test_peer_coordinators_share_fleet_subscriptions_and_authority_reader(monkey
     assert set(subscriptions) == {
         "/swarmdeck/intentions",
         "/swarmdeck/exploration_reports",
+        "/swarmdeck/peer_poses",
         *(f"/r{i}/map_authority" for i in range(4)),
         *(f"/r{i}/mgg/home_connectivity" for i in range(4)),
     }
-    for topic in ("/swarmdeck/intentions", "/swarmdeck/exploration_reports"):
+    for topic in (
+        "/swarmdeck/intentions",
+        "/swarmdeck/exploration_reports",
+        "/swarmdeck/peer_poses",
+    ):
         assert (
             sum(
                 call.args[1] == topic

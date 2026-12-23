@@ -72,7 +72,9 @@ def test_central_mapping_worker_is_mission_pinned_and_bounded():
     # The fleet worker builds every robot's product; peers are built
     # concurrently, one native runtime each.
     assert env["SWARMDECK_MOLA_PARALLEL_PEERS"] == "${SWARMDECK_MOLA_PARALLEL_PEERS:-4}"
-    assert service["image"] == "swarmdeck-mapping:mola-native"
+    assert (
+        service["image"] == "${SWARMDECK_MAPPING_IMAGE:-swarmdeck-mapping:mola-native}"
+    )
     assert service["command"] == [
         "swarmdeck-mola-worker",
         "--maps-root",

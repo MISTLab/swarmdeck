@@ -105,7 +105,9 @@ def rig(monkeypatch):
     return node, robot
 
 
-def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
+def packet(
+    sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None, has_depth=True
+):
     pose = (1.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0) + (0.0,) * 6
     odom_pose = pose if odom_pose is None else odom_pose
     points = np.zeros(hits, dtype=bridge.LIDAR_DTYPE)
@@ -121,8 +123,9 @@ def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
         + struct.pack("<BIIIfI", 1, sensor_tick, 1, 1, max_range, hits)
         + points.tobytes()
         + struct.pack("<BIIIf", 1, sensor_tick, 1, 1, 60.0)
-        + b"\xff\x00\x00\x01"
-        + struct.pack("<f", 2.0)
+        + b"\xff\x00\x00"
+        + bytes((int(has_depth),))
+        + (struct.pack("<f", 2.0) if has_depth else b"")
         + b"\x00"  # No flight system.
     )
 
@@ -148,6 +151,78 @@ def test_capture_timestamps_and_empty_scan(rig):
         x == float("inf") for x in robot.pub_prox.publish.call_args.args[0].ranges
     )
     robot.pub_points.publish.assert_not_called()
+
+
+def test_planner_depth_waits_for_prior_odometry_and_retains_stamp(rig):
+    node, robot = rig
+    robot.planner_depth = {}
+    robot.pub_planner_depth = Mock()
+    robot.pub_planner_depth.get_subscription_count.return_value = 1
+    read(node, Socket(packet(90, valid=False)))
+    depth = robot.pub_depth.publish.call_args.args[0]
+    robot.pub_image.publish.assert_called_once()
+    robot.pub_planner_depth.publish.assert_not_called()
+    read(node, Socket(packet(100, has_depth=False)), 110)
+    robot.pub_planner_depth.publish.assert_not_called()
+    read(node, Socket(packet(110, has_depth=False)), 120)
+    robot.pub_planner_depth.publish.assert_called_once_with(depth)
+    assert depth.header.stamp.nanosec == 900000000
+    assert not robot.planner_depth
+
+
+def test_planner_depth_bounds_backlog_and_discards_stale_frames(rig):
+    node, robot = rig
+    robot.planner_depth = {}
+    robot.pub_planner_depth = Mock()
+    robot.pub_planner_depth.get_subscription_count.return_value = 1
+    robot.pub_depth.get_subscription_count.return_value = 0
+    for tick in range(80, 90):
+        read(node, Socket(packet(tick, valid=False)), tick)
+    assert list(robot.planner_depth) == [86, 87, 88, 89]
+    robot.pub_depth.publish.assert_not_called()
+    robot.last_odom_tick = 89
+    node._flush_planner_inputs(robot, 150, 100)
+    assert not robot.planner_depth
+    robot.pub_planner_depth.publish.assert_not_called()
+
+
+def test_planner_cloud_never_delays_estimator_or_relabels_scans(rig):
+    node, robot = rig
+    robot.planner_points = {}
+    robot.pub_planner_points = Mock()
+    robot.pub_planner_points.get_subscription_count.return_value = 1
+    read(node, Socket(packet(90, hits=1)))
+    cloud = robot.pub_points.publish.call_args.args[0]
+    robot.pub_planner_points.publish.assert_not_called()
+    read(node, Socket(packet(90, hits=1)), 110)
+    robot.pub_planner_points.publish.assert_called_once_with(cloud)
+    assert cloud.header.stamp.nanosec == 900000000
+    assert not robot.planner_points
+
+
+def test_camera_diagnostic_distinguishes_payload_from_ros_subscription(rig):
+    node, robot = rig
+    robot.id = "robot_0"
+    robot.camera_diag_last_at = -1e10
+    assert read(node, Socket(packet())) == "r"
+    report = node.get_logger().info.call_args.args[0]
+    assert "frames=1" in report
+    assert "depth_payloads=1" in report
+    assert "depth_subscribers=1" in report
+    assert "depth_published=1" in report
+    robot.pub_depth.publish.assert_called_once()
+
+
+def test_camera_diagnostic_reports_missing_sensor_payload(rig):
+    node, robot = rig
+    robot.id = "robot_1"
+    robot.camera_diag_last_at = -1e10
+    assert read(node, Socket(packet(has_depth=False))) == "r"
+    report = node.get_logger().info.call_args.args[0]
+    assert "depth_payloads=0" in report
+    assert "depth_subscribers=1" in report
+    assert "depth_published=0" in report
+    robot.pub_depth.publish.assert_not_called()
 
 
 def test_duplicate_rgbd_is_drained_before_next_robot(rig):
@@ -383,6 +458,7 @@ def test_tick_stamp_remains_normalized_at_uint32_limit(rig):
 
 def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     node, robot = rig
+    robot.planner_depth = {500: object()}
     robot.last_scan_tick = robot.last_camera_tick = robot.last_odom_tick = 500
     node.robots = {"r": robot}
     node.running = True
@@ -420,6 +496,7 @@ def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     )
     with pytest.raises(EOFError):
         node._handle(sock)
+    assert not robot.planner_depth
     for name in ("odom", "image", "scan"):
         assert getattr(robot, "pub_" + name).publish.call_count == 2
 

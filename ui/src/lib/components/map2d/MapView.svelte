@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { CanvasViewport, type CanvasView } from './canvasViewport';
+  import { goalPolicy, participantMode, trialPerimeter } from '$lib/stores/station';
+  import { record } from '$lib/stores/ideas';
   import {
     loadNorthRotation,
     rotation2DFromYaw3D,
@@ -81,28 +83,32 @@
     getYaw?: () => number | null;
     setYaw?: (yaw: number) => void;
   } | null>(null);
-  let northRotation = $state(
-    loadNorthRotation(typeof localStorage !== 'undefined' ? localStorage : null)
+  const initialNorthRotation = loadNorthRotation(
+    typeof localStorage !== 'undefined' ? localStorage : null
   );
+  const initialYaw3D =
+    Math.abs(initialNorthRotation) > 0.01
+      ? yaw3DFromRotation2D(initialNorthRotation)
+      : undefined;
+  let northRotation = $state(initialNorthRotation);
   let pendingYaw3D = $state<number | undefined>(
-    Math.abs(northRotation) > 0.01 ? yaw3DFromRotation2D(northRotation) : undefined
+    initialYaw3D
   );
-  let yaw3D = $state<number>(pendingYaw3D ?? -0.75);
+  let yaw3D = $state<number>(initialYaw3D ?? -0.75);
   const view = $state<CanvasView>({
     scale: 0.55,
     tx: 0,
     ty: 0,
-    rotation: northRotation,
+    rotation: initialNorthRotation,
     initialised: false
   });
   let follow = $state(true);
   let cursorWorld = $state<{ x: number; y: number } | null>(null);
   let layersOpen = $state(false);
-  // Open the tactical map directly; both dimensions retain the same source.
-  // Preserve the explicit 2D URL override for lightweight saved views.
-  let show3D = $state(
-    typeof location === 'undefined' || new URLSearchParams(location.search).get('view') !== '2d'
-  );
+  // Begin participant trials with the lightweight lidar raster so the initial
+  // reconstruction download does not compete with the selected camera.
+  const initialView = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('view');
+  let show3D = $state(participantMode ? initialView === '3d' : initialView !== '2d');
   function setShow3D(next: boolean) {
     if (next === show3D) return;
     if (!next) {
@@ -254,6 +260,17 @@
   function fitMap() {
     const info = mapStore.info;
     if (!info || !host) return;
+    const bounds = perimeter();
+    if (bounds) {
+      const a = bounds[0], b = bounds[2];
+      const diagonal = Math.hypot(a.gx - b.gx, a.gy - b.gy);
+      if (diagonal > 0) {
+        view.scale = Math.max(0.12, Math.min(6, (Math.min(host.clientWidth, host.clientHeight) - 48) / diagonal));
+        viewport.centreAt((a.gx+b.gx)/2, (a.gy+b.gy)/2, host.clientWidth, host.clientHeight);
+        follow = false;
+        return;
+      }
+    }
     viewport.fit(host.clientWidth, host.clientHeight, info);
     if (view.rotation) {
       viewport.centreAt(info.width / 2, info.height / 2, host.clientWidth, host.clientHeight);
@@ -353,6 +370,17 @@
   }
 
   // Canvas layers live in mapLayers.ts; this component owns only viewport state.
+  function perimeter() {
+    const info = mapStore.info;
+    if (!participantMode || !info?.transforms) return;
+    for (const id of Object.keys(info.transforms).sort()) {
+      const mapping = fleet.get(id)?.live_mapping;
+      if (!mapping) continue;
+      const points = trialPerimeter(mapping.mission_id, id, mapping.robot_map_epoch, info.transforms[id]);
+      if (points) return points.map(({x,y}) => mapStore.worldToGrid(x,y)!);
+    }
+  }
+
   function draw() {
     if(show3D || document.hidden) return;
     if (!canvas || !host) return;
@@ -378,7 +406,7 @@
       // A local map belongs to one robot. Centre it on that robot when the
       // async map load completes, even if the operator had panned the prior
       // robot's map.
-      if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
+      if (!perimeter() && mapStore.viewMode === 'local' && mapStore.viewRobot) {
         centreOnFleet();
       }
     }
@@ -402,8 +430,24 @@
     }
 
     drawMetricGrid(ctx, w, h, info, view, screenOf, showGrid);
+    const boundary = perimeter();
+    if (boundary) {
+      ctx.save();
+      ctx.beginPath();
+      boundary.forEach(({gx,gy}, i) => {
+        const {sx, sy} = screenOf(gx, gy);
+        if (i === 0) ctx.moveTo(sx,sy);
+        else ctx.lineTo(sx,sy);
+      });
+      ctx.closePath();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#256489';
+      ctx.setLineDash([7, 4]);
+      ctx.stroke();
+      ctx.restore();
+    }
     drawLoopClosures(ctx, screenOf, showPlans);
-    drawReviewedObjects(ctx, screenOf);
+    if (!participantMode) drawReviewedObjects(ctx, screenOf);
     if (info) {
       drawRobots(ctx, robotsOnMap(), {
         info,
@@ -594,7 +638,13 @@
       const component = scope === robotOptimizedScope(id) ? fleet.get(id)?.live_mapping?.component_id : scope;
       if (!component) return Promise.reject(new Error(`${id} has no live map yet`));
       // A 2D click has no surface height: a drone flies level to it.
-      return postGlobalRasterGoal(id, component, world, fetch, navigation.exploreIfUnknown, exploreHere);
+      const policy = goalPolicy(id);
+      if (policy.blocked || (policy.knownOnly && exploreHere)) {
+        record('goal_blocked_2d', { id, component, x: world.x, y: world.y });
+        return Promise.reject(new Error('2D goal unavailable in this pretest'));
+      }
+      record('goal_request_2d', { id, component, x: world.x, y: world.y });
+      return postGlobalRasterGoal(id, component, world, fetch, !policy.knownOnly && navigation.exploreIfUnknown, exploreHere);
     },
     goalRefused: (id, reason) =>
       session.addAlert({
@@ -845,6 +895,7 @@
           </div>
         {/if}
 
+        {#if !participantMode}
         <ReplicaCatalogueSelector />
 
         <div class="my-2 border-t border-border"></div>
@@ -876,6 +927,7 @@
         </button>
         {#if resetError}
           <div class="mt-1 rounded-[--radius-control] bg-danger/8 px-1.5 py-1 text-danger">{resetError}</div>
+        {/if}
         {/if}
 
         {#if mapStore.status}
@@ -1038,7 +1090,7 @@
     </button>
   </div>
 
-  {#if review.selected || review.focused}
+  {#if !participantMode && (review.selected || review.focused)}
     {@const activeDetectionId = review.selected ?? review.focused}
     {@const activeObj = activeDetectionId
       ? (review.proposalOf(activeDetectionId) ?? review.entityOf(activeDetectionId))

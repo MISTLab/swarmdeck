@@ -1,0 +1,140 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:">
+<title>SwarmDeck | Trial review</title>
+<style>
+body{margin:3vw auto;max-width:1060px;background:#101925;color:#e6eff9;font:16px/1.5 system-ui;padding:16px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:24px}label{display:block;color:#9ee3d3}input,button{padding:8px;border-radius:6px;background:#233851;color:white;border:1px solid #546d86;max-width:100%;box-sizing:border-box}video{width:100%;max-height:420px}button{cursor:pointer}#events{max-height:440px;overflow:auto}#events button{width:100%;text-align:left;margin-bottom:3px}button.selected{background:#85e1cb;color:#102435}pre{white-space:pre-wrap;overflow-wrap:anywhere}#status{color:#ffcd83}@media(max-width:700px){section{grid-template-columns:1fr}}
+</style>
+<h1>Trial review</h1>
+<p>Open a recording JSON and, optionally, the matching WebM. Files stay on this device.</p>
+<section><label>Session log<br><input type="file" accept=".json" id="log"></label>
+<label>Screen video<br><input type="file" accept=".webm" id="movie" disabled></label></section>
+<p id="status" role="status"></p>
+<section><div><video id="video" controls hidden></video>
+<p id="summary"></p><p id="alignment"></p>
+<div id="trajectory" hidden>
+  <canvas id="scene" width="650" height="650" style="width:100%" aria-label="Recorded robot positions and package encounters"></canvas>
+  <label>Recorded event <output id="elapsed"></output>
+    <input id="scrub" style="width:100%" type="range" min="0" step="1" value="0">
+  </label>
+  <p id="balance"></p>
+  <small>World positions sampled about once a second. Gold marks a package, grey a decoy and a ring marks collection. The dashed rectangle is the selected exit.</small>
+</div>
+<pre id="details"></pre></div><div id="events"></div></section>
+<script>
+const el=id=>document.getElementById(id),video=el('video');
+let session, anchor, selected, url;
+async function verify(raw){
+ const {body,sha256}=JSON.parse(raw);
+ const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body));
+ if(Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('')!==sha256)throw Error('Checksum mismatch');
+ const trial=JSON.parse(body),events=trial.events;
+ if(typeof trial.id!=='string'||!trial.id||typeof trial.participant!=='string'||
+    !/^[A-Za-z0-9_-]{1,48}$/.test(trial.participant))throw Error('Invalid session identity');
+ if(!Array.isArray(events)||events[0]?.kind!=='start'||(trial.snapshot!==true&&events.at(-1)?.kind!=='stop'))throw Error('Incomplete trial');
+ let previous=0,seq=0;
+ events.forEach((e,i)=>{
+  if(e.seq!==i||!Number.isFinite(e.ms)||e.ms<previous||(i&&e.kind==='start')||(i<events.length-1&&e.kind==='stop'))throw Error('Invalid event order');
+  if(!Number.isSafeInteger(e.utc)||typeof e.kind!=='string'||!e.kind)throw Error('Invalid event metadata');
+  if(e.data?.seq!==undefined&&(e.data.seq!==seq++||e.data.kind!==e.kind||
+     !Number.isSafeInteger(e.data.utc)||!Number.isFinite(e.data.ms)||e.data.ms<0))throw Error('Missing or inconsistent client event');
+  previous=e.ms
+ });
+ return trial
+}
+function closeVideo(){
+ video.pause();video.removeAttribute('src');video.load();video.hidden=true;
+ if(url)URL.revokeObjectURL(url);
+ url=null;el('movie').value=''
+}
+function drawScene(i){
+ if(el('trajectory').hidden)return;
+ el('scrub').value=i;
+ el('elapsed').textContent=(session.events[i].ms/1000).toFixed(2)+' s';
+ const ctx=el('scene').getContext('2d'),x=a=>325+a*23,y=b=>325-b*23;
+ ctx.fillStyle='#0a121d';ctx.fillRect(0,0,650,650);
+ ctx.fillStyle='#889aaa';
+ for(const [a,b,c,d] of session.geometry.walls)ctx.fillRect(x(a),y(d),(c-a)*23,(d-b)*23);
+ function point(a,b,r,color,label='',collected=false){
+   ctx.beginPath();ctx.arc(x(a),y(b),r,0,Math.PI*2);
+   ctx.fillStyle=color;ctx.fill();
+   if(collected){ctx.strokeStyle='#fff';ctx.lineWidth=3;ctx.stroke()}
+   ctx.fillStyle='#0a121d';ctx.font='bold 14px system-ui';ctx.textAlign='center';ctx.fillText(label,x(a),y(b)+5)
+ }
+ for(const [a,b,r] of session.geometry.furniture)point(a,b,r*23,'#3b516a');
+ const zone=session.mission?.exit_zone;
+ if(zone){
+   ctx.save();ctx.setLineDash([7,5]);ctx.strokeStyle='#62dec1';ctx.lineWidth=3;
+   ctx.strokeRect(x(zone[0]),y(zone[3]),23*(zone[2]-zone[0]),23*(zone[3]-zone[1]));ctx.restore()
+ }
+ const seen=new Set(),robots=new Map();
+ let gain=0;
+ for(let j=0;j<=i;j++){
+   const {kind,data}=session.events[j];
+   if(kind==='package_found'||kind==='decoy'){seen.add(data.index);gain+=data.value_cents}
+   if(kind!=='world_poses')continue;
+   for(const [name,pos] of Object.entries(data.poses)){
+     const last=robots.get(name);
+     if(last&&j>i-100){
+       ctx.lineWidth=2;ctx.strokeStyle='#56c5e0';ctx.beginPath();ctx.moveTo(x(last[0]),y(last[1]));ctx.lineTo(x(pos[0]),y(pos[1]));ctx.stroke()
+     }
+     robots.set(name,pos)
+   }
+ }
+ session.layout.objects.forEach(({x:a,y:b},k)=>point(a,b,12,session.mission?.packages[k]?.decoy?'#9db0c1':'#ffc164',String(k+1),seen.has(k)));
+ for(const [name,[a,b]] of robots)point(a,b,15,'#6dddff',name.replace('robot_','R'));
+ const final=session.events[i].kind==='stop'?session.mission_result:null;
+ el('balance').textContent=(robots.size?'Robots observed '+robots.size:'Waiting for the first recorded positions')+
+   (session.mission?' · Gain $'+(gain/100).toFixed(2):'')+
+   (final?(final.net_cents==null?' · Net unverified':' · Loss $'+(final.loss_cents/100).toFixed(2)+' · Net $'+(final.net_cents/100).toFixed(2)):'')
+}
+el('scrub').oninput=()=>show(el('scrub').valueAsNumber,true);
+function show(i,seek){
+ const e=session.events[i],button=el('events').children[i];
+ if(selected)selected.classList.remove('selected');
+ selected=button;button.classList.add('selected');
+ el('details').textContent=JSON.stringify(e,null,2);
+ drawScene(i);
+ if(seek&&url&&anchor!==undefined)video.currentTime=Math.max(0,(e.ms-anchor)/1000)
+}
+el('log').onchange=async()=>{
+ el('trajectory').hidden=true;
+ const file=el('log').files[0];closeVideo();session=null;el('movie').disabled=true;
+ for(const k of ['summary','events','details','alignment','status'])el(k).replaceChildren();
+ if(!file)return;
+ try{
+  const trial=await verify(await file.text());
+  if(file!==el('log').files[0])return;
+  session=trial;
+  const events=session.events;
+  anchor=events.find(e=>e.kind==='capture_start')?.ms;
+  el('status').textContent=(session.snapshot?'Journal snapshot only. Trailing bytes discarded: '+session.discardedBytes+' | ':'Checksum and sequence verified | ')+session.id;
+  el('summary').textContent='Participant '+session.participant+' | '+events.filter(e=>e.kind==='robot_switch').length+' switches | '+events.filter(e=>e.kind==='goal_request_2d').length+' 2D requests';
+  if(session.snapshot)el('summary').prepend('Recovered snapshot only — completion unverified. ');
+  el('alignment').textContent=anchor===undefined?'No capture marker. Video seeking is disabled.':'Video alignment uses receipt of the capture marker and is approximate.';
+  if(events.some(e=>['capture_error','capture_interrupted'].includes(e.kind)))el('alignment').textContent+=' Screen capture was incomplete.';
+  events.forEach((e,i)=>{
+   const b=document.createElement('button');
+   b.textContent=(e.ms/1000).toFixed(2)+' s | '+e.kind+(e.kind==='marker'?' | '+e.data:'');
+   b.onclick=()=>show(i,true);el('events').append(b)
+  });
+  el('scrub').max=events.length-1;
+  el('trajectory').hidden=!(trial.geometry?.walls&&trial.layout?.objects&&events.some(e=>e.kind==='world_poses'));
+  el('movie').disabled=false;show(0,false)
+ }catch(err){el('status').textContent='Cannot review log. '+err.message}
+};
+el('movie').onchange=()=>{
+ const file=el('movie').files[0];closeVideo();
+ if(!file||!session)return;
+ if(file.name!==session.id+'.webm'){el('status').textContent='Video name does not match the session ID.';return}
+ url=URL.createObjectURL(file);video.src=url;video.hidden=false;
+ el('status').textContent='Matched by file name only | '+session.id
+};
+video.ontimeupdate=()=>{
+ if(!session||!url||anchor===undefined)return;
+ const ms=anchor+video.currentTime*1000;
+ const i=session.events.findLastIndex(e=>e.ms<=ms);
+ if(i>=0&&el('events').children[i]!==selected)show(i,false)
+};
+</script></html>
