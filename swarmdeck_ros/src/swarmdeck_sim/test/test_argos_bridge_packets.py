@@ -153,6 +153,39 @@ def test_capture_timestamps_and_empty_scan(rig):
     robot.pub_points.publish.assert_not_called()
 
 
+def test_planner_depth_waits_for_prior_odometry_and_retains_stamp(rig):
+    node, robot = rig
+    robot.planner_depth = {}
+    robot.pub_planner_depth = Mock()
+    robot.pub_planner_depth.get_subscription_count.return_value = 1
+    read(node, Socket(packet(90, valid=False)))
+    depth = robot.pub_depth.publish.call_args.args[0]
+    robot.pub_image.publish.assert_called_once()
+    robot.pub_planner_depth.publish.assert_not_called()
+    read(node, Socket(packet(100, has_depth=False)), 110)
+    robot.pub_planner_depth.publish.assert_not_called()
+    read(node, Socket(packet(110, has_depth=False)), 120)
+    robot.pub_planner_depth.publish.assert_called_once_with(depth)
+    assert depth.header.stamp.nanosec == 900000000
+    assert not robot.planner_depth
+
+
+def test_planner_depth_bounds_backlog_and_discards_stale_frames(rig):
+    node, robot = rig
+    robot.planner_depth = {}
+    robot.pub_planner_depth = Mock()
+    robot.pub_planner_depth.get_subscription_count.return_value = 1
+    robot.pub_depth.get_subscription_count.return_value = 0
+    for tick in range(80, 90):
+        read(node, Socket(packet(tick, valid=False)), tick)
+    assert list(robot.planner_depth) == [86, 87, 88, 89]
+    robot.pub_depth.publish.assert_not_called()
+    robot.last_odom_tick = 89
+    node._flush_planner_depth(robot, 150, 100)
+    assert not robot.planner_depth
+    robot.pub_planner_depth.publish.assert_not_called()
+
+
 def test_camera_diagnostic_distinguishes_payload_from_ros_subscription(rig):
     node, robot = rig
     robot.id = "robot_0"
@@ -411,6 +444,7 @@ def test_tick_stamp_remains_normalized_at_uint32_limit(rig):
 
 def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     node, robot = rig
+    robot.planner_depth = {500: object()}
     robot.last_scan_tick = robot.last_camera_tick = robot.last_odom_tick = 500
     node.robots = {"r": robot}
     node.running = True
@@ -448,6 +482,7 @@ def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     )
     with pytest.raises(EOFError):
         node._handle(sock)
+    assert not robot.planner_depth
     for name in ("odom", "image", "scan"):
         assert getattr(robot, "pub_" + name).publish.call_count == 2
 

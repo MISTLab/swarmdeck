@@ -1042,6 +1042,12 @@ class RobotInterface:
         self.pub_depth = node.create_publisher(
             Image, f"/{ns}/camera/depth_image", reliable
         )
+        self.planner_depth = {}
+        self.pub_planner_depth = (
+            node.create_publisher(Image, f"/{ns}/camera/planner_depth", reliable)
+            if os.environ.get("SWARMDECK_SIM_PLANNER_DEPTH") == "1"
+            else None
+        )
         self.pub_info = node.create_publisher(
             CameraInfo, f"/{ns}/camera/camera_info", reliable
         )
@@ -1288,6 +1294,7 @@ class ArgosBridge(Node):
                 for robot in self.robots.values():
                     robot.last_scan_tick = -1
                     robot.last_camera_tick = -1
+                    robot.planner_depth = {}
                     robot.last_odom_tick = -1
                     robot.last_odom_pose = None
                     robot.odom_pose_history.clear()
@@ -1441,6 +1448,7 @@ class ArgosBridge(Node):
             "utf-8"
         )
         robot = self._robot(robot_id)
+        self._flush_planner_depth(robot, tick, ticks_per_second)
         self._read_ground_truth(sock, robot, stamp)
         if _read_flag(sock):
             self._read_odometry(sock, robot, robot_id, tick, ticks_per_second)
@@ -1797,7 +1805,9 @@ class ArgosBridge(Node):
             info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
             robot.pub_info.publish(info)
 
-        if published_depth:
+        planner = getattr(robot, "pub_planner_depth", None)
+        need_planner = planner is not None and planner.get_subscription_count() > 0
+        if published_depth or (has_depth and need_planner):
             depth = Image()
             depth.header.stamp = camera_stamp
             depth.header.frame_id = robot.frame_camera
@@ -1806,7 +1816,33 @@ class ArgosBridge(Node):
             depth.is_bigendian = False
             depth.step = width * 4
             depth.data = depth_data
-            robot.pub_depth.publish(depth)
+            if published_depth:
+                robot.pub_depth.publish(depth)
+            if need_planner:
+                robot.planner_depth[cam_tick] = depth
+                if len(robot.planner_depth) > 4:
+                    del robot.planner_depth[min(robot.planner_depth)]
+
+    @staticmethod
+    def _flush_planner_depth(robot, tick, ticks_per_second):
+        """Use a prior exchange's odometry watermark without blocking the bridge.
+
+        Fast-LIVO2 may trail a camera capture. MGG looks up the transform at
+        receipt. Its private copy waits for an estimated pose at or beyond the
+        capture time. Preserve RGB-D timing on the original topics, never
+        substitute a later timestamp and leave final TF validation to MGG.
+        """
+        queue = getattr(robot, "planner_depth", None)
+        if not queue:
+            return
+        newest = None
+        for stamp in tuple(queue):
+            if stamp > tick or (tick - stamp) * 2 > ticks_per_second:
+                del queue[stamp]
+            elif stamp <= robot.last_odom_tick:
+                newest = queue.pop(stamp)
+        if newest is not None and robot.pub_planner_depth.get_subscription_count():
+            robot.pub_planner_depth.publish(newest)
 
     def _send_commands(
         self, sock: socket.socket, tick: int, ids, sim_now: float

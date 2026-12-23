@@ -275,6 +275,7 @@ services:
       SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
       SWARMDECK_CAMERA_HZ: "${SWARMDECK_CAMERA_HZ:-4}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"
       SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
@@ -426,6 +427,7 @@ services:
       # Inter-robot transforms for roadmap sharing: cslam or ground_truth
       # (`sim-up --robot-poses`, deploy/mgg/robot_poses.py).
       SWARMDECK_ROBOT_POSES: "${SWARMDECK_ROBOT_POSES:-cslam}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
       # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
       SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
       SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"

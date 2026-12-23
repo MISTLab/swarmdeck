@@ -265,6 +265,12 @@ def robot_nodes(
             sim_time or bool(depth_topic and camera_info_topic)
         ) and not aerial
         depth_convention = depth_frame_convention or ("body" if sim_time else "optical")
+        if (
+            sim_time
+            and not depth_topic
+            and os.getenv("SWARMDECK_SIM_PLANNER_DEPTH") == "1"
+        ):
+            depth_topic = f"/{robot}/camera/planner_depth"
         nodes.append(
             Node(
                 package="mgg_ros",
