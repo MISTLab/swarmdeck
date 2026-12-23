@@ -26,3 +26,16 @@ Without `--benchbot`, the gateway connects to an existing online simulated fleet
 The station checks a full set of simulated robot IDs, a single mission identifier, a matching configuration digest and a fresh simulator stream. Package encounters use planar centre distance at a coherent simulator timestamp, with one gain per real package. No live camera classifier is used. World positions are journaled about once per wall-clock second for review. Exit cost applies only to timed trials with a configured rectangle and continuous verified observations. The implementation uses the latest full sample received at or before the wall-clock deadline, with a two-second transport guard. An early stop or interrupted stream leaves loss and net unverified. This engineering guard and the rectangle rule require protocol review.
 
 Battery depletion and scheduled outages restrict goal submission. They do not simulate electrical failure or immobilize a robot. Camera accuracy, geometric map alignment, navigation performance, physical deployment, human-subject recording and measurement synchronization require independent validation.
+
+## Review external clock alignment offline
+
+Use the original station folder. The tool verifies the recording hash, sequence and required participant delivery receipt. It creates a new CSV, refuses overwrites and omits the participant code and marker text.
+
+```powershell
+python scripts/ideas_time_alignment.py recording.json timeline.csv
+python scripts/ideas_time_alignment.py recording.json aligned.csv --anchors observed.csv
+```
+
+The optional `observed.csv` is a local interchange with the exact header `session_id,event_seq,device_ms`. Use at least two events independently observed in the same external measurement session. Valid station event kinds are start, marker, capture_start and stop. Both clocks must increase strictly. Match event sequence numbers against the original recording. Never use the station's own clock as evidence of an external observation. Device times may come from an authorized iMotions export after the laboratory confirms marker semantics and units. No vendor export schema or live iMotions/Ingescape connection is assumed.
+
+Device estimates use piecewise linear interpolation in elapsed station time between measured pairs. Blank cells indicate missing observations or times outside that interval. Smart Eye estimates separately use the recorded start and end clock samples, when available, and the event's station UTC time. Preserve nanosecond fields as strings when importing into spreadsheets. Station timestamps have millisecond resolution, and the estimates have additional network and clock uncertainty. Neither estimate measures gaze or demonstrates synchronization accuracy.
