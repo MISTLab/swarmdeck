@@ -9,6 +9,7 @@ control requests (design 2.8).
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import threading
 import time
@@ -16,7 +17,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from autonomy.replication import ReplicaClient, ReplicaStore
+from autonomy.replication import ReplicaClient, ReplicaStore, canonical
 from swarmdeck_server.api import autonomy_routes, replica_views
 from autonomy.tests.test_replication import map_envelope, submap
 
@@ -48,17 +49,33 @@ def test_map_status_answers_while_a_correction_ingest_of_1000_submaps_runs(
         ReplicaClient._delta(a, b) for a, b in zip(envelopes, envelopes[1:])
     ]
     assert all(wire["kind"] == "delta" for wire in wires[1:])
+    # The publisher would normally be a separate process. Prepare the HTTP
+    # bodies before measuring so publisher-side serialization cannot block
+    # this in-process server. The server still receives and decodes every byte.
+    bodies = [canonical(wire) for wire in wires]
+    headers = {"Content-Type": "application/json"}
+    del history, moved, envelopes, wires, chunks
     with TestClient(app) as client:
         assert client.get("/api/map/status").status_code == 200  # warm
-        assert client.post("/api/autonomy/replicas", json=wires[0]).status_code == 200
+        assert (
+            client.post(
+                "/api/autonomy/replicas", content=bodies[0], headers=headers
+            ).status_code
+            == 200
+        )
+        # Collect garbage from earlier tests before timing. GC remains enabled
+        # during ingestion, and the bound applies to every request.
+        gc.collect()
         done = threading.Event()
         statuses = []
 
         def ingest():
             try:
-                for wire in wires[1:]:
+                for body in bodies[1:]:
                     statuses.append(
-                        client.post("/api/autonomy/replicas", json=wire).status_code
+                        client.post(
+                            "/api/autonomy/replicas", content=body, headers=headers
+                        ).status_code
                     )
             finally:
                 done.set()

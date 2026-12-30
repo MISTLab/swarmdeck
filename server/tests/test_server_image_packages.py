@@ -57,7 +57,14 @@ def _copied_sources() -> list[Path]:
         if words[:1] != ["COPY"]:
             continue
         paths = [word for word in words[1:] if not word.startswith("--")]
-        sources.extend(REPO / source for source in paths[:-1])
+        for source in paths[:-1]:
+            sources.append(REPO / source)
+            # A multi-source COPY can relocate modules. In the image the
+            # installed file is visible even when the ROS tree is absent.
+            if paths[-1].startswith("/app/") and paths[-1].endswith("/"):
+                destination = Path(paths[-1]) / Path(source).name
+                if REPO == Path("/app") and destination.is_file():
+                    sources.append(destination)
     return sources
 
 
