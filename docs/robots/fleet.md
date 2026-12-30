@@ -1,22 +1,29 @@
 # Physical fleet
 
+These entries describe repository profiles, not verified live robot state.
+Use [deployment verification](../../deploy/robots/README.md) after bring-up.
+
 | Robot ID | Platform | Compute / ROS | Localization / Odom | Sensors | Deploy target |
 |---|---|---|---|---|---|
 | `tars_0` | AgileX Scout Mini | Jetson AGX Xavier, ROS 1 Noetic | LVI-SAM / filtered odometry | Ouster OS1, VectorNav, RealSense D435 | `scout` (`192.168.1.230`) |
 | `botman_0` | AgileX Bunker | Jetson AGX Orin, ROS 2 Humble | SuperOdometry | Ouster OS1-128, OAK-D Pro RGB-D | `botman@botman.local` |
 | `aslan_0` | AgileX Bunker | Jetson AGX Orin, ROS 2 Humble | SuperOdometry | Ouster OS0-64, VectorNav, OAK-D | `aslan@aslan.local` |
 | `spot_0` | Boston Dynamics Spot | Jetson AGX Orin, ROS 2 Humble | LIO-SAM | Ouster, VectorNav, RealSense D435 | `spot` (`192.168.1.192`) |
+| `asimov_0` | Unitree G1 | Native Foxy/Unitree bridge + Humble containers | Native onboard localization | Mid-360 and camera; verify mount conventions | `asimov` |
 
 ## Robot Contract & Data Flow
 
-Each robot can run its own local SLAM (LVI-SAM, SuperOdometry, LIO-SAM) or filtered odometry to produce a good local pose. To integrate with SwarmDeck, the robot only needs to publish:
+Each robot can run its own local SLAM (LVI-SAM, SuperOdometry, LIO-SAM) or filtered odometry to produce a good local pose. Check the selected profile for the streams it provides.
 
 1. **Odometry & Pose**: 5 Hz continuous pose stream (`robot_state` via `WS /adapter`).
-2. **3D Spatial Information**: Voxelized 3D keyframe packets (`POST /api/adapter/keyframe` @ ~0.5 Hz / distance trigger) for server-side pose-graph SLAM, plus optional registered 3D cloud (`POST /api/adapter/cloud`) for the WebGL viewer.
+2. **Mapping**: peer keyframes, corrected placements and mission-scoped replicas where supported.
 3. **Video Stream**: H.264 camera video stream ingested via RTSP (`:8554/<robot_id>`).
 4. **Operational Metadata**: Battery percentage, Wi-Fi link quality, object detections, nav status, and planned paths.
 
-The server's collaborative SLAM backend (`swarmdeck-slam`) optimizes trajectories across the fleet, renders the global occupancy map, and feeds it back to each robot's Nav2 planner via the navigation map downlink (`GET /api/map/nav/<robot_id>` $\rightarrow$ `/global_map`). Robots do **not** need to rasterize or upload 2D occupancy grids on board.
+Verify peer capture, frame conventions and local navigation on the selected
+hardware profile. [Current stack](../operations/current-stack.md) describes
+the peer Swarm-SLAM, MOLA and MGG prerequisites. The browser's shared display
+frame does not replace onboard odometry.
 
 The operator/server address is `BACKEND_HOST` in `deploy/fleet.env`. Hardware
 profiles keep their documented ROS domains separate. Video uses RTSP ingest on

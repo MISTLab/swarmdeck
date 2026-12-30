@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,6 +13,112 @@ REPO = Path(__file__).resolve().parents[2]
 
 def arguments(*values):
     return launch.parser().parse_args(list(values))
+
+
+@pytest.fixture(autouse=True)
+def isolated_launcher(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPOSE_PROJECT", "test")
+    monkeypatch.setattr(launch, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(launch, "RESET_ROOT", tmp_path / "reset")
+    monkeypatch.setattr(launch, "ENV_FILE", launch.RESET_ROOT / "deployment.env")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_build_only_leaves_session_and_supervisor_untouched(
+    existing, tmp_path, monkeypatch
+):
+    config = tmp_path / "two.yaml"
+    config.write_text("fleet:\n  robot_count: 2\n  robot_prefix: rover_\n")
+    overlay = launch.STATE_ROOT / "test.custom-config.yml"
+    if existing:
+        launch.STATE_ROOT.mkdir()
+        launch.RESET_ROOT.mkdir()
+        launch.state_path("test").write_text("obsolete")
+        launch.ENV_FILE.write_text("SWARMDECK_MISSION_ID=current\n")
+        overlay.write_text("active")
+    monkeypatch.setenv("SWARMDECK_HOST_NETWORK", "0")
+    for name in (
+        "stop_supervisor",
+        "start_supervisor",
+        "new_epoch",
+        "ensure_deployment_env",
+    ):
+        monkeypatch.setattr(launch, name, Mock(side_effect=AssertionError(name)))
+    run = Mock()
+    run.return_value.returncode = 7
+    monkeypatch.setattr(launch.subprocess, "run", run)
+    assert (
+        launch.main(
+            [
+                "--scenario",
+                str(config),
+                "--gpu",
+                "--detector",
+                "--drift",
+                "--build-only",
+            ]
+        )
+        == 7
+    )
+    run.assert_called_once()
+    command = run.call_args.args[0]
+    assert command[:4] == ["docker", "compose", "-p", "test"]
+    assert ("--env-file" in command) is existing
+    assert str(launch.COMPOSE / "docker-compose.gpu.yml") in command
+    assert str(overlay) not in command
+    assert command[command.index("--profile") :] == [
+        "--profile",
+        "argos",
+        "build",
+        "server",
+        "ui",
+        "duck_detector",
+        "mediamtx",
+        "sim",
+        "argos",
+        "mgg",
+        "peer0",
+        "peer1",
+        "mapping",
+    ]
+    env = run.call_args.kwargs["env"]
+    assert env["SWARMDECK_MISSION_ID"] == "build-only"
+    assert json.loads(env["SWARMDECK_PEER_NAMES"]) == ["rover_0", "rover_1"]
+    if existing:
+        assert launch.ENV_FILE.read_text() == "SWARMDECK_MISSION_ID=current\n"
+        assert overlay.read_text() == "active"
+        assert launch.state_path("test").read_text() == "obsolete"
+    else:
+        assert not launch.RESET_ROOT.exists()
+        assert not launch.STATE_ROOT.exists()
+
+
+@pytest.mark.parametrize("action", ["--down", "--status", "--logs", "--no-build"])
+def test_build_only_rejects_conflicting_actions(action, monkeypatch):
+    monkeypatch.setattr(launch.subprocess, "run", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit, match="2"):
+        launch.main([action, "--build-only"])
+
+
+@pytest.mark.parametrize("action", [[], ["--build-only"]])
+def test_dry_run_does_not_write_custom_mount(action, tmp_path, monkeypatch, capsys):
+    config = tmp_path / "two.yaml"
+    config.write_text("fleet:\n  robot_count: 2\n  robot_prefix: rover_\n")
+    monkeypatch.setattr(launch.subprocess, "run", Mock(side_effect=AssertionError))
+    assert launch.main(["--scenario", str(config), "--dry-run", *action]) == 0
+    assert ("argos build " if action else "argos up ") in capsys.readouterr().out
+    assert not launch.STATE_ROOT.exists()
+    assert not launch.RESET_ROOT.exists()
+
+
+def test_down_does_not_remove_containers_if_stop_fails(monkeypatch):
+    monkeypatch.setattr(launch, "ensure_deployment_env", lambda path: {})
+    run = Mock()
+    run.return_value.returncode = 12
+    monkeypatch.setattr(launch.subprocess, "run", run)
+    assert launch.main(["--down"]) == 12
+    run.assert_called_once()
+    assert "stop" in run.call_args.args[0]
 
 
 def test_loopback_is_opt_in_and_incompatible_with_host_network(monkeypatch):
@@ -78,7 +185,7 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
     ]
     overlay = Path(spec["compose_files"][-1])
     overlay_text = overlay.read_text()
-    assert str(config) in overlay_text
+    assert f"source: {json.dumps(str(config.resolve()))}" in overlay_text
     assert "target: /tmp/swarmdeck-launch.yaml" in overlay_text
     assert spec["container_config"] == "/tmp/swarmdeck-launch.yaml"
 

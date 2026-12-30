@@ -102,6 +102,11 @@ def parser() -> argparse.ArgumentParser:
     actions.add_argument(
         "--dry-run", action="store_const", const="dry-run", dest="action"
     )
+    result.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Build the selected simulation images without starting or resetting the stack",
+    )
     result.set_defaults(action="up")
     result.add_argument("-s", "--scenario", default=os.getenv("SCENARIO", "default"))
     result.add_argument(
@@ -291,8 +296,10 @@ def scenario_path(value: str) -> Path:
     return candidate
 
 
-def custom_config_overlay(project: str, source: Path) -> Path:
+def custom_config_overlay(project: str, source: Path, *, dry_run: bool = False) -> Path:
     path = STATE_ROOT / f"{project}.custom-config.yml"
+    if dry_run:
+        return path
     quoted_source = json.dumps(str(source))
     lines = ["services:"]
     for service in ("server", "sim", "mgg", "drone"):
@@ -402,8 +409,10 @@ def process_environment(
     return environment
 
 
-def command(spec: dict) -> list[str]:
-    result = ["docker", "compose", "-p", spec["project"], "--env-file", str(ENV_FILE)]
+def command(spec: dict, *, include_env_file: bool = True) -> list[str]:
+    result = ["docker", "compose", "-p", spec["project"]]
+    if include_env_file:
+        result.extend(("--env-file", str(ENV_FILE)))
     for path in spec["compose_files"]:
         result.extend(("-f", path))
     return result
@@ -664,7 +673,15 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         custom_overlay = None
     except ValueError:
         container_config = "/tmp/swarmdeck-launch.yaml"
-        custom_overlay = custom_config_overlay(project, source)
+        # Custom mounts are runtime-only. A build must leave the running
+        # project's overlay (used by its reset supervisor) untouched.
+        custom_overlay = (
+            None
+            if args.build_only
+            else custom_config_overlay(
+                project, source, dry_run=args.action == "dry-run"
+            )
+        )
     files = compose_files(args.render)
     if custom_overlay:
         files.append(custom_overlay)
@@ -739,10 +756,33 @@ def print_dry_run(spec: dict, build: bool, detach: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    cli = parser()
+    args = cli.parse_args(argv)
     project = os.getenv("COMPOSE_PROJECT", "swarmdeck")
     if PROJECT_PATTERN.fullmatch(project) is None:
         raise ValueError("COMPOSE_PROJECT contains invalid characters")
+    if args.build_only:
+        if args.action not in {"up", "dry-run"} or not args.build:
+            cli.error(
+                "--build-only cannot be combined with --no-build, --down, --status or --logs"
+            )
+        spec = build_spec(args, project)
+        # Compose interpolates runtime fields even for builds. Supply them
+        # in the child process without creating or advancing a mission.
+        environment = process_environment(
+            spec, {"SWARMDECK_MISSION_ID": "build-only", "SWARMDECK_TEST_DOMAIN": "173"}
+        )
+        invocation = [
+            *command(spec, include_env_file=ENV_FILE.is_file()),
+            "--profile",
+            "argos",
+            "build",
+            *spec["services"],
+        ]
+        if args.action == "dry-run":
+            print(f"Simulation build (Dry Run): {' '.join(invocation)}")
+            return 0
+        return subprocess.run(invocation, env=environment).returncode
     previous = load_state(project) if state_path(project).is_file() else None
     if args.action in {"down", "status", "logs"} and previous is not None:
         spec = previous
@@ -767,15 +807,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "down":
         stop_supervisor(project)
         print(f"Stopping SwarmDeck simulation stack ({project})...")
-        stopped = subprocess.run(
-            [*compose, "--profile", "argos", "stop", *spec["services"]],
-            env=environment,
-        )
-        removed = subprocess.run(
-            [*compose, "--profile", "argos", "rm", "-f", *spec["services"]],
-            env=environment,
-        )
-        return stopped.returncode or removed.returncode
+        return retire_services(spec, spec["services"])
 
     stop_supervisor(project)
     active = previous or spec

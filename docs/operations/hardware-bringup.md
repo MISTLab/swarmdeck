@@ -34,15 +34,16 @@ robot-side SLAM state.
 ## Start operator services
 
 ```bash
-make up-server       # server + UI + pose-graph SLAM back-end
-make up-deploy       # server + UI + SLAM + Zenoh router
+make up-server       # server and UI only
+# Or, for the operator deployment
+make up-deploy       # operator services and Zenoh router
 ```
 
-The pose-graph process is required for merged maps. Per-robot local maps still
-upload if it is down; they just will not merge. Confirm it with
-`curl -fsS http://localhost:8090/health`.
+For collaborative mapping, verify the peer and MOLA configuration on
+each qualified platform. Check [current stack](current-stack.md) for
+the hardware boundary and mission requirements.
 
-Open <http://localhost:5173>. `make tunnel` is simulator-only unless an
+Open <http://localhost:5173>. `./scripts/tunnel.sh` is simulator-only unless an
 authenticating proxy protects hardware controls.
 
 ## Pre-flight checklist
@@ -53,9 +54,9 @@ authenticating proxy protects hardware controls.
    under **Local map → Layers → Network heatmap**. Wired robots may have none.
 4. Confirm current telemetry and a live WHEP camera stream.
 5. Drive about one metre manually; verify pose, local map, and free-space rays.
-6. Confirm `curl -fsS http://localhost:8090/status` shows a growing keyframe
-   count for that robot. Redeploy the adapter if it stays at zero -- keyframe
-   production lives on the robot, not only on the server.
+6. Inspect `/api/fleet` for fresh telemetry, matching mission IDs and advancing
+   peer keyframes on mapping-capable profiles. Check the adapter and peer logs
+   if the count stalls.
 7. If navigation is advertised, issue a short clear-space goal and cancel it.
 8. Confirm stop-all halts motion, then inspect container/ROS logs for restarts or
    missing sensor data.
@@ -152,4 +153,4 @@ origin. Navigation can retain its shorter obstacle/raytrace horizon.
 
 Apply these startup parameters by restarting the corresponding LiDAR driver.
 On TARS, restart its coupled sensor/SLAM launch after building the backport.
-Check the published cloud's range afterward. Existing spurious
+Check the published cloud's range afterward.

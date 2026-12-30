@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
 import ideas_console  # noqa: E402
+from ideas_runtime import FRESH  # noqa: E402
 
 READ = re.compile(
     r"/api/(?:map/(?:status|optimized(?:/[\w:.-]+)?|gaussians)"
@@ -158,18 +159,26 @@ def goal_allowed(station, rid, data):
     )
 
 
-async def fetch_hls(media, url, query, headers, jar, authorized):
+def denied(status):
+    # A transport pause does not invalidate the participant's pairing.
+    headers = {"Retry-After": "1"} if status == 503 else {}
+    return Response(status_code=status, headers=headers)
+
+
+async def fetch_hls(media, url, query, headers, jar, access_status):
     # MediaMTX negotiates cookies over redirects. Keep these on the private
     # loopback tunnel, isolated by trial and camera, including on LL-HLS parts.
     target = httpx.URL(url, params=query)
     for _ in range(4):
-        if not authorized():
-            return Response(status_code=403)
+        if (status := access_status()) != 200:
+            return denied(status)
         req = media.build_request("GET", target, headers=headers, timeout=35)
         req.headers.pop("cookie", None)
         if jar:
             req.headers["cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
         upstream = await media.send(req, follow_redirects=False)
+        if (status := access_status()) != 200:
+            return denied(status)
         for item in upstream.cookies.jar:
             if item.value is not None:
                 jar[item.name] = item.value
@@ -195,7 +204,7 @@ def create_app(console, backend, dist, client, media):
     trial = None
     robots = set()
     mission = None
-    verified = 0.0
+    verified = None
     lock = asyncio.Lock()
     probe_lock = asyncio.Lock()
     stream_cookies = {}
@@ -229,8 +238,16 @@ def create_app(console, backend, dist, client, media):
 
     app.mount("/assets", StaticFiles(directory=dist / "assets"))
 
-    def active(req):
-        return (
+    def runtime_status(owner):
+        runtime = getattr(station, "runtime", None)
+        if runtime is None:
+            return 200
+        if hasattr(runtime, "access_status"):
+            return runtime.access_status(station.meta, owner)
+        return 200 if runtime.matches(station.meta, owner) else 409
+
+    def access_status(req):
+        if not (
             access
             and secrets.compare_digest(
                 req.cookies.get(cookie, "").encode(), access.encode()
@@ -239,18 +256,20 @@ def create_app(console, backend, dist, client, media):
             and station.phase == "running"
             and station.clock() - station.started < station.meta["duration"]
             and len(robots) == station.meta["robots"]
-            and (
-                not getattr(station, "runtime", None)
-                or station.runtime.matches(station.meta, mission)
-            )
-        )
+        ):
+            return 403
+        return runtime_status(mission)
 
-    async def same_mission(force=False):
+    def active(req):
+        return access_status(req) == 200
+
+    async def mission_status(force=False):
         nonlocal verified
         async with probe_lock:
-            if not force and time.monotonic() - verified < 1:
-                return True
-            verified = 0.0
+            started = time.monotonic()
+            if not force and verified is not None and started - verified < 1:
+                return 200
+            verified = None
             try:
                 frame = (
                     (await client.get(backend + "/api/fleet", timeout=3))
@@ -258,11 +277,18 @@ def create_app(console, backend, dist, client, media):
                     .json()
                 )
                 if validate_fleet(frame) != (robots, mission):
-                    return False
-                verified = time.monotonic()
-                return True
-            except (KeyError, TypeError, AttributeError, ValueError, httpx.HTTPError):
-                return False
+                    return 409
+                if time.monotonic() - started > FRESH:
+                    return 503
+                verified = started
+                return 200
+            except httpx.HTTPError:
+                return 503
+            except (KeyError, TypeError, AttributeError, ValueError):
+                return 409
+
+    async def same_mission(force=False):
+        return await mission_status(force) == 200
 
     async def operator(request, path, body):
         nonlocal access, trial, robots, mission, verified
@@ -281,6 +307,7 @@ def create_app(console, backend, dist, client, media):
             if first:
                 if path != "/status" or station.phase not in ("ready", "running"):
                     return Response(status_code=403)
+                started = time.monotonic()
                 try:
                     frame = (
                         (await client.get(backend + "/api/fleet", timeout=3))
@@ -288,11 +315,12 @@ def create_app(console, backend, dist, client, media):
                         .json()
                     )
                     fleet, owner = validate_fleet(frame)
-                    if len(fleet) != station.meta["robots"] or (
-                        getattr(station, "runtime", None)
-                        and not station.runtime.matches(station.meta, owner)
-                    ):
+                    if time.monotonic() - started > FRESH:
+                        return denied(503)
+                    if len(fleet) != station.meta["robots"]:
                         return Response(status_code=409)
+                    if (status := runtime_status(owner)) != 200:
+                        return denied(status)
                 except (
                     KeyError,
                     TypeError,
@@ -300,7 +328,7 @@ def create_app(console, backend, dist, client, media):
                     ValueError,
                     httpx.HTTPError,
                 ):
-                    return Response(status_code=503)
+                    return denied(503)
             elif not secrets.compare_digest(
                 request.cookies.get(cookie, "").encode(), access.encode()
             ):
@@ -312,7 +340,11 @@ def create_app(console, backend, dist, client, media):
                 media_type="application/json",
             )
             if first and upstream.status_code == 200 and token == station.operator:
-                trial, robots, mission, verified = token, fleet, owner, time.monotonic()
+                if (status := runtime_status(owner)) != 200:
+                    return denied(status)
+                if time.monotonic() - started > FRESH:
+                    return denied(503)
+                trial, robots, mission, verified = token, fleet, owner, started
                 stream_cookies.clear()
                 chunks.clear()
                 access = secrets.token_urlsafe(32)
@@ -339,8 +371,8 @@ def create_app(console, backend, dist, client, media):
                 body += part
             if path in TRIAL:
                 return await operator(request, path, body)
-        if not active(request):
-            return Response(status_code=403)
+        if (status := access_status(request)) != 200:
+            return denied(status)
         query = request.query_params.multi_items()
         if request.method == "GET":
             read = READ.fullmatch(path)
@@ -387,8 +419,11 @@ def create_app(console, backend, dist, client, media):
                 json.dumps(data, allow_nan=False)
             except (TypeError, ValueError, RecursionError):
                 return Response(status_code=400)
-        if not await same_mission(request.method == "POST") or not active(request):
-            return Response(status_code=409)
+        fleet_status = await mission_status(request.method == "POST")
+        if (status := access_status(request)) != 200:
+            return denied(status)
+        if fleet_status != 200:
+            return denied(fleet_status)
         headers = {
             h: request.headers[h]
             for h in ("content-type", "if-none-match", "range")
@@ -401,7 +436,7 @@ def create_app(console, backend, dist, client, media):
                 query,
                 headers,
                 stream_cookies.setdefault(read["robot"], {}),
-                lambda: active(request),
+                lambda: access_status(request),
             )
             if isinstance(upstream, Response):
                 return upstream
@@ -414,8 +449,8 @@ def create_app(console, backend, dist, client, media):
                 content=body,
                 timeout=35,
             )
-        if not active(request):
-            return Response(status_code=403)
+        if (status := access_status(request)) != 200:
+            return denied(status)
         if (
             path.startswith("/api/autonomy/replicas/components/stream/")
             and upstream.status_code == 200

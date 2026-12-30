@@ -12,6 +12,18 @@ The managed profile requires the lab's SSH alias, the approved local tunnel to t
 
 Without `--benchbot`, the gateway connects to an existing online simulated fleet. This mode supports UI testing only. It cannot verify the prepared world or operate package trials. The unfiltered SwarmDeck server and dashboards are privileged infrastructure. Access controls here apply only to the restricted endpoint, and require network separation from the backend.
 
+## Interpreting interruptions
+
+A temporary loss of simulator verification pauses access to fleet resources
+(HTTP 503, retry after one second). The gateway still checks identity and
+freshness before forwarding a command. A different fleet, mission or
+scenario returns 409. An expired or revoked participant session returns 403.
+Runtime transitions appear as `simulator_access` in the trial journal.
+If verification fails during the trial, scoring stays incomplete after
+reconnection. Check the mission result separately from the delivery receipt.
+
+For offline checks of relative geometry, see [mapping evidence](IDEAS-MAPPING.md).
+
 ## Run a trial
 
 1. Select a pseudonym, duration, layout, team and targets. Use **Preview and place on map** for position changes. Optional grouped starts use the first clear indoor location. Choose **Medical packages and decoys** to set values, radius and any exit rectangle. Models are visual placeholders. Decoys have zero value.

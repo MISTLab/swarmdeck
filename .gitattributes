@@ -1,3 +1,14 @@
 # Unified diffs preserve upstream whitespace and prefix blank context with a space.
 deploy/patches/*.patch whitespace=-blank-at-eol
 scripts/reconstruction/patches/*.patch whitespace=-blank-at-eol
+
+# Keep Bash entrypoints and sourced shell profiles executable when a Windows
+# checkout or archive is used by WSL, Linux containers or a remote host.
+*.sh text eol=lf
+scripts/*-up text eol=lf
+scripts/*-build-* text eol=lf
+scripts/deploy text eol=lf
+scripts/deploy-* text eol=lf
+deploy/robots/systemd/swarmdeck-*-timesync text eol=lf
+deploy/fleet.env text eol=lf
+deploy/robots/*.env text eol=lf

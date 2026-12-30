@@ -13,6 +13,7 @@ visual prop makes robots hit a building that is not where it is drawn.
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 from xml.etree import ElementTree
@@ -621,9 +622,27 @@ def test_sim_progress_checker_has_a_bounded_translation_watchdog():
     assert progress["movement_time_allowance"] == 20.0
 
 
+def external_world(name):
+    """Skip only missing optional scenes. A configured or corrupt scene must fail."""
+    world = mas.MESH_WORLDS[name]
+    try:
+        return world.assets_dir()
+    except FileNotFoundError:
+        if any(os.environ.get(var) for var in world.env_vars):
+            raise
+        pytest.skip(f"{world.title} assets unavailable; set {world.env_vars[0]}")
+
+
 @pytest.fixture(scope="module")
-def bistro_tree():
-    return ElementTree.fromstring(mas.generate_argos_xml(BISTRO_CONFIG))
+def bistro_assets():
+    return external_world("bistro")
+
+
+@pytest.fixture(scope="module")
+def bistro_tree(bistro_assets):
+    return ElementTree.fromstring(
+        mas.generate_argos_xml(BISTRO_CONFIG, world_dir=bistro_assets)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -692,7 +711,7 @@ def test_bistro_robot_spawn_poses(bistro_tree, bistro_cfg):
         assert yaw == pytest.approx(math.degrees(pose["yaw"]), abs=1e-2)
 
 
-def test_bistro_3robot_dev_config():
+def test_bistro_3robot_dev_config(bistro_assets):
     """3-robot bistro config starts one of each platform."""
     dev = REPO / "configs" / "3robot_bistro.yaml"
     cfg = yaml.safe_load(dev.read_text())
@@ -701,7 +720,7 @@ def test_bistro_3robot_dev_config():
         fleet, int(fleet["robot_count"]), fleet.get("robot_prefix", "robot_")
     )
     assert sorted(types) == ["bunker", "scout_mini", "spot"]
-    tree = ElementTree.fromstring(mas.generate_argos_xml(dev))
+    tree = ElementTree.fromstring(mas.generate_argos_xml(dev, world_dir=bistro_assets))
     arena = tree.find("arena")
     for platform in types:
         assert arena.findall(f"./{platform}"), platform
@@ -722,34 +741,45 @@ def test_system_threads_matches_default_or_override():
     assert int(system_override.get("threads")) == 2
 
 
-def test_collision_applies_axis_conversion_exactly_once(tree, bistro_tree):
+@pytest.fixture(scope="module", params=["tree", "bistro_tree"])
+def scene(request):
+    """Keep procedural coverage when external Bistro assets are absent."""
+    return request.getfixturevalue(request.param)
+
+
+def test_collision_applies_axis_conversion_exactly_once(scene):
     """Jolt defaults y_up=true; copying the prop roll then rotates twice."""
     import numpy as np
 
-    for scene in (tree, bistro_tree):
-        props = scene.findall("./media/photorealism/scenery/prop")
-        for mesh in scene.findall("./arena/mesh"):
-            assert mesh.get("y_up") == "false"
-            candidates = [
-                p
-                for p in props
-                if p.get("position") == mesh.get("position")
-                and p.get("orientation") == mesh.get("orientation")
+    props = scene.findall("./media/photorealism/scenery/prop")
+    for mesh in scene.findall("./arena/mesh"):
+        assert mesh.get("y_up") == "false"
+        candidates = [
+            p
+            for p in props
+            if p.get("position") == mesh.get("position")
+            and p.get("orientation") == mesh.get("orientation")
+        ]
+        assert candidates
+        # An asymmetric Y-up point must land in the same Z-up location.
+        point = np.array([2.0, 3.0, 5.0])
+        roll = math.radians(float(mesh.get("orientation").split(",")[2]))
+        rotation = np.array(
+            [
+                [1, 0, 0],
+                [0, math.cos(roll), -math.sin(roll)],
+                [0, math.sin(roll), math.cos(roll)],
             ]
-            assert candidates
-            # An asymmetric Y-up point must land in the same Z-up location.
-            point = np.array([2.0, 3.0, 5.0])
-            roll = math.radians(float(mesh.get("orientation").split(",")[2]))
-            rotation = np.array(
-                [
-                    [1, 0, 0],
-                    [0, math.cos(roll), -math.sin(roll)],
-                    [0, math.sin(roll), math.cos(roll)],
-                ]
-            )
-            np.testing.assert_allclose(rotation @ point, [2.0, -5.0, 3.0], atol=1e-6)
-    assert bistro_tree.find("./physics_engines/jolt/floor") is None
+        )
+        np.testing.assert_allclose(rotation @ point, [2.0, -5.0, 3.0], atol=1e-6)
+
+
+def test_procedural_world_has_floor(tree):
     assert tree.find("./physics_engines/jolt/floor") is not None
+
+
+def test_bistro_uses_mesh_floor(bistro_tree):
+    assert bistro_tree.find("./physics_engines/jolt/floor") is None
 
 
 def test_bistro_deployment_is_compact_and_separated(bistro_cfg):
@@ -762,79 +792,77 @@ def test_bistro_deployment_is_compact_and_separated(bistro_cfg):
         assert a["yaw"] == b["yaw"]
 
 
-def test_robot_visuals_are_packaged_and_selected(tree, bistro_tree, tmp_path):
+def test_robot_visuals_are_packaged_and_selected(scene, tmp_path):
     import json
     import struct
     import make_robot_visuals as visuals
 
-    for scene in (tree, bistro_tree):
-        assets = Path(scene.find("./media/photorealism").get("asset_path"))
-        for name, build in [
-            ("bunker", visuals.bunker),
-            ("scout_mini", visuals.scout_mini),
-            ("spot", visuals.spot),
-        ]:
-            blob = (assets / (name + ".glb")).read_bytes()
-            magic, version, size, json_length = struct.unpack_from("<4I", blob)
-            assert magic == 0x46546C67 and version == 2 and size == len(blob)
-            doc = json.loads(blob[20 : 20 + json_length])
-            assert len(doc["materials"]) <= 6
-            assert (
-                sum(
-                    doc["accessors"][p["indices"]]["count"] // 3
-                    for p in doc["meshes"][0]["primitives"]
-                )
-                < 3000
+    assets = Path(scene.find("./media/photorealism").get("asset_path"))
+    for name, build in [
+        ("bunker", visuals.bunker),
+        ("scout_mini", visuals.scout_mini),
+        ("spot", visuals.spot),
+    ]:
+        blob = (assets / (name + ".glb")).read_bytes()
+        magic, version, size, json_length = struct.unpack_from("<4I", blob)
+        assert magic == 0x46546C67 and version == 2 and size == len(blob)
+        doc = json.loads(blob[20 : 20 + json_length])
+        assert len(doc["materials"]) <= 6
+        assert (
+            sum(
+                doc["accessors"][p["indices"]]["count"] // 3
+                for p in doc["meshes"][0]["primitives"]
             )
-            model = build()
-            regenerated = tmp_path / (name + ".glb")
-            model.export_glb(regenerated)
-            assert regenerated.read_bytes() == blob
-            # Wound surface normals must agree with triangle orientation.
-            import numpy as np
+            < 3000
+        )
+        model = build()
+        regenerated = tmp_path / (name + ".glb")
+        model.export_glb(regenerated)
+        assert regenerated.read_bytes() == blob
+        # Wound surface normals must agree with triangle orientation.
+        import numpy as np
 
-            for positions, normals, indices in model._groups.values():
-                points = np.array(positions).reshape(-1, 3)
-                triangles = points[np.array(indices).reshape(-1, 3)]
-                cross = np.cross(
-                    triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
-                )
-                assert np.all(
-                    np.sum(cross * np.array(normals).reshape(-1, 3)[::3], axis=1) > 0
-                )
+        for positions, normals, indices in model._groups.values():
+            points = np.array(positions).reshape(-1, 3)
+            triangles = points[np.array(indices).reshape(-1, 3)]
+            cross = np.cross(
+                triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+            )
+            assert np.all(
+                np.sum(cross * np.array(normals).reshape(-1, 3)[::3], axis=1) > 0
+            )
 
 
-def test_targets_stay_upright_when_rotated(tree, bistro_tree):
+def test_targets_stay_upright_when_rotated(scene):
     import numpy as np
 
-    for scene in (tree, bistro_tree):
-        for mesh in scene.findall("./arena/mesh"):
-            if not mesh.get("id").startswith("target_"):
-                continue
-            z, y, x = map(math.radians, map(float, mesh.get("orientation").split(",")))
-            rx = np.array(
-                [
-                    [1, 0, 0],
-                    [0, math.cos(x), -math.sin(x)],
-                    [0, math.sin(x), math.cos(x)],
-                ]
-            )
-            ry = np.array(
-                [
-                    [math.cos(y), 0, math.sin(y)],
-                    [0, 1, 0],
-                    [-math.sin(y), 0, math.cos(y)],
-                ]
-            )
-            rz = np.array(
-                [
-                    [math.cos(z), -math.sin(z), 0],
-                    [math.sin(z), math.cos(z), 0],
-                    [0, 0, 1],
-                ]
-            )
-            # glTF up must stay world up under ARGoS's actual Rx*Ry*Rz order.
-            np.testing.assert_allclose(rx @ ry @ rz @ [0, 1, 0], [0, 0, 1], atol=1e-6)
+    for mesh in scene.findall("./arena/mesh"):
+        if not mesh.get("id").startswith("target_"):
+            continue
+        z, y, x = map(math.radians, map(float, mesh.get("orientation").split(",")))
+        rx = np.array(
+            [
+                [1, 0, 0],
+                [0, math.cos(x), -math.sin(x)],
+                [0, math.sin(x), math.cos(x)],
+            ]
+        )
+        ry = np.array(
+            [
+                [math.cos(y), 0, math.sin(y)],
+                [0, 1, 0],
+                [-math.sin(y), 0, math.cos(y)],
+            ]
+        )
+        rz = np.array(
+            [
+                [math.cos(z), -math.sin(z), 0],
+                [math.sin(z), math.cos(z), 0],
+                [0, 0, 1],
+            ]
+        )
+        # glTF up must stay world up under ARGoS's actual Rx*Ry*Rz order.
+        np.testing.assert_allclose(rx @ ry @ rz @ [0, 1, 0], [0, 0, 1], atol=1e-6)
 
 
 def test_bistro_duck_is_raised_above_brick_road(bistro_tree):
@@ -865,16 +893,23 @@ SUBT_CONFIG = REPO / "configs" / "4robot_subt_finals.yaml"
 
 
 @pytest.fixture(scope="module")
-def subt_tree():
-    return ElementTree.fromstring(mas.generate_argos_xml(SUBT_CONFIG))
+def subt_assets():
+    return external_world("subt_finals")
 
 
-def test_subt_world_selected_by_config_or_by_name(subt_tree):
+@pytest.fixture(scope="module")
+def subt_tree(subt_assets):
+    return ElementTree.fromstring(
+        mas.generate_argos_xml(SUBT_CONFIG, world_dir=subt_assets)
+    )
+
+
+def test_subt_world_selected_by_config_or_by_name(subt_tree, subt_assets):
     """`world: subt_finals` in the config, or --world subt_finals from
     session.launch.py, both load the Finals mesh; neither adds the flat
     floor plane, whose z=0 would cut through the hangar floor at -0.01."""
     by_name = ElementTree.fromstring(
-        mas.generate_argos_xml(CONFIG, world_gltf="subt_finals")
+        mas.generate_argos_xml(CONFIG, world_gltf="subt_finals", world_dir=subt_assets)
     )
     for tree in (subt_tree, by_name):
         mesh = tree.find("./arena/mesh[@id='world_mesh']")
@@ -922,12 +957,14 @@ def test_subt_fleet_deploys_in_the_hangar_facing_the_tunnel(subt_tree):
     assert front == "robot_0"
 
 
-def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet():
+def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet(subt_assets):
     """configs/5robot_subt_drone.yaml: the SubT fleet as in
     4robot_subt_finals.yaml, and the drone on its pad at the back of the
     hangar, facing the tunnel, so fleet-wide Explore releases it last."""
     tree = ElementTree.fromstring(
-        mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+        mas.generate_argos_xml(
+            REPO / "configs" / "5robot_subt_drone.yaml", world_dir=subt_assets
+        )
     )
     arena = tree.find("arena")
     ground = {
@@ -1011,7 +1048,10 @@ def test_urban_platform_and_crossings_clear_the_multilevel_mesh():
     from mesh_surface import MeshSurface
 
     tree = ElementTree.fromstring(
-        mas.generate_argos_xml(REPO / "configs/6robot_subt_urban.yaml")
+        mas.generate_argos_xml(
+            REPO / "configs/6robot_subt_urban.yaml",
+            world_dir=external_world("subt_urban"),
+        )
     )
     arena = tree.find("arena")
     surface = MeshSurface(arena.find("mesh[@id='world_mesh']").get("file"))
@@ -1199,8 +1239,10 @@ def test_mesh_config_c8_unlimited(tmp_path, cfg):
     assert medium.get("cap_bandwidth") == "false"
 
 
-def test_mesh_config_subt_base_in_xml():
-    text = mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+def test_mesh_config_subt_base_in_xml(subt_assets):
+    text = mas.generate_argos_xml(
+        REPO / "configs" / "5robot_subt_drone.yaml", world_dir=subt_assets
+    )
     assert 'base_position="-18,0,0.15"' in text
     medium = ElementTree.fromstring(text).find("media/mesh_medium")
     assert medium.get("library") is None

@@ -7,7 +7,9 @@ server or browser.
 flowchart TB
     UI["Browser UI (:5173)<br/>Svelte 5 · Canvas 2D · WebGL2 3D"]
     Server["FastAPI server (:8080)<br/>Fleet · Maps · Events · API"]
-    SLAM["Collaborative SLAM (:8090)<br/>Python 3.12 · GTSAM · GICP · PCM"]
+    Peer["Peer Swarm-SLAM"]
+    MOLA["Native MOLA"]
+    MGG["MGG"]
     ROS2["ROS 2 adapter<br/>Botman · Aslan · Spot"]
     ROS1["ROS 1 adapter<br/>Scout Mini"]
     Sim["Simulation adapter"]
@@ -16,7 +18,12 @@ flowchart TB
     Media["MediaMTX (:8554 / :8889)"]
 
     UI <-->|REST / WebSocket| Server
-    Server <-->|Forward keyframes / optimized maps| SLAM
+    Sim --> Peer
+    ROS2 --> Peer
+    Peer -->|Snapshots| MOLA
+    MOLA -->|Occupancy products| MGG
+    MGG -->|Paths| Sim
+    Peer -->|Replicas| Server
     ROS2 <-->|Adapter protocol + keyframes| Server
     ROS1 <-->|Adapter protocol + keyframes| Server
     Sim <-->|Adapter protocol + keyframes| Server
@@ -36,15 +43,14 @@ flowchart TB
 
 - FastAPI, WebSockets, and NumPy; no `rclpy` or `rospy`.
 - Fleet registry for identity, capabilities, telemetry, liveness, and commands.
-- Map service for scan accumulation, dynamic bounds, registration, merging, and
-  network-quality grids.
+- Replica and map catalogue services for mission-scoped visualization.
 - Detection review, persistent settings, and timestamped event logging.
 - Runs in its own virtual environment (Python 3.10+, NumPy 2.x).
 
 ### B. User Interface (`ui/`)
 
-Svelte 5 renders the 2D occupancy map and a raw-WebGL2 point cloud. It consumes
-REST/WebSocket state and WHEP/WebRTC video, with JPEG fallback and stream/link
+Svelte 5 renders the 2D occupancy map and a Three.js 3D view. It consumes
+REST/WebSocket state and WHEP/WebRTC video, with HLS support and stream/link
 diagnostics.
 
 ### C. Protocol Adapters (`adapters/`)
@@ -57,20 +63,21 @@ diagnostics.
 
 All use the same [wire protocol](../../adapters/protocol/README.md).
 
-### D. Collaborative SLAM Back-end (`slam/`)
+### D. Mapping and planning
 
-- Dedicated service (`swarmdeck-slam`, port 8090) implementing trajectory-based
-  collaborative SLAM.
-- Ingests keyframe packets (voxel-downsampled base-frame point cloud + odometry pose).
-- Generates Scan Context descriptors, retrieves candidate loop closures via KD-tree,
-  and verifies them geometrically using GICP.
-- Rejects false loop closures via Pairwise Consistency Maximization (PCM, minimum clique size 2)
-  and Graduated Non-Convexity (GNC).
-- Optimizes a joint pose graph in GTSAM and renders consistent 2D occupancy grids per
-  multi-robot connected component directly from optimized trajectories.
-- **Python Environment Isolation**: Strictly pinned to Python 3.12 and NumPy < 2.
-  `gtsam==4.2.2` segfaults under NumPy 2.x, which is why it runs in its own isolated
-  distribution (`slam/.venv`) separate from `server/.venv`.
+Each peer maintains its own graph and reports frame corrections. Native MOLA
+consumes compatible snapshots. MGG queries occupancy products and plans in
+each robot's continuous odometry frame. The server presents replicas without
+controlling the optimizer. See [current stack](../operations/current-stack.md)
+for supported configurations, including hardware prerequisites.
+
+### E. Optional IDEaS gateway
+
+[IDEaS](../../scripts/IDEAS-DEMO.md) adds a loopback experimenter console
+and a restricted participant endpoint for simulated missions. The gateway
+checks the live fleet, mission and scenario digest before accepting a managed
+trial. World poses supply scoring and replay data only. Keep the unfiltered
+server and the private station URL outside the participant network.
 
 ## 2. Coordinate Frames & Transforms
 

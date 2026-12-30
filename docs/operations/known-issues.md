@@ -1,5 +1,9 @@
 # Known issues
 
+Measurements below describe the stated revisions and scenarios. Check the
+[current stack](current-stack.md) for supported configurations. A connected
+component or an accepted goal alone cannot establish map accuracy or arrival.
+
 | Area | Limitation, trap, and mitigation |
 |---|---|
 | SubT ramp visibility and acceptance | With approval, the SubT scenario now uses `os1_32` (32 rings, ±22.5°) instead of VLP-16. Renderer faces are 512×301 to cover diagonal rays at the wider vertical FOV. The actual-mesh probe found a 22.5° downward ray reaching the ramp 3.97 m ahead where the old 15° ray missed it. This improves coverage; it does not establish autonomous downhill entry. Unknown-ground rejection remains enabled. |

@@ -29,8 +29,7 @@
 # reason for running a joint back end. Grid registration is demoted to an
 # independent cross-check and reported, never applied.
 #
-# Requires the cslam overlay:
-#   make docker-up-cslam
+# Historical Gazebo configuration. The former overlay has been retired.
 #
 #
 # Identical to 4robot.yaml except the lidar profile. `generic_32` publishes a

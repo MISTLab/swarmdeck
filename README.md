@@ -17,23 +17,13 @@ commanded from the same UI.
 
 The commands below run from the repository root. Docker with Compose v2 and
 Python 3.10+ are required for the launcher and container workflows; `make
-install` also requires Node.js for the host development workflow.
+install` also requires Node.js 22.12+ for the host development workflow.
 
 ### Dashboard with a mock fleet
 
-
-
-```bash
-docker compose -f deploy/compose/docker-compose.yml --profile mock up --build -d
-```
-
-
-
-```bash
-make docker-ps
-make docker-logs
-make docker-down
-```
+Run `make up-mock` in a dedicated checkout. Open [localhost:5173](http://localhost:5173).
+The mock fleet supplies synthetic telemetry. Use `make docker-ps` and
+`make docker-logs` to inspect the project, then `make docker-down` to stop it.
 
 ### ARGoS simulation
 
@@ -45,6 +35,11 @@ estimator.
 ```bash
 ./scripts/sim-up --drift
 ```
+
+Use `make build-sim` to build images without starting a mission.
+`make up-sim` selects Fast-LIVO2 by default. Run `make down-sim` to stop
+the selected simulation project. See [simulation setup](docs/architecture/simulation.md)
+for asset and GPU prerequisites.
 
 Other simulation configurations are available when validating mapping,
 rendering, or sensor timing:
@@ -58,17 +53,21 @@ rendering, or sensor timing:
 ./scripts/sim-up --down
 ```
 
-
-
 ### Host development
 
 ```bash
 make install
 make demo                         # server + mock adapter + UI
-make test-ui
+make install-agent                # optional Cortex tests
 make test
 ```
 
+
+### IDEaS simulation pretest
+
+The optional [experimenter console and participant gateway](scripts/IDEAS-DEMO.md)
+pair one browser with an isolated simulated fleet. Review the lab service,
+network isolation and capture prerequisites before using managed trials.
 
 ## Architecture
 

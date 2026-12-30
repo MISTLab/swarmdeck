@@ -1,14 +1,34 @@
 # Simulation
 
-in a fork that adds a Filament-based photorealism medium and a Jolt physics
+SwarmDeck uses an ARGoS fork that adds a Filament-based photorealism medium and a Jolt physics
 engine. The simulator publishes sensor data and continuous odometry; peer
 Swarm-SLAM and native MOLA provide the single mapping pipeline.
 
 For the current timestamp contract, adapter/estimator optimizations, reproducible
 benchmarks, and tuning tradeoffs, see [Simulation performance](../operations/simulation-performance.md).
 
-## Why
+## Launch and inspect a simulation
 
+Use a dedicated checkout and Compose project. The launcher writes mission state
+and controls a reset supervisor. Start separate simulations only in isolated
+slots with separate sessions and ports. See [current stack](../operations/current-stack.md).
+
+```bash
+make build-sim RENDER=gpu SIM_ARGS=--dry-run
+make build-sim RENDER=gpu
+make up-sim RENDER=gpu SIM_ARGS=--no-build
+./scripts/sim-up --status
+make down-sim
+```
+
+The build-only path uses a temporary environment for Compose interpolation.
+It leaves the mission, supervisor and custom overlay untouched. Running
+`make up-sim` starts the selected services, including the server and UI.
+`make down-sim` stops the supervisor and removes the selected containers,
+preserving volumes. For software rendering omit `RENDER=gpu`. Use
+`SCENARIO=3robot ODOMETRY=drift` for the smaller synthetic workload.
+
+## Why
 
 **Camera images were not photographs.** The detection pipeline (prompted YOLOE,
 depth projection, operator review) is a headline feature, and the classes in
@@ -54,7 +74,7 @@ cameras.
 └─────────────────────────────────────────────┘
 ```
 
-Three containers around one volume. The split is not incidental: Fast-LIVO2
+The simulator, bridge and estimator share one runtime volume. Fast-LIVO2
 runs in its own container on ROS 2 and the rest of the stack is Jazzy, and
 they never have to interoperate over DDS, because the estimator's answer returns through
 ARGoS as an ordinary `CCI_OdometrySensor` reading rather than over DDS. The
@@ -125,6 +145,7 @@ same table whether a world is prebuilt or procedural.
 
 2. **Amazon Lumberyard Bistro (`world: bistro`)**:
    - Configured in `configs/4robot_bistro.yaml`, `configs/3robot_bistro.yaml`, `configs/bistro.yaml`.
+   - Set `SWARMDECK_BISTRO_DIR` to the absolute path of the Bistro assets directory for both local tests and Compose.
    - Uses the realistic Parisian street scene (`bistro_exterior.glb`) from `argos3-examples/experiments/bistro_exploration`.
    - The glTF geometry is loaded directly into Jolt physics as a
      `<mesh id="world_mesh">` entity, at exactly the position, orientation and
@@ -218,7 +239,7 @@ Set in `make_argos_session.py`, and not free choices.
 
 | Setting | Value | Why |
 |---|---|---|
-| `ticks_per_second` | 100 | Ultra-Fusion's `make_profile.py` derives IMU noise densities that scale by `sqrt(rate)`; a 10x rate error is a 3.16x noise error it cannot see. |
+| `ticks_per_second` | 100 | The estimator's `make_profile.py` derives IMU noise densities that scale by `sqrt(rate)`; a 10x rate error is a 3.16x noise error it cannot see. |
 | lidar | 10 Hz | What a VLP-16 spins at. `framerate_divider="10"`. |
 | camera | 5 Hz | Matches the adapter's JPEG preview budget. Resolution, not rate, is the main render-cost dial. |
 | bridge exchange | 10 Hz | What ROS sees, and the `/clock` rate. |
@@ -253,29 +274,14 @@ one `[INFO] Photorealism: no visual model for entity type` line.
 
 ## Odometry
 
-`<odometry implementation="external" medium="uf"/>`. The pose is whatever
-Ultra-Fusion estimated from the simulated IMU, 17-ring lidar and wheel encoders,
-so it drifts the way a real front-end drifts.
-
-Three consequences worth stating plainly:
-
-- **No EKF.** `robot_localization` is not launched on this path. The pose
-  arrives already fused and the bridge is the only publisher of
-  `odom -> base_link`; a filter on top would add latency and double-count the
-- **`alignment="none"`.** Each robot's estimate starts at its own origin, as a
-  real robot's does. `alignment="ground_truth"` would put the whole fleet in a
-  shared frame, which is exactly what `swarmdeck-slam` exists to recover.
-- **A reset cannot re-zero it.** Ultra-Fusion runs outside ARGoS and has no
-  reset input. Its frame carries on and the teleport appears as a
-  discontinuity; the SLAM reset in the next step starts a fresh map anchored at
-  whatever `odom` then reads, so the offset lands in `map -> odom` rather than
-  accumulating. Faking a re-zero would put a step in `odom` that the estimator
-  does not know about, and SLAM would integrate it as motion.
-
-The extrinsics Ultra-Fusion corrects for are read out of the generated
-experiment by `deploy/docker/ultrafusion/argos_mounts.py`, per robot. The
-upstream tooling takes one fleet-wide `LIDAR_IN_BODY`, which is correct for a
-homogeneous fleet and a fixed, invisible bias on three quarters of this one.
+The external estimator uses `<odometry implementation="external" medium="uf"/>`.
+The historical medium name also identifies the Fast-LIVO2 socket. Each
+robot runs an estimator in its own local frame. The bridge publishes
+`odom -> base_link`. Peer Swarm-SLAM supplies corrections as data.
+The generated experiment provides sensor mounts to
+`deploy/docker/fast_livo2/argos_mounts.py`. Keep the robot profiles and
+simulation mounts consistent. Use the reset supervisor for a fresh mission
+so all participating processes move to the same epoch.
 
 The ROS bridge converts the ARGoS origin pose to the physical `base_link`:
 it rotates the per-platform base-height offset with the full normalized
@@ -410,7 +416,7 @@ laptop with the Intel iGPU:
 
 Two independent savings. Almost all of the cost is per robot (a SLAM Toolbox
 instance, a Nav2 stack, an odometry estimator and a set of rendered sensors
-each), and `odometry:=drift` takes Ultra-Fusion out of the lockstep exchange
+each), and `odometry:=drift` takes the external estimator out of the lockstep exchange
 entirely, so the `ultrafusion` service is not started at all.
 
 `configs/3robot.yaml` keeps one of every platform rather than dropping a robot
@@ -423,7 +429,7 @@ unless the scenario sets `simulation.odometry_drift_percent`, and then with a
 heading that wanders as a random walk of the stated size (0.2 in the fleet
 scenarios: about 0.2 % of the path at 400 m, as a real lidar-inertial
 odometry; `docs/operations/known-issues.md` has the measurement). It cannot slip a wheel against an obstacle, lose a scan to geometric
-degeneracy, or fail to converge, and those are the failures `swarmdeck-slam`
+degeneracy, or fail to converge, and those are the failures peer Swarm-SLAM
 exists to survive. A map made this way says the pipeline runs; it does not say
 the pipeline works. Use `make up-argos` before believing anything about mapping
 quality.
@@ -461,8 +467,7 @@ sudo sysctl -w net.core.rmem_max=8388608     # 7 MB DDS buffers, plus headroom
 so a container inherits the host's value and cannot raise it. Docker will not
 even create a container that asks to. Below roughly 7 MB, Fast DDS quietly
 hands out smaller buffers, most lidar revolutions never reassemble, and
-Ultra-Fusion looks like it diverged. `run_uf.sh` reads the value at startup and
-says so either way.
+the estimator can appear to diverge.
 
 ## Verification
 

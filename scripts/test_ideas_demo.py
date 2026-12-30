@@ -232,6 +232,84 @@ def test_access_and_trial_deadline(gate):
     assert client.post("/receipt", headers=AUTH, json={}).status_code == 200
 
 
+def test_runtime_pause_blocks_data_and_commands_without_revoking_pairing(gate):
+    client, state, sim = gate
+    status = 503
+
+    def check(meta, owner):
+        assert meta is state.meta and owner == "run-a"
+        return status
+
+    state.runtime = SimpleNamespace(access_status=check)
+    response = client.post("/status", headers=AUTH, json={})
+    assert response.status_code == 503 and "set-cookie" not in response.headers
+    status = 200
+    pair(client)
+    state.phase = "running"
+    before = len(sim.requests)
+    for status in (503, 409):
+        for path in (LIVE, "/api/map/status", "/hls/robot_0/video1_stream.m3u8"):
+            response = client.get(path)
+            assert response.status_code == status
+            assert ("retry-after" in response.headers) == (status == 503)
+        assert (
+            client.post(LIVE + "/goal", json={"robot_id": "robot_0"}).status_code
+            == status
+        )
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect("ws://127.0.0.1:5294/ws"),
+        ):
+            pass
+    assert len(sim.requests) == before
+    assert client.post("/status", headers=AUTH, json={}).status_code == 200
+    status = 200
+    assert client.get("/api/map/status").status_code == 200
+    status = 503
+    state.now = 30
+    assert client.get("/api/map/status").status_code == 403
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [("stale", 503), ("mission", 409), ("revoked", 403), ("deadline", 403)],
+)
+@pytest.mark.parametrize("path", ["/api/map/status", "/hls/robot_0/index.m3u8"])
+def test_discard_inflight_response_after_access_change(gate, path, failure, expected):
+    client, state, sim = gate
+    pair(client)
+    state.phase = "running"
+    state.runtime = SimpleNamespace(access_status=lambda meta, owner: 200)
+
+    def change(request):
+        if failure == "revoked":
+            state.operator = "replacement"
+        elif failure == "deadline":
+            state.now = 30
+        else:
+            state.runtime.access_status = lambda meta, owner: expected
+        if path.startswith("/hls/"):
+            return httpx.Response(302, headers={"location": path + "?part=2"})
+        return httpx.Response(200, content=b"private")
+
+    sim.video = sim.handler = change
+    response = client.get(path)
+    assert response.status_code == expected and not response.content
+    assert sum(r.url.path == path for r in sim.requests) == 1
+
+
+def test_fleet_transport_error_is_retryable_without_forwarding_goal(gate):
+    client, state, sim = gate
+    pair(client)
+    state.phase = "running"
+    sim.fleet = None
+    response = client.post(LIVE + "/goal", json={"robot_id": "robot_0"})
+    assert response.status_code == 503 and response.headers["retry-after"] == "1"
+    assert not any(r.url.path.endswith("/goal") for r in sim.requests)
+    sim.fleet = {"robots": [robot()]}
+    assert client.get("/api/map/status").status_code == 200
+
+
 def test_goal_policy_enforced_at_gateway(gate):
     client, state, sim = gate
     pair(client)
@@ -506,3 +584,19 @@ def test_idle_socket_revalidates_fleet(gate):
         with pytest.raises(WebSocketDisconnect):
             socket.receive_json()
     assert sim.closed
+
+
+def test_delayed_verification_never_renews_access(gate, monkeypatch):
+    client, state, sim = gate
+    timestamps = iter([10, 13, 14, 14, 14, 15, 18])
+    monkeypatch.setattr(
+        demo, "time", SimpleNamespace(monotonic=lambda: next(timestamps))
+    )
+    response = client.post("/status", json={}, headers=AUTH)
+    assert response.status_code == 503
+    assert "set-cookie" not in response.headers
+    pair(client)
+    state.phase = "running"
+    response = client.get("/api/map/status")
+    assert response.status_code == 503
+    assert not any(r.url.path == "/api/map/status" for r in sim.requests)

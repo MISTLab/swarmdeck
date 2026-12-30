@@ -58,7 +58,9 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     battery = DroneBattery(config.battery, config.cruise_mps)
     bridge.flight_config = config
     bridge.battery_model = battery
-    bridge.supervisor = FlightSupervisor(config, battery, time.monotonic())
+    # Use the same clock as _flight_tick. A host booted less than 1000 s
+    # ago would otherwise drain the battery on the first synthetic tick.
+    bridge.supervisor = FlightSupervisor(config, battery, drone_module.time.monotonic())
     bridge.supervisor._machine.state = state
     bridge.ground = GroundPatchMap()
     bridge.obstacles = ObstacleCells()

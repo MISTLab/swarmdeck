@@ -19,6 +19,7 @@ peer Swarm-SLAM, native MOLA, MGG path and starts the matching reset supervisor.
 
 | Topic | Document |
 |---|---|
+| IDEaS simulation setup, pairing, scoring and replay | [IDEaS pretest](../scripts/IDEAS-DEMO.md) |
 | Modes, launcher settings, frames and ownership, validation scope | [Current stack](operations/current-stack.md) |
 | Autonomous exploration for simulation and ROS 2 hardware | [MGG exploration](operations/mgg-exploration.md) |
 | Unattended full-run simulation trials and their metrics | [Simulation trials](operations/sim-trials.md) |

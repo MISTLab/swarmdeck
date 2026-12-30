@@ -1,6 +1,7 @@
 """Synthetic station clocks, authenticated-simulation boundaries, no SSH."""
 
 import json
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -149,3 +150,64 @@ def test_modified_scene_not_transferred(trial):
     with pytest.raises(ValueError):
         station.handle("/launch", {}, True)
     runtime.change.assert_not_called()
+
+
+def test_pause_during_unverified_telemetry_logs_edges_and_withholds_loss(trial):
+    station, runtime, tick, now = trial
+    tick(0)
+    station.handle("/start", {}, True)
+    tick(0.1)
+    runtime.fleet = None
+    now[0] = 0.5
+    station.expire()
+    station.expire()
+    assert runtime.access_status(station.meta, "one") == 503
+    tick(1)
+    tick(1.1, owner="other")
+    assert runtime.access_status(station.meta, "one") == 409
+    tick(2.9)
+    assert runtime.access_status(station.meta, "one") == 200
+    now[0] = 3.1
+    station.expire()
+    data = json.loads(station.export["body"])
+    assert [
+        e["data"]["reason"] for e in data["events"] if e["kind"] == "simulator_access"
+    ] == [
+        "fleet_unavailable",
+        "recovered",
+        "identity_mismatch",
+        "recovered",
+    ]
+    assert data["mission_result"]["interrupted"]
+    assert data["mission_result"]["loss_cents"] is None
+
+
+def test_access_freshness_and_mission_fences(trial):
+    station, runtime, tick, now = trial
+    tick(0)
+    assert runtime.access_status(station.meta, "two") == 409
+    now[0] = 2.01
+    assert runtime.access_status(station.meta, "one") == 503
+    runtime.fleet = ({"robot_1", "robot_2"}, "one", 2.01)
+    assert runtime.access_status(station.meta, "one") == 409
+    tick(2.02, digest="0" * 64)
+    assert runtime.access_status(station.meta, "one") == 409
+
+
+def test_slow_probe_does_not_refresh_an_old_fleet(trial, monkeypatch):
+    station, runtime, tick, now = trial
+    tick(0)
+    client = Mock()
+    runtime.validate_fleet = lambda data: ({"robot_0", "robot_1"}, "one")
+
+    def delayed(*args, **kwargs):
+        tick(2.2)
+        runtime.done.set()
+        return Mock()
+
+    client.get.side_effect = delayed
+    monkeypatch.setattr(
+        "ideas_runtime.httpx.Client", lambda **kwargs: nullcontext(client)
+    )
+    runtime.probe()
+    assert runtime.access_status(station.meta, "one") == 503

@@ -71,13 +71,15 @@ class Runtime:
     def probe(self):
         with httpx.Client(trust_env=False, timeout=2) as client:
             while not self.done.is_set():
+                started = self.clock()
                 try:
                     data = (
                         client.get(self.backend + "/api/fleet")
                         .raise_for_status()
                         .json()
                     )
-                    sample = (*self.validate_fleet(data), self.clock())
+                    # The response may already be stale when it arrives.
+                    sample = (*self.validate_fleet(data), started)
                 except (
                     httpx.HTTPError,
                     KeyError,
@@ -94,7 +96,9 @@ class Runtime:
                             self.reader.stdin.flush()
                         except (OSError, ValueError):
                             pass
-                self.done.wait(0.8)
+                # Include network latency in the cadence. Keep failed probes
+                # fail-closed and avoid a burst of retries on a slow backend.
+                self.done.wait(max(0.2, 0.8 - (self.clock() - started)))
 
     def watch(self):
         while not self.done.is_set():
@@ -177,11 +181,14 @@ class Runtime:
                 if digest != meta["config_sha256"]:
                     detail = "Different scenario loaded. Launch this setup first."
                 elif (
-                    names == set(poses)
-                    and len(names) == meta["robots"]
-                    and owner == fleet_owner
-                    and self.clock() - min(received, verified) <= FRESH
+                    owner != fleet_owner
+                    or names != set(poses)
+                    or names != {f"robot_{i}" for i in range(meta["robots"])}
                 ):
+                    detail = "Waiting for matching mission and robot identities"
+                elif self.clock() - min(received, verified) > FRESH:
+                    detail = "Waiting for fresh simulator and fleet telemetry"
+                else:
                     return dict(
                         ready=True,
                         busy=False,
@@ -189,9 +196,24 @@ class Runtime:
                     )
             return dict(ready=False, busy=self.busy, detail=detail)
 
-    def matches(self, meta, owner):
+    def access_status(self, meta, owner):
+        """Classify transient transport loss separately from identity changes."""
         with self.guard:
-            return self.state(meta)["ready"] and owner == self.latest[1]
+            expected = {f"robot_{i}" for i in range(meta["robots"])}
+            if self.latest:
+                _, mission, digest, _, poses = self.latest
+                if (
+                    mission != owner
+                    or digest != meta["config_sha256"]
+                    or set(poses) != expected
+                ):
+                    return 409
+            if self.fleet and self.fleet[:2] != (expected, owner):
+                return 409
+            return 200 if self.state(meta)["ready"] else 503
+
+    def matches(self, meta, owner):
+        return self.access_status(meta, owner) == 200
 
     def change(self, payload):
         with self.guard:
@@ -235,6 +257,7 @@ class Runtime:
             self.cursor = self.sequence
             self.last_received = self.last_saved = None
             self.broken = False
+            self.last_access = 200
             station.meta["simulator_mission_id"] = self.owner
 
     def collect(self, station):
@@ -243,7 +266,25 @@ class Runtime:
         with self.guard:
             frames = [f for f in self.frames if f[0] > self.cursor]
             self.frames.clear()
-            valid = self.matches(station.meta, self.owner)
+            status = self.access_status(station.meta, self.owner)
+            valid = status == 200
+            if status != self.last_access:
+                # Record only transitions. No credentials or raw fleet data.
+                if valid:
+                    reason = "recovered"
+                elif status == 409:
+                    reason = "identity_mismatch"
+                elif not self.fleet:
+                    reason = "fleet_unavailable"
+                elif not self.latest:
+                    reason = "reader_unavailable"
+                elif self.clock() - self.fleet[2] > FRESH:
+                    reason = "fleet_stale"
+                else:
+                    reason = "reader_stale"
+        if status != self.last_access:
+            station.append("simulator_access", {"status": status, "reason": reason})
+            self.last_access = status
         if not valid:
             self.broken = True
         for seq, received, owner, digest, stamp, poses in frames:
