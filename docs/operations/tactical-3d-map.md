@@ -10,12 +10,16 @@ metres and Z is up. A local robot cloud is transformed into world coordinates
 for agreement with robot overlays and navigation goals.
 
 - **Voxels:** instanced occupied cells, automatically coarsened to fit the budget.
-- **Mesh:** triangle boundary of those occupied cells; internal faces are removed.
-  This is a block surface mesh, not a watertight TSDF or a photogrammetric mesh.
+- **Mesh:** surface triangles joining neighboring occupied samples in XY, XZ
+  and YZ projections. Both outer sides of each column are retained, with at most
+  two cells of depth variation per triangle. Missing neighbors leave gaps.
+  This bounded approximation preserves horizontal and vertical surfaces; it is
+  not a watertight TSDF or a photogrammetric mesh.
 - **Points:** the measured cloud, with elevation, team, or calibrated camera color.
 - **Gaussians:** a published reconstruction, rendered with projected anisotropic
-  covariance and alpha blending. Missing reconstructions show an explicit status.
-  The initial integration supports world-aligned global reconstructions only.
+  covariance and alpha blending, qualified for the selected component or legacy
+  world frame. Missing reconstructions show an explicitly labeled point-cloud
+  proxy. Selecting this mode does not train a model.
 
 Left drag orbits, right/middle drag pans, scroll zooms, and left click selects a
 robot. Shift-click adds to selection. Navigation mode sends ground-plane X/Y
@@ -29,6 +33,11 @@ map to inspect interiors. It does not change robot navigation maps.
 | Low power (default) | 60,000 | 8,000 | 30,000 | 1 | 30 |
 | Balanced | 160,000 | 20,000 | 80,000 | 1.5 | 45 |
 | High detail | 300,000 | 40,000 | 150,000 | 2 | 60 |
+
+Rendering is on demand: a scene change requests a draw, and movement or camera
+interaction uses the profile's FPS cap. Decoration alone, such as a selected
+robot's reticle, draws at `DECORATION_FPS = 12`. A parked scene without animated
+decoration stops drawing; a hidden tab draws nothing.
 
 These are workload limits, not measured FPS guarantees. Shadows and multisample
 antialiasing are disabled. Geometry preparation and Gaussian sorting use workers.
@@ -44,6 +53,10 @@ pauses behind the 3D view. Three.js is loaded when 3D is first opened. Switching
 to 2D retains the bounded 3D scene, camera, and display settings while stopping
 its animation loop and map requests. Returning to 3D immediately resumes the
 loaded tactical map, including when the server returns 304 or is unavailable.
+
+Robot trails are recorded from telemetry in both map views. A source registration
+change beyond 1 mm or 1 mrad clears that robot's trail rather than mixing world
+points from different registrations into a fictitious path.
 
 The server accumulates Robot SLAM clouds in each robot's own map frame on a
 10 cm voxel lattice. A new registered scan adds coverage instead of replacing
@@ -77,74 +90,43 @@ bounds close-up overdraw. This reduces fidelity relative to UMAMI's CUDA viewer.
 
 ## Colorize LiDAR with camera images
 
-Both hardware adapters color registered LiDAR scans and accepted optimized
-keyframes. Botman, Aslan, and TARS enable this in their profiles:
+In peer mapping deployments, the mapper stores qualified camera color in
+`application/vnd.swarmdeck.xyzrgba-f32-u8.v1` chunks. The 16-byte header contains
+`SDRGB1\0\0` and a little-endian uint64 point count, followed by packed XYZ
+float32 values and then RGBA bytes in the same point order. Alpha zero means no
+qualified camera observation. The unchanged XYZ-only encoding remains valid;
+server and native MOLA consumers can use either geometry format. Mixed chunks
+use measured color where present and gray elsewhere.
 
-```yaml
-topics:
-  camera_compressed: /oak/rgb/image_raw/compressed
-  camera_color_info: /oak/rgb/camera_info
-map_color:
-  enabled: true
-  max_age_s: 0.05
-  history_s: 2.0
-  camera_frame: oak_rgb_camera_optical_frame
-```
+The bridge selects raw or frontend geometry before projecting colors, so pixel
+associations stay aligned with stored points. RGB/depth stamps must agree within
+50 ms, and RGB must be within 250 ms of the scan. CameraInfo and image frames
+must agree and TF is sampled at capture time. ARGoS explicitly uses its body-axis
+camera convention; hardware defaults to the optical convention. A missing or
+incompatible observation suppresses color without discarding geometry.
 
-Use the **RGB** CameraInfo for the actual image pixels, not depth CameraInfo.
-The projector supports rectified pinhole images and raw `plumb_bob` /
-`rational_polynomial` distortion. A mismatched size/frame, unsupported lens
-model, missing capture-time TF, or stale image suppresses color while geometry
-continues. `camera_frame` is optional when both image and CameraInfo carry the
-same frame. It explicitly permits an empty CameraInfo frame (observed on OAK);
-it never overrides a conflicting nonempty frame.
+For `docker-compose.robot-peer.yml`, set `SWARMDECK_COLOR_TOPIC`,
+`SWARMDECK_DEPTH_TOPIC`, and `SWARMDECK_COLOR_INFO_TOPIC` when the camera does
+not publish under `/<sensor namespace>/camera/`. Set `SWARMDECK_COLOR_FRAME`
+only when message headers omit the calibrated camera frame. Hardware camera
+frames use optical axes by default; set `SWARMDECK_COLOR_FRAME_CONVENTION=body`
+only for a forward/left/up camera frame with a corresponding calibrated TF.
 
-Registered scans on the live fleet arrived 0.37–0.69 seconds behind the newest
-image. A two-second JPEG history selects the image nearest the **scan capture
-time**, retaining the strict 50 ms join tolerance. Storage is capped at 60 frames
-and 16 MiB, plus one decoded image. Decode/projection occurs only at the display
-upload interval (four seconds by default) or after a keyframe passes motion and
-novelty gates. On the three robot CPUs, paired-sample projection including JPEG
-decode took 13–25 ms; cached-image projection took 2–4 ms for 5k–12k display
-points. No camera frames are uploaded for this feature.
+Hardware adapters no longer color or upload registered scans and optimized
+keyframes. The former `map_color` profile block and `camera_color_info` adapter
+topic (it is still used to align detections with depth) do not enable map coloring. Configure the peer mapper's calibrated
+RGB/depth inputs above instead; hardware bring-up must qualify those inputs
+before measured Camera coloring is available. In the 3D viewer, select
+**Camera** once newly captured colored submaps arrive. Historical XYZ-only
+geometry is not colored retroactively.
 
-Capture-time TF must resolve **camera optical ← map**. Camera body axes and
-optical axes are different: do not apply the optical rotation twice. Botman's
-ChArUco solve yields `os_lidar ← oak_rgb_camera_optical_frame`; deployment needs
-`botman_base_link ← oak-d-base-frame`. The calibration exporter now composes
-the raw LiDAR's pi yaw and removes the driver's body-to-optical edge. The
-2026-09-08 profile correction preserves the measured extrinsic; it is not a
-new calibration. Aslan's mount remains approximate and needs measured board
-calibration for precise texture alignment.
-
-| Robot | RGB image / CameraInfo prefix | Optical frame |
-| --- | --- | --- |
-| Botman / Aslan | `/oak/rgb/image_raw/compressed`, `/oak/rgb/camera_info` | `oak_rgb_camera_optical_frame` |
-| TARS (ROS 1) | `/d400_arm/color/image_raw/compressed`, `/d400_arm/color/camera_info` | `d400_arm_color_optical_frame` |
-
-Run the passive check inside an adapter container with ROS sourced; it prints
-only visibility counts, projection timing, and failure reasons:
-
-```bash
-python3 /app/swarmdeck/scripts/check_map_color.py --ros 2 \
-  --config /app/swarmdeck/adapters/adapter_ros2/config/bunker.yaml
-# TARS: --ros 1 --config /app/swarmdeck/adapters/adapter_ros1/config/scout_mini.yaml
-```
-
-For a short-lived ROS 2 diagnostic, set `FASTRTPS_DEFAULT_PROFILES_FILE` to
-`/app/swarmdeck/deploy/dds/fastdds_udp_only.xml`; retain shared memory for the
-long-running adapter. Numeric visibility confirms the pipeline, but inspect a
-camera/LiDAR overlay or a calibration target to assess physical alignment.
-
-Only the nearest cloud surface per pixel is colored; unseen points remain
-neutral gray. Optimized keyframes carry an explicit visibility alpha mask.
-The server accumulates observed RGB and fills previously uncolored display
-voxels, retaining the first measured color. Historical global clouds are not
-painted using the current camera, and old XYZ-only optimized keyframes cannot
-be colored retroactively. Sparse LiDAR cannot guarantee occlusion rejection
-between its returns; the shared projector also accepts aligned metric depth
-for stronger visibility checking. In the 3D viewer, select **Camera** under
-coloring once RGB observations arrive.
+Onboard component replicas use an optional, versioned colored geometry chunk:
+`application/vnd.swarmdeck.xyzrgba-f32-u8.v1`. Its 16-byte header contains
+`SDRGB1\0\0` and a little-endian uint64 point count, followed by planar float32
+XYZ and uint8 RGBA arrays. Alpha records whether camera, depth, timestamps, and
+TF qualified that point. Existing `xyz-f32.v1` chunks remain valid and display
+without Camera coloring until a newly captured colored submap is published;
+colors are never inferred for historical geometry.
 
 Legacy XYZ uploads remain accepted. `POST /api/adapter/cloud?robot_id=...&format=xyzrgb32`
 accepts zlib-compressed planar data: N little-endian float32 XYZ triples followed

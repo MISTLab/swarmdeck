@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { robotDisplayName } from '$lib/robotDisplayName';
-import type { MapRobot } from '../map2d/mapLayers';
+import type { MapRobot } from '../map/mapRobot';
+import { RobotPresenceTracker } from './robotPresence';
+import { markerHeights, type MarkerHeights } from './droneMarker';
 
 export interface Robot3DEntry {
   id: string;
@@ -13,11 +15,25 @@ export interface Robot3DEntry {
   sensorCone: THREE.Mesh;
   footprintMesh: THREE.LineSegments;
   labelSprite: THREE.Sprite | null;
+  /** A flying drone's line down to the ground under it, made on first use. */
+  shadowLine: THREE.Line | null;
 }
 
 export class Robot3DManager {
   public group = new THREE.Group();
+  /**
+   * A selected robot's reticle pulses with the clock, so the scene has to keep
+   * being drawn for it. It is the only marker here that animates on its own.
+   */
+  public animating = false;
+  /**
+   * A robot is being held through a short gap in the source frame. Its grace
+   * period is measured on the render clock, so frames have to keep coming for
+   * it to expire.
+   */
+  public retaining = false;
   private entries = new Map<string, Robot3DEntry>();
+  private presence = new RobotPresenceTracker(3);
 
   /**
    * Updates all 3D robots from the current fleet state.
@@ -28,14 +44,24 @@ export class Robot3DManager {
       showSensors: boolean;
       showLabels: boolean;
       time: number;
-      getGroundZ?: (x: number, y: number) => number;
+      getGroundZ?: (x: number, y: number) => number | undefined;
       markerScale?: (position: THREE.Vector3, selected: boolean) => number;
+      sourceIdentity?: string;
     }
   ) {
-    const activeIds = new Set<string>();
+    const presence = this.presence.update(
+      robots.map((robot) => robot.robot_id), options.time, options.sourceIdentity ?? 'live'
+    );
+    if (presence.reset) {
+      for (const entry of this.entries.values()) {
+        this.group.remove(entry.group);
+        this.disposeEntry(entry);
+      }
+      this.entries.clear();
+    }
 
+    this.animating = false;
     for (const robot of robots) {
-      activeIds.add(robot.robot_id);
       let entry = this.entries.get(robot.robot_id);
       if (!entry) {
         entry = this.createRobot3D(robot);
@@ -44,11 +70,14 @@ export class Robot3DManager {
       }
 
       const isSelected = fleet.isSelected(robot.robot_id);
+      if (isSelected) this.animating = true;
 
-      // Position in world coordinates: x, y, floor clearance
-      // Snaps to real terrain or cave ground elevation if available
-      const groundZ = options.getGroundZ ? options.getGroundZ(robot.pose.x, robot.pose.y) : 0.0;
-      entry.group.position.set(robot.pose.x, robot.pose.y, groundZ);
+      // Position in world coordinates: use the robot's 3D pose Z when finite,
+      // falling back to sampled terrain elevation only when Z is absent.
+      const groundZ = options.getGroundZ ? options.getGroundZ(robot.pose.x, robot.pose.y) : undefined;
+      const heights = markerHeights(robot.pose.z, groundZ, Boolean(robot.flight));
+      entry.group.position.set(robot.pose.x, robot.pose.y, heights.bodyZ);
+      this.updateShadowLine(entry, heights);
       entry.group.rotation.set(0, 0, robot.pose.yaw);
 
       const scale = options.markerScale?.(entry.group.position, isSelected) ?? 1;
@@ -79,14 +108,17 @@ export class Robot3DManager {
       }
     }
 
-    // Remove any robots that have departed
+    // Membership and live replica snapshots can briefly miss a robot while a
+    // new frame is published. Retain the last pose through those short gaps.
     for (const [id, entry] of this.entries.entries()) {
-      if (!activeIds.has(id)) {
+      if (!presence.visible.has(id)) {
         this.group.remove(entry.group);
         this.disposeEntry(entry);
         this.entries.delete(id);
       }
     }
+    const present = new Set(robots.map((robot) => robot.robot_id));
+    this.retaining = [...this.entries.keys()].some((id) => !present.has(id));
   }
 
   private createRobot3D(robot: MapRobot): Robot3DEntry {
@@ -123,8 +155,8 @@ export class Robot3DManager {
     // Raise chevron above the chassis
     chevronGeo.translate(0, 0, 0.12);
 
-    // Use the transparent render queue at full opacity so terrain, costmaps,
-    // and splats cannot cover the fill while leaving only its outline visible.
+    // Use the transparent render queue at full opacity so terrain and splats
+    // cannot cover the fill while leaving only its outline visible.
     const chevronMat = new THREE.MeshBasicMaterial({
       color: threeColor,
       transparent: true, opacity: 1,
@@ -264,8 +296,35 @@ export class Robot3DManager {
       selectedRingMesh,
       sensorCone,
       footprintMesh,
-      labelSprite
+      labelSprite,
+      shadowLine: null
     };
+  }
+
+  /** A drone's height, as a dashed line down to the ground under it. */
+  private updateShadowLine(entry: Robot3DEntry, heights: MarkerHeights) {
+    if (heights.shadowBottom === null) {
+      if (entry.shadowLine) entry.shadowLine.visible = false;
+      return;
+    }
+    if (!entry.shadowLine) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
+      const material = new THREE.LineDashedMaterial({
+        color: new THREE.Color(fleet.colorOf(entry.id)),
+        dashSize: 0.15,
+        gapSize: 0.1,
+        transparent: true,
+        opacity: 0.8
+      });
+      entry.shadowLine = new THREE.Line(geometry, material);
+      entry.group.add(entry.shadowLine);
+    }
+    const positions = entry.shadowLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+    positions.setZ(1, heights.shadowBottom - heights.bodyZ);
+    positions.needsUpdate = true;
+    entry.shadowLine.computeLineDistances();
+    entry.shadowLine.visible = true;
   }
 
   private createNameplateSprite(id: string, colorHex: string): THREE.Sprite {
@@ -324,5 +383,8 @@ export class Robot3DManager {
       this.disposeEntry(entry);
     }
     this.entries.clear();
+    this.presence.clear();
+    this.animating = false;
+    this.retaining = false;
   }
 }

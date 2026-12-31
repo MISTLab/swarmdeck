@@ -1,63 +1,181 @@
 # Swarm-SLAM, lidar front end, for the SwarmDeck fleet.
 #
 # Keys and structure taken from upstream's own `kitti_lidar.yaml` inside a built
-# cslam workspace, not from documentation — an earlier version of this file was
+# cslam workspace, not from documentation (an earlier version of this file was
 # written from the docs and had invented half its parameter names, which ROS 2
-# would have accepted in silence.
+# would have accepted in silence).
 #
-# Topics are relative and the nodes run namespaced per robot, so `odom_icp`
-# resolves to `/robot_N/odom_icp`.
+# Topics are relative and peer.launch.py supplies normalized odometry paths.
 /**:
   ros__parameters:
     frontend:
       sensor_type: "lidar"
-      # The lidar odometry from slam_rtabmap.launch.py, NOT the wheel topic on
-      # <ns>/odom. cslam integrates whatever it is given here as the motion
-      # prior between keyframes, so handing it wheel odometry would feed the
-      # pose graph the one channel that cannot observe slip.
-      # Overridden by cslam.launch.py with ABSOLUTE paths into the fleet's
-      # namespace (`/robot_N/...`). These relative defaults would resolve under
-      # cslam's own `/rN` namespace, where nothing publishes.
-      odom_topic: "odom_icp"
+      odom_topic: "odom"
       pointcloud_topic: "scan/points"
-      # 0.2 m rather than KITTI's 0.5: this is a 24 m building with 6 m rooms,
-      # and at 0.5 m a doorway is three voxels wide.
+      # 0.2 m rather than KITTI's 0.5: the indoor world this fleet started in is
+      # a 24 m building with 6 m rooms, and at 0.5 m a doorway is three voxels
+      # wide. It stays at 0.2 on ARGoS Bistro's streets because it is no longer
+      # only a downsample: cslam passes it as TEASER++'s `noise_bound`, as ICP's
+      # maximum correspondence distance, and therefore as the length scale of the
+      # `registration_min_overlap` gate below. Changing it invalidates that
+      # gate's measured threshold.
       voxel_size: 0.2
-      # TEASER++ inliers required before a candidate becomes a VERIFIED
-      # inter-robot closure. This and `similarity_threshold` below are the two
-      # knobs that decide the accuracy of the whole collaborative map, and the
-      # trade-off between them was measured directly against Gazebo ground
-      # truth:
+      # TEASER++ maximum-clique inliers required before a candidate becomes a
+      # VERIFIED closure. This, `similarity_threshold` below, and
+      # `registration_min_overlap` are the whole admission chain, and they were
+      # measured together.
       #
-      #   inliers / similarity   pairs linked   error of merged robots
-      #   100 / 0.90 (upstream)      6 of 6      14.15 - 24.07 m
-      #   175 / 0.92                 5 of 6       0.50 - 40.71 m
-      #   250 / 0.95 (shipped)       1 of 6       0.73 -  3.07 m
+      # The previous pair of values, 250 and 0.95, came from the Gazebo and
+      # RTAB-Map stack and recorded the conclusion that accuracy was
+      # "monotonically inverse" to acceptance. On ARGoS Bistro neither half of
+      # that survives. `adapters/test/ros/cslam_admission_bench.py` replays two
+      # recorded four-robot Bistro missions through cslam's own ScanContext and
+      # TEASER++, with the range truncation and voxel downsample the peer front
+      # end really applies, and scores every accepted edge against the
+      # simulator's ground-truth poses. A false merge is an accepted edge whose
+      # implied relative pose is wrong by over 0.5 m or 5 degrees. Per mission,
+      # 186 descriptor-proposed cross-robot pairs plus 48 deliberately-distant
+      # control pairs, from 16 keyframes per robot:
       #
-      # Accuracy is MONOTONICALLY INVERSE to how many closures are accepted, so
-      # there is no happy middle: 175/0.92 still admitted a closure that put one
-      # robot 40 m out. Upstream's defaults merge everything and get everything
-      # wrong, because a false closure welds two pose graphs at the wrong place
-      # and the optimiser then spreads that error across both trajectories —
-      # making the merged answer worse than the un-merged one.
+      #   homogeneous mission        correct pairs   wrong-place pairs
+      #     ScanContext similarity   0.653 - 0.917     0.580 - 0.786
+      #     TEASER++ inlier clique      10 - 68           9 - 20
+      #     ICP overlap (fitness)    0.383 - 0.803     0.007 - 0.212
+      #     ICP inlier RMSE          0.088 - 0.132     0.101 - 0.144
+      #   heterogeneous mission, mount heights 0.45/0.72/0.72/0.97 and drift
+      #     ScanContext similarity   0.561 - 0.932     0.530 - 0.782
+      #     TEASER++ inlier clique      10 - 65           7 - 22
+      #     ICP overlap (fitness)    0.351 - 0.742     0.009 - 0.248
+      #     ICP inlier RMSE          0.103 - 0.130     0.106 - 0.146
       #
-      # This building is deliberately repetitive and the Swarm-SLAM paper
-      # attributes its own outliers to exactly that, "many similar-looking
-      # sections". So we ship the strict end: fewer robots merge, and the ones
-      # that do are right. That is the same trade this repo already makes in
-      # grid registration, which refuses rather than guessing.
-      registration_min_inliers: 250
+      #   setting                    accepted  linked  false  error of merge
+      #   homogeneous
+      #     0.95 / 250      (was)        0      0 of 6    0    -
+      #     0.90 / 100  (upstream)       0      0 of 6    0    -
+      #     0.70 /  18  (no overlap)   117      6 of 6    1    up to 0.34 m
+      #     0.70 /  12  (no overlap)   126      6 of 6    3    plus 26 of the
+      #                                                       48 far controls
+      #     0.70 /  18 + overlap 0.40  115      6 of 6    0    0.003 - 0.234 m
+      #                                                       0.05 - 2.81 deg
+      #   heterogeneous
+      #     0.95 / 250      (was)        0      0 of 6    0    -
+      #     0.90 / 100  (upstream)       0      0 of 6    0    -
+      #     0.70 /  18  (no overlap)   111      6 of 6    4    up to 2.91 m
+      #     0.70 /  12  (no overlap)   116      6 of 6    4    plus 2 far
+      #                                                       controls
+      #     0.70 /  18 + overlap 0.40  105      6 of 6    0    0.005 - 0.476 m
+      #                                                       0.12 - 2.92 deg
+      #
+      # Heterogeneity and drift are a real second-order effect and nothing more:
+      # they roughly double the residual error of a correct merge and produce
+      # seven marginal registrations instead of one, but they do not move the
+      # gate, and every one of the six robot pairs still links.
+      #
+      # Two separate things had moved. Bistro keyframes are 30 m truncated
+      # outdoor street scans, and the highest ScanContext similarity reached by
+      # any pair in either mission was 0.932, between two robots 0.48 m apart,
+      # so the descriptor gate alone rejected every candidate that ever
+      # existed before any geometry ran at all. And
+      # `deploy/patches/cslam-registration-budget.patch` caps the correspondence
+      # set at 1000 pairs to bound PMC, which turned "250 inliers" from an
+      # absolute count out of an unbounded set into a demand for a 25 % clique
+      # of a capped one. The patch that bounded the solver silently invalidated
+      # the threshold it shares this file with.
+      #
+      # The inlier count on its own cannot be relaxed safely: correct pairs run
+      # down to 10 inliers while wrong-place pairs run up to 20, so the two
+      # overlap and dropping the threshold far enough to catch real encounters
+      # also admits 26 of the 48 deliberately-distant control pairs. Hence the
+      # overlap gate below, which does separate them.
+      registration_min_inliers: 18
+      # Post-refinement overlap the closure must explain, added by
+      # `deploy/patches/cslam-registration-overlap.patch`. Upstream has no
+      # residual or overlap check at all: the inlier clique is the only test,
+      # and the Open3D refinement that follows it is published unconditionally.
+      #
+      # Open3D's `fitness` is the fraction of source points that find a
+      # correspondence within `voxel_size` after refinement, so it measures how
+      # much shared surface the published pose actually accounts for. In the
+      # table above it separates with a margin on both missions: no pair wrong
+      # by more than 2 m ever exceeds 0.248, while correct pairs start at 0.351.
+      # 0.40 sits above that gap and also sheds the marginal registrations, the
+      # genuine 2 to 3 m encounters that came out 0.5 to 0.6 m off. The cost is
+      # recall, not accuracy: it drops 2 correct closures of 117 on the
+      # homogeneous mission and 6 of 111 on the heterogeneous one, out of more
+      # than a hundred that remain.
+      #
+      # Note `inlier_rmse` is NOT the quantity to gate on, even though it is the
+      # obvious analogue of the central pipeline's `max_mean_error`. It is
+      # conditioned on correspondences already being within `voxel_size`, so it
+      # reads 0.09 - 0.14 m whether the pair is right or 30 m wrong.
+      #
+      # The same gate applies to intra-robot closures, and 18 measured intra
+      # candidates say it helps there too: the 15 true revisits scored 0.402 to
+      # 1.000 and the 3 the descriptor proposed 9 to 23 m apart scored 0.115 to
+      # 0.159. The margin is thinner than on the inter-robot side, though: the
+      # tightest true revisit, 2.1 m of parallax, came in at 0.402. Raise this
+      # threshold only with intra-robot recall re-measured alongside.
+      registration_min_overlap: 0.40
+      # Intra-robot registration must remain plausible against the keyframe
+      # odometry. The envelope grows with travelled odometry path and reported
+      # covariance, so a real accumulated-drift correction remains admissible;
+      # the 0.5 rad rotation cap rejects 90/180 degree repetitive-tunnel
+      # aliases while retaining full SE3 slope corrections below that bound.
+      registration_odom_consistency_max_sigma: 5.0
+      registration_odom_translation_floor_m: 0.25
+      # Hardware default pending drift qualification. peer.launch.py overrides
+      # floor/slope/cap to 0.2 m / 0.002 m/m / 1 m only for the simulation
+      # capture provider (run-13: 525/525 good kept, 34/34 slides refused); see
+      # docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
+      registration_odom_translation_sigma_per_m: 0.10
+      registration_odom_max_translation_error_m: 0.0  # hardware: uncapped
+      registration_odom_rotation_floor_rad: 0.05
+      registration_odom_rotation_sigma_per_m: 0.005
+      registration_odom_max_rotation_error_rad: 0.5
       # Descriptors exchanged between robots. The paper's argument is that this
       # is the scarce resource, so it is a budget, not a firehose.
       inter_robot_loop_closure_budget: 5
       inter_robot_detection_period_sec: 5
+      # Run-8 exhausted the old lifetime cap in the first 36 s. The quota
+      # reserves in-flight slots per unordered pair and renews every 5 min.
+      # Novelty uses known local-odometry positions, not keyframe index or
+      # elapsed time; see deploy/cslam/README.md for the partition limitation.
+      inter_robot_closure_pair_cap: 0  # legacy parameter, superseded by quota
+      inter_robot_closure_quota: 2
+      inter_robot_closure_window_s: 300.0
+      inter_robot_closure_separation_m: 30.0
       max_queue_size: 10
-      # ScanContext cosine similarity a candidate must clear before it is even
-      # sent for geometric verification. See registration_min_inliers above for
-      # the measured trade-off; these two move together.
-      similarity_threshold: 0.95
+      # ScanContext similarity a candidate must clear before it is even sent for
+      # geometric verification, and the ONLY gate on intra-robot candidates too.
+      # See registration_min_inliers above for the measurement.
+      #
+      # This is not a plain cosine of two descriptors: `distance_sc` maximises
+      # the mean per-sector cosine of two height profiles over every yaw shift,
+      # and every profile is all-positive because ScanContext offsets z by 2 m.
+      # That puts the whole useful range of the metric between roughly 0.53 and
+      # 0.93 on Bistro keyframes, which is why 0.95 admitted nothing at all.
+      #
+      # 0.70 is chosen for what it PRUNES, not for what it admits: the overlap
+      # gate is what separates correct from incorrect, and this threshold only
+      # decides how many pairs pay for a TEASER++ registration to find out. It
+      # drops the candidate set from 186 pairs to 127 and 117 on the two
+      # missions without losing a single robot pair from the merged component.
+      # Lowering it further costs CPU per keyframe and buys nothing; raising it
+      # towards 0.9 starts discarding real encounters, because the score tracks
+      # how alike the two scans look rather than how close the robots are. A
+      # correct pair 3.4 m apart scored 0.653 and one 7.0 m apart scored 0.561,
+      # while the best score in either mission was 0.932.
+      #
+      # Intra-robot verification can run one TEASER++ registration per keyframe;
+      # unlike inter-robot verification, it has no per-period budget. ARGoS now
+      # runs 1:1 at up to 0.6 m/s, so keyframes are not tens of seconds apart.
+      # Simulation uses 0.5 m spacing (~1.2 distance frames/s at maximum speed)
+      # to reduce descriptor, registration and mapping work. Keep this measured
+      # admission threshold; use the spacing override for a 0.25/0.5 m A/B test.
+      similarity_threshold: 0.70
       global_descriptors_topic: "global_descriptors"
       global_descriptor_technique: "scancontext"
+      # Hardware: 20 x 0.25 m. Simulation scales this to ceil(5 m / spacing).
       intra_loop_min_inbetween_keyframes: 20
       detection_publication_period_sec: 1.0
       detection_publication_max_elems_per_msg: 100
@@ -66,14 +184,66 @@
       # robots can pass through the same room without either holding a frame
       # from it, which is exactly the event the whole system exists to catch.
       #
-      # 0.25 rather than upstream's 0.5, because the simulated fleet is slow:
-      # running 12 cslam nodes alongside Gazebo and four RTAB-Map stacks drops
-      # the real-time factor far enough that robots cover ~1.4 cm of ground per
-      # wall-clock second. At 0.5 m spacing that is one keyframe per robot every
-      # ~36 s, which looks exactly like "cslam is producing nothing" for the
-      # first several minutes of a run. Halving it doubles the rate at which the
-      # graph — and therefore any inter-robot encounter — can accumulate.
+      # Hardware retains 0.25 m until qualified. peer.launch selects 0.5 m only
+      # for the simulation capture provider: ARGoS runs in real time, unlike the
+      # old slow Gazebo deployment that motivated this denser hardware default.
+      # SWARMDECK_CSLAM_KEYFRAME_SPACING_M overrides simulation spacing for A/B
+      # runs; its intra exclusion count scales to keep approximately 5 m travel.
       keyframe_generation_ratio_distance: 0.25
+      # Scene-change keyframes, added by
+      # `deploy/patches/cslam-scene-change-keyframe.patch`. Keyframes are earned
+      # by distance only, so a stationary robot keeps planning on a view that a
+      # neighbour has since driven out of: measured on Bistro, the robot parked
+      # 2 m behind another had no measured floor anywhere ahead and never moved.
+      # The signature is the minimum planar range in each of `bins` azimuth
+      # sectors; a new keyframe is taken when at least `fraction` of the sectors
+      # moved by more than `range_m` (or appeared or vanished), at most once per
+      # `min_period_s`. A Bunker 2 m away spans about 28 degrees, six of the 72
+      # sectors, so 0.05 (four sectors) catches it. A fraction of 0 disables it.
+      #
+      # The sectors are laid out in the odometry frame (the patch rotates each
+      # scan's azimuths by the odometry yaw before binning), not in the sensor
+      # frame. Measured 2026-09-17 on Benchbot (mission a72b1c3d, robot_3): with
+      # sensor-frame sectors a robot dithering inside 0.7 m by 0.4 m under a
+      # stuck local controller, yaw swinging 5 to 39 degrees, took a keyframe
+      # every 5.0 to 5.8 s for 160 s (27 of 51 keyframe steps under 0.2 m). On
+      # one of its stored keyframes a pure 5 degree yaw already moved four
+      # sectors by more than 0.5 m; translations up to 0.25 m moved at most
+      # three, so aligning with the heading is what makes the rule quiet while
+      # the robot rocks. A rocking amplitude above
+      # `keyframe_generation_ratio_distance` still earns a keyframe per swing
+      # from the distance rule, which compares against the last keyframe's
+      # position only and has no rotation term: robot_2's 121 keyframes in
+      # three minutes of recovery motion on 2026-09-16 predate this rule and
+      # can only have come from there (about 30 m of odometry path for 0.6 m
+      # of displacement).
+      keyframe_scene_change_fraction: 0.05
+      keyframe_scene_change_range_m: 0.5
+      keyframe_scene_change_bins: 72
+      keyframe_scene_change_min_period_s: 5.0
+      # Only returns within this range count, and a parked robot earns at
+      # most this many scene keyframes until it moves again. Measured
+      # 2026-09-18: a parked Spot took one every 5 s for two hours (1380
+      # keyframes, 1368 of them under 0.2 m apart) while the other robots
+      # drove through its 30 m field of view; its map outgrew the planner's
+      # point budget and it could not navigate at all.
+      # Only returns within this range count. 0.013 (one sector) and 20 m were
+      # tried on 2026-09-18 to re-observe the ground a departed neighbour hid;
+      # in three trials the return legs then completed 1, 0 and 1 of 4 against
+      # 2, 2 and 3 of 4 before, with new `known rise` refusals at the route
+      # start, so the earlier values stand until that is understood.
+      keyframe_scene_change_max_range_m: 8.0
+      # Twelve, not three: at the grouped start the neighbours leave one after
+      # another and each departure changes the 8 m scene a few times. With
+      # three, robot_1's map at the start froze with the lane behind the
+      # departed robot_0 unobserved (the Bunker's top is at the observer's
+      # lidar height, so it shadows the whole lane while it stands ahead),
+      # and its first goals were refused for want of mapped ground
+      # (2026-09-18). The 8 m range keeps distant traffic from spending them.
+      # Sixty, not twelve: with five robots the last in the queue spent its
+      # twelve on the others' departures and kept a map in which they still
+      # hid the gate, so it never found a frontier (2026-10-19).
+      keyframe_scene_change_max_stationary: 60
       # Gazebo does not hardware-sync the cloud and odometry.
       pointcloud_odom_approx_time_sync_s: 0.1
       use_vertex_cover_selection: true
@@ -88,6 +258,50 @@
       heartbeat_period_sec: 1.0
 
     backend:
+      # Only the simulation capture provider selects this model in peer.launch.
+      # Hardware preserves upstream noise; qualify drift before changing it.
+      use_simulation_model: false
+      noise:
+        hardware:
+          odometry_translation_floor_m: 0.1
+          odometry_rotation_floor_rad: 0.01
+          odometry_translation_per_m: 0.0
+          odometry_rotation_per_m: 0.0
+          closure_translation_m: 0.1
+          closure_rotation_rad: 0.01
+        simulation:
+          # sigma = floor + drift_per_m * measured 3-D keyframe step.
+          odometry_translation_floor_m: 0.002
+          odometry_rotation_floor_rad: 0.00034906585039886593  # 0.02 degrees
+          odometry_translation_per_m: 0.02
+          odometry_rotation_per_m: 0.003490658503988659  # 0.2 degrees/m
+          closure_translation_m: 0.4
+          closure_rotation_rad: 0.04363323129985824  # 2.5 degrees
+      # Optimizer-side gate. Hardware retains the conservative intra envelope;
+      # simulation selects the separately configured, measured drift envelope.
+      inter_robot_gate:
+        # Deliberately lenient finite hardware caps until real-drift qualification:
+        # 100 m translation; retain the intra gate's 0.5 rad rotation cap.
+        max_translation_error_m: 100.0
+        pcm_min_separation_m: 30.0
+        translation_floor_m: 0.25
+        translation_sigma_per_m: 0.10
+        rotation_floor_rad: 0.05
+        rotation_sigma_per_m: 0.005
+        max_sigma: 5.0
+        max_rotation_error_rad: 0.5
+        pcm_translation_m: 1.0
+        pcm_rotation_rad: 0.05235987755982989
+      inter_robot_gate_simulation:
+        max_translation_error_m: 5.0
+        pcm_min_separation_m: 30.0
+        # Run-13 replay: all four wrong admits refused, all 71 good kept.
+        translation_floor_m: 0.3
+        translation_sigma_per_m: 0.005
+        rotation_floor_rad: 0.03490658503988659  # 2 degrees (6-degree bound)
+        rotation_sigma_per_m: 0.00017453292519943296  # 0.01 degrees/m
+        max_sigma: 3.0
+        max_rotation_error_rad: 0.17453292519943295  # 10 degrees
       # 10 s before the first optimisation: with four robots meeting early there
       # is nothing to optimise until keyframes have actually accumulated.
       pose_graph_optimization_start_period_ms: 10000
@@ -96,6 +310,17 @@
       # Publishes the inter-robot transforms as TF, which is what lets each
       # adapter report poses already in the common frame.
       enable_broadcast_tf_frames: true
+      # Attitude prior (patch cslam-upright-prior): every pose keeps the
+      # gravity direction its odometry measured (gravity-aligned roll and
+      # pitch) within this sigma, so slopes, kerbs and bumps keep their
+      # measured attitude and yaw and translation stay free. Without it an
+      # inter-robot closure's pitch or roll error tilts a whole robot's frame
+      # (0.7 to 1.5 degrees on 2026-09-20), and a 1.5 degree tilt puts the
+      # shared floor 0.5 m off at 20 m from the frame origin, read by the
+      # planner as occupied or unknown ground. 0 disables. The same 0.01 rad
+      # as the odometry rotation sigma. The former upright_prior_level_max_rad
+      # gate is gone: the prior no longer forces poses level.
+      upright_prior_sigma_rad: 0.01
 
     evaluation:
       enable_logs: false

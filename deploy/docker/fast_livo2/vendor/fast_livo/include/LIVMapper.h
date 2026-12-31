@@ -15,6 +15,7 @@ which is included as part of this source code package.
 
 #include "IMU_Processing.h"
 #include "vio.h"
+#include "stamp_gate.h"
 #include "preprocess.h"
 #include <cv_bridge/cv_bridge.h>
 #include <image_transport/image_transport.h>
@@ -117,6 +118,17 @@ public:
   int vio_max_point_age = 0;
   bool vio_map_sliding_en = false;
   int path_max_poses = 0;   // 0 = unbounded (upstream)
+  // Stamp the odometry and its TF with the time of the state they carry (the
+  // LIO update time: the scan's end) instead of the publishing wall clock.
+  // false = upstream ros::Time::now().
+  bool odom_stamp_state_time = false;
+  // Drop a lidar scan whose start or end is not after the previous scan's
+  // (include/stamp_gate.h). false = upstream: queue it.
+  bool reject_nonprogressing_lidar = false;
+  StampGate lidar_stamp_gate;
+  // The published odometry's stamps strictly increase (with
+  // odom_stamp_state_time; the upstream wall-clock stamp is not gated).
+  StampGate odom_stamp_gate;
   // Input queues. Upstream leaves all three unbounded, so a sensor stall or a
   // clock desync turns into unbounded memory growth. 0 = unbounded (upstream).
   int max_img_buffer = 0, max_lidar_buffer = 0, max_imu_buffer = 0;

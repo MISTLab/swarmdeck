@@ -1,13 +1,43 @@
 import * as THREE from 'three';
-import { decalPose } from './mapFrames';
+import { padExclusionRings } from '../map/padExclusions';
+import { decalPose, mapFrameZ, routePositions, type MapPoint3D } from './mapFrames';
+import {
+  detectionPositionInFrame,
+  resolveNetworkOverlayFrame,
+  type FrameTransforms
+} from '../map/overlayFrame';
+import type { Pose } from '$lib/types/protocol';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { buildTacticalGridMesh } from './tacticalGrid';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { review } from '$lib/stores/review.svelte';
 import { detectionCatalog } from '$lib/stores/detection.svelte';
-import type { MapRobot } from '../map2d/mapLayers';
+import {
+  LayerDependencies,
+  goalDependencies,
+  loopDependencies,
+  pathDependencies,
+  trailDependencies
+} from './layerChanges';
+import { displayedRoute, type MapRobot } from '../map/mapRobot';
+
+/** A rally beacon and its guide line, kept between updates and moved in place. */
+interface GoalMarker {
+  beacon: THREE.Group;
+  outerRing: THREE.Mesh;
+  innerRing: THREE.Mesh;
+  line: THREE.Line;
+  colorHex: number;
+}
+
+/** One inter-robot closure line, kept between updates and moved in place. */
+interface LoopMarker {
+  line: THREE.Line;
+  positions: THREE.BufferAttribute;
+}
 
 export class Map3DLayers {
   public group = new THREE.Group();
@@ -15,22 +45,27 @@ export class Map3DLayers {
   // Sub-groups
   private gridGroup = new THREE.Group();
   private pathsGroup = new THREE.Group();
+  private padsGroup = new THREE.Group();
   private goalsGroup = new THREE.Group();
   private trailsGroup = new THREE.Group();
   private detectionsGroup = new THREE.Group();
   private loopClosuresGroup = new THREE.Group();
-  private costmapMesh: THREE.Mesh | null = null;
-  private networkMesh: THREE.Mesh | null = null;
-  private signatures = new Map<string, string>();
+  private networkGroup = new THREE.Group();
+  private networkMeshes = new Map<string, { mesh: THREE.Mesh; seq: number }>();
+  private goalMarkers = new Map<string, GoalMarker>();
+  private loopMarkers = new Map<string, LoopMarker>();
+  private dependencies = new LayerDependencies();
   public cursorReticle: THREE.Group;
 
   constructor() {
     this.group.add(this.gridGroup);
     this.group.add(this.pathsGroup);
+    this.group.add(this.padsGroup);
     this.group.add(this.goalsGroup);
     this.group.add(this.trailsGroup);
     this.group.add(this.detectionsGroup);
     this.group.add(this.loopClosuresGroup);
+    this.group.add(this.networkGroup);
 
     // Goal cursor reticle
     this.cursorReticle = this.createCursorReticle();
@@ -40,68 +75,24 @@ export class Map3DLayers {
   }
 
   /**
-   * Tactical terrain grid at z = 0.
+   * Tactical infinite terrain grid at z = 0.
    */
-  public buildTacticalGrid(size = 50, majorStep = 5, minorStep = 1) {
+  public buildTacticalGrid(size = 100000, majorStep = 5, minorStep = 1) {
     while (this.gridGroup.children.length) {
       const child = this.gridGroup.children[0];
       this.gridGroup.remove(child);
-      if (child instanceof THREE.LineSegments) {
-        child.geometry.dispose();
-        (child.material as THREE.Material).dispose();
+      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
+        child.geometry?.dispose();
+        if (Array.isArray(child.material)) {
+          child.material.forEach((m) => m.dispose());
+        } else {
+          (child.material as THREE.Material)?.dispose();
+        }
       }
     }
 
-    const minorPts: number[] = [];
-    const majorPts: number[] = [];
-    const half = size / 2;
-
-    for (let x = -half; x <= half; x += minorStep) {
-      const isMajor = Math.round(x) % majorStep === 0;
-      const target = isMajor ? majorPts : minorPts;
-      target.push(x, -half, 0.005, x, half, 0.005);
-    }
-    for (let y = -half; y <= half; y += minorStep) {
-      const isMajor = Math.round(y) % majorStep === 0;
-      const target = isMajor ? majorPts : minorPts;
-      target.push(-half, y, 0.005, half, y, 0.005);
-    }
-
-    // Minor lines: clean visible grid
-    const minorGeo = new THREE.BufferGeometry();
-    minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPts, 3));
-    const minorMat = new THREE.LineBasicMaterial({
-      color: 0x475569,
-      transparent: true,
-      opacity: 0.65
-    });
-    this.gridGroup.add(new THREE.LineSegments(minorGeo, minorMat));
-
-    // Major lines: bright tactical lines
-    const majorGeo = new THREE.BufferGeometry();
-    majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPts, 3));
-    const majorMat = new THREE.LineBasicMaterial({
-      color: 0x64748b,
-      transparent: true,
-      opacity: 0.9
-    });
-    this.gridGroup.add(new THREE.LineSegments(majorGeo, majorMat));
-
-    // Axis crosshairs at (0, 0)
-    const axisGeo = new THREE.BufferGeometry();
-    axisGeo.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(
-        [-half, 0, 0.008, half, 0, 0.008, 0, -half, 0.008, 0, half, 0.008],
-        3
-      )
-    );
-    const axisMat = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.9
-    });
-    this.gridGroup.add(new THREE.LineSegments(axisGeo, axisMat));
+    const mesh = buildTacticalGridMesh({ size, majorStep, minorStep });
+    this.gridGroup.add(mesh);
   }
 
   /**
@@ -144,152 +135,191 @@ export class Map3DLayers {
     showTrails: boolean;
     showPlans: boolean;
     showSensors: boolean;
-    showCostmap: boolean;
     showNetwork: boolean;
-    costmapKind: 'global' | 'local';
+    networkTransforms?: Record<string, Pose>;
+    detectionTransforms?: FrameTransforms;
     time: number;
     getGroundZ?: (x: number, y: number) => number;
   }) {
     this.gridGroup.visible = options.showGrid;
 
     // Rebuild only when source data changes. Animation never recreates geometry.
-    const changed = (key: string, value: unknown) => {
-      const signature = JSON.stringify(value);
-      if (this.signatures.get(key) === signature) return false;
-      this.signatures.set(key, signature);
-      return true;
-    };
     const robots = options.robots;
-    if (
-      changed('goals', [
-        options.showPlans,
-        robots.map((r) => [r.robot_id, r.pose, r.goal, r.nav_status, r.mode])
-      ])
-    )
+    const changed = (key: string, values: unknown[]) => this.dependencies.changed(key, values);
+    if (changed('pads', robots.flatMap(r => [r.robot_id, r.pad_exclusions])))
+      this.updatePads(robots, options.getGroundZ);
+    if (changed('goals', goalDependencies(robots, options.showPlans)))
       this.updateGoals(robots, options.showPlans, options.time, options.getGroundZ);
-    if (
-      changed('paths', [
-        options.showPlans,
-        fleet.selected,
-        robots.map((r) => [
-          r.robot_id,
-          r.nav_status,
-          r.mode,
-          r.goal,
-          r.planned_path,
-          r.global_planned_path,
-          r.local_planned_path
-        ])
-      ])
-    )
+    if (changed('paths', pathDependencies(robots, options.showPlans, fleet.selected)))
       this.updatePaths(robots, options.showPlans, options.getGroundZ);
-    if (
-      changed('trails', [
-        options.showTrails,
-        Array.from(options.trails).filter(([id]) => robots.some((r) => r.robot_id === id))
-      ])
-    )
+    if (changed('trails', trailDependencies(robots, options.trails, options.showTrails)))
       this.updateTrails(
         new Map(Array.from(options.trails).filter(([id]) => robots.some((r) => r.robot_id === id))),
         options.showTrails,
         options.getGroundZ
       );
+    const detectionFramesKey = options.detectionTransforms
+      ? JSON.stringify(
+          Object.entries(options.detectionTransforms)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([id, pose]) => [
+              id,
+              Math.round(pose.x * 1000),
+              Math.round(pose.y * 1000),
+              Math.round(pose.yaw * 10000)
+            ])
+        )
+      : '';
+    const enabledRobotsKey = fleet.robots
+      .filter((r) => fleet.isEnabled(r.robot_id))
+      .map((r) => r.robot_id)
+      .sort()
+      .join(',');
     if (
       changed('detections', [
         review.proposals,
         review.entities,
         review.selected,
-        review.highlighted
+        review.highlighted,
+        mapStore.viewMode,
+        mapStore.viewRobot,
+        enabledRobotsKey,
+        detectionFramesKey
       ])
     )
-      this.updateDetections(options.time, options.getGroundZ);
-    if (
-      changed('loops', [
-        options.showPlans,
-        mapStore.slamGraphs,
-        robots.map((r) => [r.robot_id, r.pose])
-      ])
-    )
+      this.updateDetections(options.time, options.getGroundZ, options.detectionTransforms);
+    if (changed('loops', loopDependencies(robots, options.showPlans, mapStore.slamGraphs)))
       this.updateLoopClosures(options.showPlans);
-    this.updateDecals(options.showCostmap, options.showNetwork, options.costmapKind);
+    this.updateNetworkDecal(
+      options.showNetwork,
+      robots,
+      options.getGroundZ,
+      options.networkTransforms
+    );
+  }
+
+  private updatePads(robots: MapRobot[], getGroundZ?: (x: number, y: number) => number) {
+    this.clearGroup(this.padsGroup);
+    for (const ring of padExclusionRings(robots)) {
+      const geometry = new THREE.BufferGeometry().setFromPoints(ring.map(p =>
+        new THREE.Vector3(p.x, p.y, mapFrameZ(p, getGroundZ) + 0.05)));
+      const material = new THREE.LineDashedMaterial({color: 0xf59e0b, dashSize: 0.2, gapSize: 0.1});
+      const line = new THREE.Line(geometry, material);
+      line.computeLineDistances();
+      this.padsGroup.add(line);
+    }
   }
 
   public invalidate() {
-    this.signatures.clear();
+    this.dependencies.clear();
+    for (const entry of this.networkMeshes.values()) entry.seq = -1;
   }
 
+  /**
+   * Rally beacons and their guide lines.
+   *
+   * A navigating robot moves its guide line every telemetry update, so the
+   * markers are created once per robot and then moved: rebuilding the rings,
+   * the pillar and their materials several times a second was pure churn for
+   * the GPU and the collector.
+   */
   private updateGoals(
     robots: MapRobot[],
     showPlans: boolean,
     time: number,
     getGroundZ?: (x: number, y: number) => number
   ) {
-    this.clearGroup(this.goalsGroup);
-    if (!showPlans) return;
+    const live = new Set<string>();
+    if (showPlans) {
+      for (const robot of robots) {
+        const goal = displayedRoute(robot).goal;
+        if (!goal) continue;
+        live.add(robot.robot_id);
 
-    for (const robot of robots) {
-      const isNavActive =
-        robot.nav_status === 'active' || robot.mode === 'nav' || Boolean(robot.goal);
-      if (!isNavActive || !robot.goal) continue;
+        const colorHex = new THREE.Color(fleet.colorOf(robot.robot_id)).getHex();
+        let marker = this.goalMarkers.get(robot.robot_id);
+        if (marker && marker.colorHex !== colorHex) {
+          this.removeGoalMarker(robot.robot_id, marker);
+          marker = undefined;
+        }
+        if (!marker) {
+          marker = this.createGoalMarker(colorHex);
+          this.goalMarkers.set(robot.robot_id, marker);
+          this.goalsGroup.add(marker.beacon, marker.line);
+        }
 
-      const color = new THREE.Color(fleet.colorOf(robot.robot_id));
-      const goalX = robot.goal.x;
-      const goalY = robot.goal.y;
-      const goalZ = getGroundZ ? getGroundZ(goalX, goalY) : 0.0;
-      const robotZ = getGroundZ ? getGroundZ(robot.pose.x, robot.pose.y) : 0.0;
+        const goalZ = mapFrameZ(goal, getGroundZ);
+        const robotZ = mapFrameZ(robot.pose, getGroundZ);
+        marker.beacon.position.set(goal.x, goal.y, goalZ);
+        marker.outerRing.rotation.z = time * 2;
+        marker.innerRing.rotation.z = -time * 3;
 
-      const beaconGroup = new THREE.Group();
-      beaconGroup.position.set(goalX, goalY, goalZ + 0.02);
+        const positions = marker.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+        positions.setXYZ(0, robot.pose.x, robot.pose.y, robotZ + 0.025);
+        positions.setXYZ(1, goal.x, goal.y, goalZ);
+        positions.needsUpdate = true;
+        marker.line.geometry.computeBoundingSphere();
+        marker.line.computeLineDistances();
+      }
+    }
 
-      // Rotating waypoint rally beacon rings
-      const outerRingGeo = new THREE.RingGeometry(0.38, 0.44, 24);
-      const ringMat = new THREE.MeshBasicMaterial({
-        color,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.85
-      });
-      const outerRing = new THREE.Mesh(outerRingGeo, ringMat);
-      outerRing.rotation.z = time * 2;
-      beaconGroup.add(outerRing);
+    for (const [robotId, marker] of this.goalMarkers) {
+      if (!live.has(robotId)) this.removeGoalMarker(robotId, marker);
+    }
+  }
 
-      const innerRingGeo = new THREE.RingGeometry(0.18, 0.22, 16);
-      const innerRing = new THREE.Mesh(innerRingGeo, ringMat);
-      innerRing.rotation.z = -time * 3;
-      beaconGroup.add(innerRing);
+  private createGoalMarker(colorHex: number): GoalMarker {
+    const color = new THREE.Color(colorHex);
+    const beacon = new THREE.Group();
 
-      // Vertical holographic light pillar
-      const beamGeo = new THREE.CylinderGeometry(0.04, 0.04, 2.5, 12, 1, true);
-      beamGeo.rotateX(Math.PI / 2);
-      beamGeo.translate(0, 0, 1.25);
-      const beamMat = new THREE.MeshBasicMaterial({
+    // Rotating waypoint rally beacon rings
+    const ringMat = new THREE.MeshBasicMaterial({
+      color,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85
+    });
+    const outerRing = new THREE.Mesh(new THREE.RingGeometry(0.38, 0.44, 24), ringMat);
+    beacon.add(outerRing);
+    const innerRing = new THREE.Mesh(new THREE.RingGeometry(0.18, 0.22, 16), ringMat);
+    beacon.add(innerRing);
+
+    // Vertical holographic light pillar
+    const beamGeo = new THREE.CylinderGeometry(0.04, 0.04, 2.5, 12, 1, true);
+    beamGeo.rotateX(Math.PI / 2);
+    beamGeo.translate(0, 0, 1.25);
+    const beam = new THREE.Mesh(
+      beamGeo,
+      new THREE.MeshBasicMaterial({
         color,
         transparent: true,
         opacity: 0.35,
         side: THREE.DoubleSide
-      });
-      const beam = new THREE.Mesh(beamGeo, beamMat);
-      beaconGroup.add(beam);
+      })
+    );
+    beacon.add(beam);
 
-      this.goalsGroup.add(beaconGroup);
-
-      // Dashed route line from robot to goal
-      const linePts = [
-        new THREE.Vector3(robot.pose.x, robot.pose.y, robotZ + 0.06),
-        new THREE.Vector3(goalX, goalY, goalZ + 0.06)
-      ];
-      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
-      const lineMat = new THREE.LineDashedMaterial({
+    // Dashed route line from robot to goal
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(6), 3));
+    const line = new THREE.Line(
+      lineGeo,
+      new THREE.LineDashedMaterial({
         color,
         dashSize: 0.35,
         gapSize: 0.2,
         transparent: true,
         opacity: 0.8
-      });
-      const line = new THREE.Line(lineGeo, lineMat);
-      line.computeLineDistances();
-      this.goalsGroup.add(line);
-    }
+      })
+    );
+    return { beacon, outerRing, innerRing, line, colorHex };
+  }
+
+  private removeGoalMarker(robotId: string, marker: GoalMarker) {
+    this.goalsGroup.remove(marker.beacon, marker.line);
+    this.disposeObject(marker.beacon);
+    this.disposeObject(marker.line);
+    this.goalMarkers.delete(robotId);
   }
 
   private updatePaths(
@@ -301,45 +331,23 @@ export class Map3DLayers {
     if (!showPlans) return;
 
     for (const robot of robots) {
-      const isNavActive =
-        robot.nav_status === 'active' || robot.mode === 'nav' || Boolean(robot.goal);
-      if (!isNavActive) continue;
+      const route = displayedRoute(robot);
+      if (!route.global && !route.local) continue;
 
       const color = new THREE.Color(fleet.colorOf(robot.robot_id));
-      const hasSplitPaths = Boolean(
-        (robot.global_planned_path && robot.global_planned_path.length > 0) ||
-        (robot.local_planned_path && robot.local_planned_path.length > 0)
-      );
-      const globalPath = hasSplitPaths
-        ? robot.global_planned_path && robot.global_planned_path.length > 0
-          ? robot.global_planned_path
-          : robot.planned_path
-        : robot.planned_path;
-      const localPath =
-        robot.local_planned_path && robot.local_planned_path.length > 0
-          ? robot.local_planned_path
-          : undefined;
-
       const selected = fleet.isSelected(robot.robot_id);
-      if (globalPath && globalPath.length >= 2)
-        this.addRoute(globalPath, color, selected ? 6 : 4, true, getGroundZ);
-      if (localPath && localPath.length >= 2)
-        this.addRoute(localPath, new THREE.Color(0xffffff), selected ? 5 : 3, false, getGroundZ);
-
+      if (route.global) this.addRoute(route.global, color, selected ? 6 : 4, true, getGroundZ);
+      if (route.local)
+        this.addRoute(route.local, new THREE.Color(0xffffff), selected ? 5 : 3, false, getGroundZ);
     }
   }
 
   private addRoute(
-    path: { x: number; y: number }[], color: THREE.Color, width: number,
+    path: MapPoint3D[], color: THREE.Color, width: number,
     dashed: boolean, getGroundZ?: (x: number, y: number) => number
   ) {
     // Triangle-backed screen-space lines: WebGL's native linewidth is not portable.
-    const positions: number[] = [];
-    const count = Math.min(path.length, 1024);
-    for (let i = 0; i < count; i++) {
-      const p = path[Math.round(i * (path.length - 1) / (count - 1))];
-      positions.push(p.x, p.y, (getGroundZ?.(p.x, p.y) ?? 0) + 0.3);
-    }
+    const positions = routePositions(path, getGroundZ);
     const geometry = new LineGeometry().setPositions(positions);
     for (const outline of [true, false]) {
       const material = new LineMaterial({
@@ -368,6 +376,8 @@ export class Map3DLayers {
       if (pts.length < 2) continue;
       const color = new THREE.Color(fleet.colorOf(robotId));
       const v3s = pts.map((p) => {
+        // Shared 2D trail history has no vertical pose authority. Draw it just
+        // above measured ground; unlike planner routes, no physical Z is lost.
         const z = getGroundZ ? getGroundZ(p.x, p.y) : 0.0;
         return new THREE.Vector3(p.x, p.y, z + 0.025);
       });
@@ -381,18 +391,30 @@ export class Map3DLayers {
     }
   }
 
-  private updateDetections(time: number, getGroundZ?: (x: number, y: number) => number) {
+  private updateDetections(
+    time: number,
+    getGroundZ?: (x: number, y: number) => number,
+    detectionTransforms?: FrameTransforms
+  ) {
     this.clearGroup(this.detectionsGroup);
 
     const items = [...review.proposals, ...review.entities];
     for (const item of items) {
-      const isProposal = 'provisional' in item || review.proposals.some((p) => p.id === item.id);
+      const enabled = item.robot_ids.filter((id) => fleet.isEnabled(id));
+      if (!enabled.length) continue;
+      if (mapStore.viewMode === 'local' && !enabled.includes(mapStore.viewRobot ?? '')) continue;
+      const pos = detectionPositionInFrame(
+        item,
+        detectionTransforms,
+        (id) => fleet.get(id)?.navigation_transform
+      );
+      if (!pos) continue;
       const color = new THREE.Color(detectionCatalog.colorOf(item.class));
       const isSelected = review.selected === item.id || review.highlighted === item.id;
-      const z = getGroundZ ? getGroundZ(item.position.x, item.position.y) : 0.0;
+      const z = getGroundZ ? getGroundZ(pos.x, pos.y) : 0.0;
 
       const group = new THREE.Group();
-      group.position.set(item.position.x, item.position.y, z + 0.35);
+      group.position.set(pos.x, pos.y, z + 0.35);
       group.userData = { detectionId: item.id, isDetection: true };
 
       // 3D Target crystal beacon (Octahedron)
@@ -442,116 +464,153 @@ export class Map3DLayers {
     return null;
   }
 
+  /** Closure lines follow both robots' poses, so they too are moved in place. */
   private updateLoopClosures(showPlans: boolean) {
-    this.clearGroup(this.loopClosuresGroup);
-    if (!showPlans) return;
-
     const seen = new Set<string>();
-    for (const [robotId, graph] of Object.entries(mapStore.slamGraphs)) {
-      const a = fleet.get(robotId);
-      if (!a) continue;
-      for (const link of graph.inter_robot) {
-        const key = [robotId, link.other].sort().join('|');
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const b = fleet.get(link.other);
-        if (!b) continue;
+    if (showPlans) {
+      for (const [robotId, graph] of Object.entries(mapStore.slamGraphs)) {
+        const a = fleet.get(robotId);
+        if (!a) continue;
+        for (const link of graph.inter_robot) {
+          const key = [robotId, link.other].sort().join('|');
+          if (seen.has(key)) continue;
+          const b = fleet.get(link.other);
+          if (!b) continue;
+          seen.add(key);
 
-        const pts = [
-          new THREE.Vector3(a.pose.x, a.pose.y, 0.18),
-          new THREE.Vector3(b.pose.x, b.pose.y, 0.18)
-        ];
-        const geo = new THREE.BufferGeometry().setFromPoints(pts);
-        const mat = new THREE.LineDashedMaterial({
-          color: 0x00d4ff,
-          dashSize: 0.4,
-          gapSize: 0.2,
-          transparent: true,
-          opacity: 0.85
-        });
-        const l = new THREE.Line(geo, mat);
-        l.computeLineDistances();
-        this.loopClosuresGroup.add(l);
+          let marker = this.loopMarkers.get(key);
+          if (!marker) {
+            const geo = new THREE.BufferGeometry();
+            const positions = new THREE.Float32BufferAttribute(new Float32Array(6), 3);
+            geo.setAttribute('position', positions);
+            const line = new THREE.Line(
+              geo,
+              new THREE.LineDashedMaterial({
+                color: 0x00d4ff,
+                dashSize: 0.4,
+                gapSize: 0.2,
+                transparent: true,
+                opacity: 0.85
+              })
+            );
+            marker = { line, positions };
+            this.loopMarkers.set(key, marker);
+            this.loopClosuresGroup.add(line);
+          }
+          marker.positions.setXYZ(0, a.pose.x, a.pose.y, 0.18);
+          marker.positions.setXYZ(1, b.pose.x, b.pose.y, 0.18);
+          marker.positions.needsUpdate = true;
+          marker.line.geometry.computeBoundingSphere();
+          marker.line.computeLineDistances();
+        }
       }
+    }
+
+    for (const [key, marker] of this.loopMarkers) {
+      if (seen.has(key)) continue;
+      this.loopClosuresGroup.remove(marker.line);
+      this.disposeObject(marker.line);
+      this.loopMarkers.delete(key);
     }
   }
 
-  private updateDecals(
-    showCostmap: boolean,
+
+  private updateNetworkDecal(
     showNetwork: boolean,
-    costmapKind: 'global' | 'local'
+    robots: MapRobot[],
+    getGroundZ?: (x: number, y: number) => number,
+    networkTransforms?: Record<string, Pose>
   ) {
-    // 3D Costmap ground decal
-    const viewedCostmapRobotId =
-      mapStore.viewMode === 'local' && mapStore.viewRobot
-        ? mapStore.viewRobot
-        : (fleet.selected[0] ?? fleet.robots[0]?.robot_id ?? null);
-    const costmapLayer = viewedCostmapRobotId
-      ? mapStore.costmapLayer(viewedCostmapRobotId, costmapKind)
-      : null;
-
-    if (showCostmap && costmapLayer && costmapLayer.canvas) {
-      if (!this.costmapMesh) {
-        const geo = new THREE.PlaneGeometry(1, 1);
-        const mat = new THREE.MeshBasicMaterial({
-          transparent: true,
-          opacity: 0.65,
-          side: THREE.DoubleSide,
-          depthWrite: false, depthTest: false
-        });
-        this.costmapMesh = new THREE.Mesh(geo, mat);
-        this.costmapMesh.renderOrder = 20;
-        this.group.add(this.costmapMesh);
-      }
-      this.costmapMesh.visible = true;
-      const material = this.costmapMesh.material as THREE.MeshBasicMaterial;
-      if (!material.map || material.map.image !== costmapLayer.canvas) {
-        material.map?.dispose();
-        material.map = new THREE.CanvasTexture(costmapLayer.canvas);
-        material.needsUpdate = true;
-      }
-      if (this.costmapMesh.userData.seq !== costmapLayer.seq) material.map.needsUpdate = true;
-      this.costmapMesh.userData.seq = costmapLayer.seq;
-
-      const pose = decalPose(costmapLayer.info, mapStore.status?.transforms[costmapLayer.robotId]);
-      this.costmapMesh.scale.set(pose.width, pose.height, 1);
-      this.costmapMesh.rotation.z = pose.yaw;
-      this.costmapMesh.position.set(pose.x, pose.y, 0.2);
-    } else if (this.costmapMesh) {
-      this.costmapMesh.visible = false;
+    if (!showNetwork) {
+      this.networkGroup.visible = false;
+      return;
     }
+    this.networkGroup.visible = true;
+    const isLocal = mapStore.viewMode === 'local' && Boolean(mapStore.viewRobot);
+    const layers = isLocal
+      ? (mapStore.networkLayer ? [mapStore.networkLayer] : [])
+      : mapStore.networkLayers.filter((layer) => fleet.isEnabled(layer.robotId));
+    const frameTransforms = networkTransforms ?? mapStore.info?.transforms;
+    const activeIds = new Set<string>();
 
-    // 3D Network heatmap decal
-    const networkLayer = mapStore.networkLayer;
-    if (showNetwork && networkLayer && networkLayer.canvas) {
-      if (!this.networkMesh) {
+    for (const networkLayer of layers) {
+      if (!networkLayer.canvas) continue;
+      const { placed, transform: tf } = resolveNetworkOverlayFrame(
+        networkLayer.robotId,
+        frameTransforms,
+        fleet.get(networkLayer.robotId)?.navigation_transform,
+        isLocal
+      );
+      if (!placed) continue;
+      activeIds.add(networkLayer.robotId);
+      let entry = this.networkMeshes.get(networkLayer.robotId);
+      if (!entry) {
         const geo = new THREE.PlaneGeometry(1, 1);
         const mat = new THREE.MeshBasicMaterial({
           transparent: true,
           opacity: 0.6,
           side: THREE.DoubleSide,
-          depthWrite: false
+          depthWrite: false,
+          depthTest: false
         });
-        this.networkMesh = new THREE.Mesh(geo, mat);
-        this.networkMesh.position.z = 0.014;
-        this.group.add(this.networkMesh);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = 5;
+        this.networkGroup.add(mesh);
+        entry = { mesh, seq: -1 };
+        this.networkMeshes.set(networkLayer.robotId, entry);
       }
-      this.networkMesh.visible = true;
-      const material = this.networkMesh.material as THREE.MeshBasicMaterial;
+      entry.mesh.visible = true;
+      const material = entry.mesh.material as THREE.MeshBasicMaterial;
       if (!material.map || material.map.image !== networkLayer.canvas) {
         material.map?.dispose();
+        // A new texture uploads the canvas as it stands, patch included.
         material.map = new THREE.CanvasTexture(networkLayer.canvas);
         material.needsUpdate = true;
+        entry.seq = networkLayer.seq;
+      } else if (entry.seq !== networkLayer.seq) {
+        // Re-upload only what a patch changed. Flagging this every update
+        // pushed the whole heatmap to the GPU five times a second.
+        entry.seq = networkLayer.seq;
+        material.map.needsUpdate = true;
       }
-      material.map.needsUpdate = true;
 
-      const pose = decalPose(networkLayer.info, mapStore.status?.transforms[networkLayer.robotId]);
-      this.networkMesh.scale.set(pose.width, pose.height, 1);
-      this.networkMesh.rotation.z = pose.yaw;
-      this.networkMesh.position.set(pose.x, pose.y, 0.21);
-    } else if (this.networkMesh) {
-      this.networkMesh.visible = false;
+      const pose = decalPose(networkLayer.info, tf);
+      const robot = robots.find((r) => r.robot_id === networkLayer.robotId);
+      const baseZ =
+        robot && typeof robot.pose.z === 'number' && Number.isFinite(robot.pose.z)
+          ? robot.pose.z
+          : (tf && typeof tf.z === 'number' && Number.isFinite(tf.z)
+              ? tf.z
+              : (getGroundZ?.(pose.x, pose.y) ?? 0));
+      entry.mesh.scale.set(pose.width, pose.height, 1);
+      entry.mesh.rotation.z = pose.yaw;
+      entry.mesh.position.set(pose.x, pose.y, baseZ + 0.12);
     }
+
+    for (const [id, entry] of this.networkMeshes.entries()) {
+      if (activeIds.has(id)) continue;
+      this.networkGroup.remove(entry.mesh);
+      this.disposeObject(entry.mesh);
+      this.networkMeshes.delete(id);
+    }
+  }
+
+  /** Release one detached object's own geometries and materials. */
+  private disposeObject(object: THREE.Object3D) {
+    const geometries = new Set<THREE.BufferGeometry>(),
+      materials = new Set<THREE.Material>();
+    object.traverse((c) => {
+      if (c instanceof THREE.Mesh || c instanceof THREE.Line) {
+        geometries.add(c.geometry);
+        for (const m of Array.isArray(c.material) ? c.material : [c.material]) materials.add(m);
+      }
+    });
+    geometries.forEach((g) => g.dispose());
+    materials.forEach((m) => {
+      (m as THREE.MeshBasicMaterial).map?.dispose();
+      m.dispose();
+    });
+    object.clear();
   }
 
   private clearGroup(g: THREE.Group) {
@@ -572,6 +631,9 @@ export class Map3DLayers {
   }
   public dispose() {
     this.clearGroup(this.group);
-    this.signatures.clear();
+    this.networkMeshes.clear();
+    this.goalMarkers.clear();
+    this.loopMarkers.clear();
+    this.dependencies.clear();
   }
 }

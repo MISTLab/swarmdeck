@@ -1,14 +1,17 @@
 <script lang="ts">
-  import { House, ScanSearch, SlidersHorizontal, Video, TriangleAlert, X } from 'lucide-svelte';
+  import { House, Plane, ScanSearch, SlidersHorizontal, Video, TriangleAlert, X } from 'lucide-svelte';
   import Card from '../ui/Card.svelte';
+  import DroneFlightPanel from './DroneFlightPanel.svelte';
   import Badge from '../ui/Badge.svelte';
   import BatteryIndicator from '../ui/BatteryIndicator.svelte';
   import StatusDot from '../ui/StatusDot.svelte';
   import { fleet } from '$lib/stores/fleet.svelte';
   import { actions } from '$lib/api/connection';
   import { session } from '$lib/stores/session.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import type { RobotState } from '$lib/types/protocol';
+  import { explorationLabel, navigationFailureTooltip, robotExplorationControl } from './navigationStatus';
 
   let { robot, unattendedThreshold = 45 }: { robot: RobotState; unattendedThreshold?: number } =
     $props();
@@ -20,6 +23,7 @@
   const selected = $derived(fleet.isSelected(robot.robot_id));
   const isCamera = $derived(fleet.activeCamera === robot.robot_id);
   const stale = $derived(robot.unattended_s > unattendedThreshold);
+  const canReturnHome = $derived(Boolean(robot.home_pose) || fleet.can(robot.robot_id, 'plan_objective'));
   const detectionCount = $derived(
     session.detections.filter((detection) => detection.robot_id === robot.robot_id).length
   );
@@ -41,22 +45,36 @@
   const modeLabel = $derived(
     robot.mode === 'estop'
       ? 'E-STOP'
+      : robot.exploration_status === 'paused_teleop'
+        ? explorationLabel(robot.exploration_status)
+      : robot.mode === 'explore' && robot.exploration_goal
+        ? 'EXPLORING TO GOAL'
       : robot.mode === 'explore'
-        ? 'EXPLORING'
+        ? explorationLabel(robot.exploration_status)
         : robot.mode === 'recover'
           ? 'BACKING OFF'
           : robot.nav_status === 'active'
             ? 'NAVIGATING'
             : robot.nav_status === 'failed'
               ? 'NAV FAILED'
-              : robot.exploration_status === 'complete'
-                ? 'EXPLORED'
-                : robot.exploration_status === 'blocked'
-                  ? 'EXPLORE BLOCKED'
-                  : robot.mode.toUpperCase()
+              : robot.fleet_exploration_status === 'complete'
+                ? 'EXPLORATION DONE'
+                : robot.exploration_status === 'locally_exhausted'
+                  ? 'LOCAL AREA DONE'
+                  : robot.exploration_status === 'complete'
+                    ? 'EXPLORED'
+                    : robot.exploration_status === 'blocked'
+                      ? 'EXPLORE BLOCKED'
+                      : robot.mode.toUpperCase()
   );
 
   const shortName = $derived(robotDisplayName(robot.robot_id));
+  const exploreControl = $derived(robotExplorationControl(robot));
+  const failureTooltip = $derived(
+    robot.mode === 'explore' || robot.exploration_status === 'blocked'
+      ? robot.exploration_reason ?? navigationFailureTooltip(robot.nav_status, robot.nav_failure_reason)
+      : navigationFailureTooltip(robot.nav_status, robot.nav_failure_reason)
+  );
 
   function chooseRobot(event: MouseEvent | KeyboardEvent) {
     if (event.shiftKey) fleet.select(robot.robot_id, true);
@@ -78,8 +96,10 @@
       <div class="flex items-center gap-1.5">
         <StatusDot tone={statusTone as never} pulse={robot.nav_status === 'active' || robot.mode === 'explore'} />
         <span class="truncate text-[12.5px] font-semibold tracking-tight" style="color:{color}">
+          {#if robot.capabilities.includes('flight')}<Plane class="mr-0.5 inline h-3 w-3" />{/if}
           {shortName}
         </span>
+        {#if !participantMode}
         <span
           class="inline-flex h-4.5 shrink-0 items-center gap-1 rounded-full bg-surface-3 px-1.5
                  text-[8.5px] font-semibold tabular text-fg-muted"
@@ -89,6 +109,7 @@
           <ScanSearch class="h-2.5 w-2.5" />
           {detectionCount}
         </span>
+        {/if}
         {#if robot.robot_type !== 'diffdrive'}
           <span class="truncate text-[9.5px] font-medium tracking-wide text-fg-dim">
             {robot.robot_type}
@@ -115,29 +136,40 @@
 
   <div class="mt-1.5 flex items-center justify-between gap-2">
     <div class="flex items-center gap-1.5">
-      <Badge
-        tone={robot.mode === 'estop'
-          ? 'danger'
-          : robot.mode === 'recover'
-            ? 'warn'
-            : (robot.nav_status === 'active' || robot.mode === 'explore')
-              ? 'accent'
-              : robot.nav_status === 'failed'
-                ? 'warn'
-                : 'neutral'}
-      >
-        {modeLabel}
-      </Badge>
+      <span title={failureTooltip ?? undefined} aria-label={failureTooltip ?? undefined}>
+        <Badge
+          tone={robot.mode === 'estop'
+            ? 'danger'
+            : robot.mode === 'recover'
+              ? 'warn'
+              : (robot.nav_status === 'active' || robot.mode === 'explore')
+                ? 'accent'
+                : robot.nav_status === 'failed'
+                  ? 'warn'
+                  : 'neutral'}
+        >
+          {modeLabel}
+        </Badge>
+      </span>
       {#if fleet.can(robot.robot_id, 'navigate')}
         <button
           class="inline-flex h-7 items-center gap-1 rounded-full bg-surface-3 px-2 text-[10px] font-semibold text-fg-muted hover:bg-surface-4 disabled:opacity-40"
-          disabled={!robot.online || !robot.home_pose}
-          title={robot.home_pose ? 'Navigate to the recorded starting position' : 'Waiting for a recorded starting position'}
+          disabled={!robot.online || !canReturnHome}
+          title={canReturnHome ? 'Navigate to the recorded starting position' : 'Waiting for a recorded starting position'}
           onclick={(e) => { e.stopPropagation(); actions.returnHome(robot.robot_id); }}
         ><House class="h-3 w-3" />Return home</button>
       {/if}
+      {#if fleet.can(robot.robot_id, 'explore')}
+        <button
+          class="inline-flex h-7 items-center gap-1 rounded-full bg-surface-3 px-2 text-[10px] font-semibold text-fg-muted hover:bg-surface-4 disabled:opacity-40"
+          disabled={exploreControl.disabled}
+          title={exploreControl.title}
+          onclick={(e) => { e.stopPropagation(); actions.exploreRobot(robot.robot_id, exploreControl.start); }}
+        ><ScanSearch class="h-3 w-3" />{exploreControl.label}</button>
+      {/if}
       {#if !robot.online}
         <Badge tone="danger">OFFLINE</Badge>
+        {#if !participantMode}
         <button
           class="inline-flex h-5 items-center gap-1 rounded-full bg-surface-3 px-2 text-[9px] font-semibold text-fg-dim transition-colors hover:bg-danger/15 hover:text-danger active:scale-95"
           title="Dismiss {shortName} from dashboard (reappears automatically when reconnected)"
@@ -149,8 +181,9 @@
           <X class="h-2.5 w-2.5" />
           Dismiss
         </button>
+        {/if}
       {/if}
-      {#if fleet.can(robot.robot_id, 'body')}
+      {#if !participantMode && fleet.can(robot.robot_id, 'body')}
         <button
           class="inline-flex h-5 items-center gap-1 rounded-full bg-surface-3 px-2 text-[9px] font-semibold text-fg-muted transition-colors hover:bg-surface-4 hover:text-fg active:scale-95"
           title="Open {shortName} body actions"
@@ -165,6 +198,9 @@
       {/if}
     </div>
   </div>
+  {#if !participantMode && robot.flight}
+    <DroneFlightPanel {robot} />
+  {/if}
 </Card>
 
 {#if bodyModalOpen}

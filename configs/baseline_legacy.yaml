@@ -5,7 +5,7 @@
 # adjacent returns land one 5 cm cell apart at 2.9 m and three cells apart at
 # 8.6 m, and distant walls come out as dotted fans.
 #
-# Legacy launch: see docs/architecture/simulation.md#legacy-gazebo-backend
+# Historical Gazebo configuration. Current simulation uses ARGoS.
 #
 # Run it on the GPU like the real configs, so a comparison isolates the sensor
 # rather than measuring the simulator's real-time factor as well.
@@ -22,9 +22,6 @@ fleet:
     profile: legacy_360
 
 map:
-  merge_mode: auto
-  size_m: 30.0
-  resolution: 0.05
   start_poses:
     robot_0: {x: -9.0, y: 0.0, yaw: 0.0}
     robot_1: {x: -3.0, y: 0.0, yaw: 0.0}

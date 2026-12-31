@@ -1,4 +1,4 @@
-import type { MapRobot } from '../map2d/mapLayers';
+import type { MapRobot } from '../map/mapRobot';
 
 export interface VoxelPoint {
   x: number;
@@ -26,8 +26,6 @@ export interface Map3DOptions {
   showSensors: boolean;
   showPlans: boolean;
   showNetwork: boolean;
-  showCostmap: boolean;
-  costmapKind: 'global' | 'local';
   ceilingCutoff: number;
   renderMode: Map3DRenderMode;
   colorMode: Map3DColorMode;

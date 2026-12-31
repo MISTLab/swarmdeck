@@ -11,7 +11,7 @@ WHY THIS IS NOT `adapter_sim` WITH DIFFERENT TOPIC NAMES
 --------------------------------------------------------
 `adapter_sim` bridges four simulated robots from one process and may assume the
 simulator's conventions: every topic under `/<ns>/`, a `<ns>/tf` that carries the
-whole chain, `map_frame` named by us, and a lidar whose extrinsics we chose. None
+whole chain, `navigation_frame` named by us, and a lidar whose extrinsics we chose. None
 of that survives contact with a real robot, where the driver names topics, the
 URDF names frames, and TF is global rather than namespaced.
 
@@ -44,10 +44,9 @@ import math
 import signal
 import sys
 import threading
+from contextlib import nullcontext
 import time
-import urllib.parse
 import urllib.request
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -86,33 +85,41 @@ from adapters.perception.depth_projection import (
     transform_point,
     transform_points,
 )
-from adapters.map_color import CameraColorizer, MapColorMixin
-from adapters.network_quality import read_link_quality
 from adapters.runtime import (
     AdapterDetectionMixin,
+    AdapterGoalOwnershipMixin,
     AdapterHelloMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
     deep_merge,
+    goal_lock_if_free,
     load_yaml_profile,
-    map_cloud_height_limits,
     stamp_seconds,
     yaw_of,
-    unique_row_index,
 )
+from adapters.cbf_avoidance import (
+    GroundCbfConfig,
+    GroundCbfFilter,
+    StaticGridBarrier,
+    apply_ground_cbf,
+    body_twist_to_world_velocity,
+)
+from adapters.local_motion_fence import (
+    POSE_STALE_S,
+    bridge_local_fence,
+    local_fence_command,
+    local_fence_tick,
+    newer_sample,
+    odometry_speed,
+    ros_clock_seconds,
+)
+from adapters.route_progress import bridge_route_watchdog
 from adapters.session import run_adapter_session
-from adapters.keyframe_producer import KeyframeUploader, pose7_from_xy_yaw
-from adapters.costmap import CostmapSnapshot, normalize_costmap
-from adapters.map_downlink import NavMapClient, apply_to_occupancy_grid
+from adapters.navigation_result import navigation_failure_reason
+from adapters.tilt_guard import AttitudeSample, roll_pitch_of
 from ros2_defaults import DEFAULTS
-
-# Transport quantisation for registered-cloud uploads. One centimetre keeps a
-# normal building-scale map inside int16 while remaining finer than either
-# consumer's display/grid resolution.
-MAP_CLOUD_SCALE = 0.01
-MAP_CLOUD_VOXEL = 0.05
-MAP_CLOUD_3D_VOXEL = 0.10
 
 # The detector needs OpenCV and the inference sidecar's client; a robot image
 # built without them still runs, just without perception.
@@ -125,11 +132,11 @@ except ImportError as exc:  # pragma: no cover - depends on the robot's install
 else:
     OBJECT_DETECTOR_IMPORT_ERROR = None
 
-# Nav2 is the common case but not the only one; see `navigate_to` below.
+# Nav2 follows validated MGG trajectories through `FollowPath`.
 try:
-    from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.action import FollowPath
 except ImportError:  # pragma: no cover - depends on the robot's install
-    NavigateToPose = None
+    FollowPath = None
 
 try:
     from std_srvs.srv import Trigger
@@ -178,13 +185,17 @@ BODY_SERVICE_NAMES = (
 )
 # Missing these is normal on non-Spot robots; do not warn.
 OPTIONAL_BODY_SERVICES = frozenset({"power_on", "estop_release", "clear_keepalive"})
+# Whole-route FollowPath handles a local path preempted, whose result has not
+# come back. Nav2 ends a preempted goal at once, so a handful covers it.
+MAX_PREEMPTED_ROUTE_HANDLES = 8
 
 
 class HardwareBridge(
-    MapColorMixin,
     AdapterHelloMixin,
     AdapterDetectionMixin,
+    AdapterGoalOwnershipMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
 ):
@@ -192,13 +203,18 @@ class HardwareBridge(
 
     adapter_name = "adapter_ros2/0.1.0"
     coordinate_frame = "local"
+    # The configured speed of the hardware v2 ground controller: every v2
+    # hardware platform (botman, aslan) runs
+    # swarmdeck_nav/config/botman_nav2_params_v2.yaml, vx_max 0.4 m/s. An
+    # unqualified fence halves it. A robot config's `local_motion_fence`
+    # overrides it.
+    LOCAL_FENCE_LIMITS = {"max_speed_mps": 0.4}
 
     _TRACK_IDS = staticmethod(track_ids) if track_ids is not None else None
 
-    # Deliberately stale: a link that has never been heard from is not a link
-    # that may drive the robot. Subscriptions exist before `__init__` finishes,
-    # so `_on_nav_cmd_vel` can fire against a half-built bridge — and the safe
-    # answer to "is the operator there?" before anyone has connected is no.
+    # Deliberately stale: before anyone has connected, the safe answer to
+    # "is the operator there?" is no. Only teleop depends on the answer;
+    # autonomy carries on without the link.
     _last_link_at: float = 0.0
     _target_body_height: float = 0.0
 
@@ -208,50 +224,33 @@ class HardwareBridge(
         self.cfg = cfg
         self.http_url = http_url
         self.t0 = time.monotonic()
-        rates = cfg.get("rates") or {}
-        self._keyframes = KeyframeUploader(
-            robot_id,
-            http_url,
-            min_period_s=float(rates.get("keyframe_period_s", 2.0)),
-            timeout_s=float(cfg.get("upload_timeout_s", 0.5)),
-            height_band=cfg.get("map_cloud_height_band"),
-            lidar_height_m=cfg.get("lidar_height_m"),
-        )
-        self._nav_map = NavMapClient(http_url, robot_id)
-
-        self.map_frame = cfg["map_frame"]
+        self.navigation_frame = cfg["navigation_frame"]
         self.base_frame = cfg["base_frame"]
         topics = cfg["topics"]
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, node)
 
-        self.grid: OccupancyGrid | None = None
-        self._grid_dirty = False
-        self._costmaps: dict[str, CostmapSnapshot] = {}
-        self._costmap_dirty: set[str] = set()
-        self._costmap_lock = threading.Lock()
-        self._costmap_warned_at: dict[str, float] = {}
-        self._scan_points: np.ndarray | None = None
-        # Sensor pose when `_scan_points` was captured; see _on_map_cloud.
-        self._scan_origin: dict[str, float] | None = None
-        self._scan_dirty = False
-        self._cloud_points: np.ndarray | None = None
-        self._map_color = CameraColorizer(cfg.get("map_color", {}))
-        self._cloud_rgb: np.ndarray | None = None
-        self._cloud_dirty = False
-        self._cloud_snapshot = None
-        self._last_cloud_prepare_at = 0.0
         self.planned_path: list[dict[str, float]] = []
         self._global_planned_path: list[dict[str, float]] = []
         self._local_planned_path: list[dict[str, float]] = []
         self._plan_frame_warned = False
         self.battery: float | None = None
         self.nav_status = "idle"
+        self._nav_failure_reason: str | None = None
         self.mode = "idle"
         self.goal: dict[str, float] | None = None
         self._goal_handle = None
         self._goal_generation = 0
+        # Never hold _goal_lock while waiting on anything the ROS spin thread
+        # must process (service replies, action futures): that thread's
+        # callbacks take this lock too. See adapters/protocol/README.md.
+        self._goal_lock = threading.RLock()
+        self._nav_execution_enabled = False
+        self._nav_enable_on_accept = False
+        # The FollowPath handle the route progress watchdog cancelled. Its late
+        # CANCELED result must not overwrite the failure recorded for it.
+        self._route_stalled_handle = None
         # When Spot's lateral velocity is zero, an arbitrary (x, y) body goal
         # is not executable as one holonomic trajectory. Keep the map target
         # across a short rotate/drive/rotate sequence instead.
@@ -292,55 +291,15 @@ class HardwareBridge(
         self._last_depth_warning_at = 0.0
         self._pose_warned = False
 
-        # A map is latched: published once and expected to be available to any
-        # later subscriber. Matching that QoS is not optional — a VOLATILE
-        # subscriber on a TRANSIENT_LOCAL publisher receives nothing and the
-        # robot silently contributes no map.
-        latched = QoSProfile(
-            depth=1,
-            reliability=QoSReliabilityPolicy.RELIABLE,
-            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
-            history=QoSHistoryPolicy.KEEP_LAST,
-        )
-
         if topics.get("odom"):
-            # Sensor-data QoS (BEST_EFFORT). LIO-SAM and several lidar odometry
-            # publishers use it; a RELIABLE subscriber never sees those samples.
-            # A BEST_EFFORT subscriber still matches a RELIABLE publisher, so
-            # this does not break SuperOdometry on the Bunkers.
             node.create_subscription(
                 Odometry, topics["odom"], self._on_odom, qos_profile_sensor_data
-            )
-        if topics.get("map"):
-            node.create_subscription(
-                OccupancyGrid, topics["map"], self._on_map, latched
-            )
-        if topics.get("map_cloud"):
-            node.create_subscription(
-                PointCloud2,
-                topics["map_cloud"],
-                self._on_map_cloud,
-                qos_profile_sensor_data,
             )
         if topics.get("plan"):
             node.create_subscription(NavPath, topics["plan"], self._on_plan, 10)
         if topics.get("local_plan"):
             node.create_subscription(
                 NavPath, topics["local_plan"], self._on_local_plan, 10
-            )
-        if topics.get("global_costmap"):
-            node.create_subscription(
-                OccupancyGrid,
-                topics["global_costmap"],
-                lambda msg: self._on_costmap(msg, "global"),
-                qos_profile_sensor_data,
-            )
-        if topics.get("local_costmap"):
-            node.create_subscription(
-                OccupancyGrid,
-                topics["local_costmap"],
-                lambda msg: self._on_costmap(msg, "local"),
-                qos_profile_sensor_data,
             )
         if topics.get("battery"):
             battery_topic = topics["battery"]
@@ -426,20 +385,41 @@ class HardwareBridge(
             node.create_subscription(
                 Twist, topics["nav_cmd_vel"], self._on_nav_cmd_vel, 10
             )
+        # Phase 3: reciprocal shifted-point CBF-QP multi-robot collision avoidance
+        # matching simulation (uses C-SLAM component-frame peer kinematics when
+        # maps merge, plus MGG's local traversability grid for static walls).
+        self.cbf_radius_m = max(0.35, float(cfg.get("footprint_radius") or 0.48))
+        self._world_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._last_cbf_result = None
+        fence_cfg = cfg.get("local_motion_fence") or {}
+        self._ground_cbf: GroundCbfFilter | None = GroundCbfFilter(
+            GroundCbfConfig(
+                ego_radius_m=self.cbf_radius_m,
+                max_linear_mps=float(fence_cfg.get("max_speed_mps", 1.5)),
+                max_angular_radps=0.9,
+            )
+        )
+        self._cbf_static_grid: StaticGridBarrier | None = StaticGridBarrier()
+        node.create_subscription(
+            OccupancyGrid,
+            f"/{self.id}/mgg/local_planner/traversability",
+            self._on_traversability_grid,
+            QoSProfile(
+                depth=1,
+                reliability=QoSReliabilityPolicy.RELIABLE,
+                durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
 
         self.pub_cmd = (
             node.create_publisher(Twist, topics["cmd_vel"], 10)
             if topics.get("cmd_vel")
             else None
         )
-        nav_map_topic = topics.get("nav_map") or "/global_map"
-        self.pub_global_map = node.create_publisher(
-            OccupancyGrid, nav_map_topic, latched
-        )
-        action_name = cfg.get("actions", {}).get("navigate_to_pose")
-        self.nav_client = None
-        if action_name and NavigateToPose is not None:
-            self.nav_client = ActionClient(node, NavigateToPose, action_name)
+        path_action_name = cfg.get("actions", {}).get("follow_path")
+        self.path_client = None
+        if path_action_name and FollowPath is not None:
+            self.path_client = ActionClient(node, FollowPath, path_action_name)
 
         traj_name = cfg.get("actions", {}).get("trajectory")
         self.traj_client = None
@@ -485,8 +465,9 @@ class HardwareBridge(
         # ping_interval + ping_timeout, so the robot would keep executing its
         # last commanded velocity for up to ~40 s with nobody watching.
         #
-        # `link_watchdog` is that same deadman applied to autonomy, and it shares
-        # this timer because it depends on the same property: it runs off the
+        # `link_watchdog` stops teleop when the operator link goes stale (never
+        # an autonomous goal, which carries on out of contact). It shares this
+        # timer because it depends on the same property: it runs off the
         # robot's clock, not off the link it is watching.
         self._last_link_at = time.monotonic()
         # Newest operator drive intent, applied by the timer rather than inline.
@@ -496,36 +477,22 @@ class HardwareBridge(
         # (the GUI only repeats every 120 ms), and finer than `drive_timeout_s`.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
         from adapters.exploration import configure_exploration
+        from adapters.objective_planning import configure_objective_planning
 
         configure_exploration(self)
+        configure_objective_planning(self)
 
     # ------------------------------------------------------------- capabilities
-
-    def _network_quality(self, iface: str):
-        # Keep the legacy module-level seam available to offline callers/tests.
-        host = getattr(self, "_server_host", None)
-        port = getattr(self, "_server_port", None)
-        if not host and getattr(self, "http_url", None):
-            try:
-                parsed = urllib.parse.urlparse(self.http_url)
-                host = parsed.hostname
-                port = parsed.port
-            except Exception:
-                pass
-        try:
-            return read_link_quality(iface, host=host, port=port)
-        except TypeError:
-            return read_link_quality(iface)
 
     def capabilities(self) -> list[str]:
         """Only what this robot can actually honour (protocol rule 4)."""
         caps: list[str] = []
         if getattr(self, "exploration", None) is not None:
             caps.append("explore")
-        if self.nav_client is not None or self.traj_client is not None:
+        if getattr(self, "objective_planner", None) is not None:
+            caps.append("plan_objective")
+        if self.path_client is not None or self.traj_client is not None:
             caps.append("navigate")
-        if self.cfg["topics"].get("map") or self.cfg["topics"].get("map_cloud"):
-            caps.append("map")
         if self.cfg["topics"].get("camera") or self.cfg["topics"].get(
             "camera_compressed"
         ):
@@ -544,167 +511,19 @@ class HardwareBridge(
             or getattr(self, "pub_body_cmd", None) is not None
         ):
             caps.append("body")
+        # A camera click is projected with the same depth the detections use.
+        if (
+            "camera" in caps
+            and (
+                (topics.get("camera_depth") and topics.get("camera_info"))
+                or topics.get("camera_depth_points")
+            )
+            and self._pixel_goals_in_planning_frame()
+        ):
+            caps.append("project_pixel")
         return caps
 
     # ------------------------------------------------------------- ROS inputs
-
-    def _warn_costmap(self, kind: str, reason: str) -> None:
-        now = time.monotonic()
-        if now - self._costmap_warned_at.get(kind, 0.0) < 10.0:
-            return
-        self._costmap_warned_at[kind] = now
-        self.node.get_logger().warn(
-            f"[{self.id}] {kind} costmap unavailable for overlay: {reason}"
-        )
-
-    def _on_costmap(self, msg: OccupancyGrid, kind: str) -> None:
-        """Capture Nav2's planner view without changing navigation inputs."""
-        source = str(
-            getattr(getattr(msg, "header", None), "frame_id", "") or ""
-        ).lstrip("/")
-        target = str(self.map_frame or "").lstrip("/")
-        transform = (0.0, 0.0, 0.0)
-        if source and source != target:
-            try:
-                stamp = getattr(getattr(msg, "header", None), "stamp", None)
-                tf_time = (
-                    rclpy.time.Time.from_msg(stamp)
-                    if stamp is not None
-                    else rclpy.time.Time()
-                )
-                tf = self.tf_buffer.lookup_transform(
-                    target, source, tf_time, timeout=Duration(seconds=0.1)
-                )
-                t = tf.transform
-                transform = (
-                    float(t.translation.x),
-                    float(t.translation.y),
-                    float(yaw_of(t.rotation)),
-                )
-            except Exception as exc:
-                self._warn_costmap(kind, f"no {target} <- {source} transform: {exc}")
-                return
-        try:
-            snapshot = normalize_costmap(
-                msg, target_frame=target or source, transform=transform
-            )
-        except (TypeError, ValueError) as exc:
-            self._warn_costmap(kind, str(exc))
-            return
-        with self._costmap_lock:
-            self._costmaps[kind] = snapshot
-            self._costmap_dirty.add(kind)
-
-    def _on_map_cloud(self, msg: PointCloud2) -> None:
-        """Normalize one cloud into ``map_frame`` before producing map data.
-
-        Most hardware profiles subscribe to an already-registered cloud whose
-        header is the configured map frame.  Asimov's Mid-360 publishes raw
-        sweeps in ``livox_frame`` instead.  Treating those XYZ values as world
-        coordinates makes the keyframe producer apply the inverse robot pose
-        to sensor-frame points; the optimizer then receives contradictory
-        clouds and fans repeated observations into several rotated maps.
-
-        Honour the PointCloud2 header and use the transform at the cloud stamp.
-        A cloud with no header remains the legacy/test-double case and is
-        assumed to already be registered.
-        """
-        points = self._cloud_xyz(msg)
-        if not len(points):
-            return
-
-        header = getattr(msg, "header", None)
-        source = str(getattr(header, "frame_id", "") or "").lstrip("/")
-        target = str(self.map_frame or "").lstrip("/")
-        stamp = getattr(header, "stamp", None) if header is not None else None
-        tf_time = (
-            rclpy.time.Time.from_msg(stamp) if stamp is not None else rclpy.time.Time()
-        )
-        if source and target and source != target:
-            try:
-                tf = self.tf_buffer.lookup_transform(
-                    target, source, tf_time, timeout=Duration(seconds=0.1)
-                )
-                mapped = transform_points(points, tf.transform)
-                if mapped is None:
-                    raise ValueError("cloud transform produced no points")
-                points = mapped
-            except Exception as exc:
-                now = time.monotonic()
-                warned_at = float(getattr(self, "_map_cloud_frame_warned_at", 0.0))
-                if now - warned_at >= 10.0:
-                    self._map_cloud_frame_warned_at = now
-                    self.node.get_logger().warn(
-                        f"[{self.id}] dropping map cloud: no {target} <- {source} "
-                        f"transform at capture time: {exc}"
-                    )
-                return
-
-        pose = self.pose7(tf_time)
-        if pose is not None:
-            pose = np.asarray(pose, dtype=np.float64)
-            if pose.shape != (7,) or not np.isfinite(pose).all():
-                pose = None
-
-        now = time.monotonic()
-        cloud_period = max(
-            0.1, float(self.cfg.get("rates", {}).get("cloud_period_s", 4.0))
-        )
-        if now - self._last_cloud_prepare_at >= cloud_period:
-            self._last_cloud_prepare_at = now
-            cloud_keys = np.round(points / MAP_CLOUD_3D_VOXEL).astype(np.int32)
-            cloud_keep = unique_row_index(cloud_keys)
-            self._cloud_points = points[cloud_keep]
-            self._cloud_rgb = self._colorize_map(self._cloud_points, header)
-            self._cloud_snapshot = (self._cloud_points, self._cloud_rgb)
-            self._cloud_dirty = True
-
-        min_z, max_z = map_cloud_height_limits(self.cfg.get("map_cloud_height_band"))
-        xy = points[(points[:, 2] >= min_z) & (points[:, 2] <= max_z)][:, :2]
-        if not len(xy):
-            self._scan_points = np.zeros((0, 2), dtype=np.float32)
-            self._scan_dirty = True
-            return
-        keys = np.round(xy / MAP_CLOUD_VOXEL).astype(np.int32)
-        keep = unique_row_index(keys)
-        self._scan_points = xy[keep]
-        # Pair the points with the pose they were captured AT. upload_scan used
-        # to read the pose at upload time, up to map_period_s later, and the
-        # backend raytraces free space from that origin — so at 0.5 m/s with a
-        # 2 s period every ray was traced from a point up to a metre from where
-        # the beam actually left the sensor, carving free space through geometry
-        # it never crossed. That corrupts precisely the free/occupied contrast
-        # registration.py relies on to break rotational symmetry.
-        if pose is not None:
-            qx, qy, qz, qw = pose[3:]
-            scan_yaw = math.atan2(
-                2.0 * (qw * qz + qx * qy),
-                1.0 - 2.0 * (qy * qy + qz * qz),
-            )
-            self._scan_origin = {
-                "x": float(pose[0]),
-                "y": float(pose[1]),
-                "yaw": float(scan_yaw),
-            }
-        else:
-            self._scan_origin = self.map_pose()
-        self._scan_dirty = True
-        try:
-            if pose is not None:
-                stamp = self._stamp_seconds(getattr(msg, "header", None)) or time.time()
-                self._keyframes.consider(
-                    points,
-                    pose,
-                    stamp,
-                    colorize=self._keyframe_colorizer(
-                        pose, getattr(msg, "header", None)
-                    ),
-                )
-        except Exception:
-            # Keyframe production is best-effort. A missing TF, a test double
-            # without a header, or a too-small cloud must not starve the scan
-            # map that the operator is looking at.
-            pass
 
     def _on_plan(self, msg: NavPath) -> None:
         self._receive_plan(msg, local=False)
@@ -714,9 +533,9 @@ class HardwareBridge(
         self._receive_plan(msg, local=True)
 
     def _receive_plan(self, msg: NavPath, *, local: bool) -> None:
-        """Publish the planner's intended route, in ``map_frame``.
+        """Publish the planner's intended route, in ``navigation_frame``.
 
-        Nav2's global and DWB local plans normally already use ``map_frame``.
+        Nav2's global and DWB local plans normally already use ``navigation_frame``.
         Keeping the transform path here as well makes this safe for a controller
         or vendor planner that publishes its route in another connected frame,
         and avoids drawing a perfectly plausible route at the wrong place.
@@ -734,7 +553,7 @@ class HardwareBridge(
             return
 
         frame = str(getattr(msg.header, "frame_id", "") or "").lstrip("/")
-        if not frame or frame == self.map_frame:
+        if not frame or frame == self.navigation_frame:
             points = np.array(
                 [
                     [ps.pose.position.x, ps.pose.position.y, ps.pose.position.z]
@@ -750,12 +569,14 @@ class HardwareBridge(
                     if stamp is not None
                     else rclpy.time.Time()
                 )
-                tf = self.tf_buffer.lookup_transform(self.map_frame, frame, tf_time)
+                tf = self.tf_buffer.lookup_transform(
+                    self.navigation_frame, frame, tf_time
+                )
             except Exception as exc:
                 if not self._plan_frame_warned:
                     self._plan_frame_warned = True
                     self.node.get_logger().warn(
-                        f"[{self.id}] no {self.map_frame} -> {frame} transform for "
+                        f"[{self.id}] no {self.navigation_frame} -> {frame} transform for "
                         f"the {'local' if local else 'global'} planned path; "
                         f"not publishing it: {exc}"
                     )
@@ -815,7 +636,6 @@ class HardwareBridge(
         jpeg = bytes(msg.data)
         # Queue for detection; do NOT run inference here. See run_detection().
         self._detect_pending = (jpeg, getattr(msg, "header", None))
-        self._remember_mapping_image(jpeg, getattr(msg, "header", None))
 
     def _on_camera_raw(self, msg: Image) -> None:
         # Detection takes JPEG internally. Imported lazily so a robot with no
@@ -839,7 +659,6 @@ class HardwareBridge(
             return
         jpeg = buf.tobytes()
         self._detect_pending = (jpeg, getattr(msg, "header", None))
-        self._remember_mapping_image(jpeg, getattr(msg, "header", None))
 
     def run_detection(self) -> None:
         """Detect on the newest queued frame. Runs OFF the ROS executor thread.
@@ -912,6 +731,17 @@ class HardwareBridge(
     def _depth_map_position(
         self, bbox, image_header=None, polygon=None
     ) -> dict[str, float] | None:
+        return self._depth_hit(bbox, image_header, polygon)[0]
+
+    def _depth_hit(
+        self, bbox, image_header=None, polygon=None, *, with_height=False
+    ) -> tuple[dict[str, float] | None, str | None]:
+        """`_depth_map_position`, with the reason when there is no position.
+
+        `with_height` adds the hit's `height` above the robot's floor: its
+        navigation-frame z less base_frame's, plus `perception.base_height_m`
+        (base_frame above the floor). Left out when the pose has no z.
+        """
         perception = self.cfg.get("perception", {})
         image_time = self._stamp_seconds(image_header)
         max_age = float(perception.get("depth_max_age_s", 1.0))
@@ -919,6 +749,8 @@ class HardwareBridge(
         max_range = float(perception.get("depth_max_m", 8.0))
         camera_point = None
         source_header = None
+        # Why there is no point, by the last source that was tried.
+        reason = "no_depth"
 
         depth_image = self._camera_depth_image
         camera_info = self._camera_info
@@ -931,7 +763,9 @@ class HardwareBridge(
                 or abs(image_time - depth_time) <= max_age
             ):
                 extra = self._depth_image_kwargs(depth_header)
-                if extra is not None:
+                if extra is None:
+                    reason = "no_tf"
+                else:
                     configured_scale = perception.get("depth_scale")
                     camera_point = point_for_depth_image(
                         depth_image,
@@ -948,6 +782,8 @@ class HardwareBridge(
                         **extra,
                     )
                     source_header = depth_header
+            else:
+                reason = "stale_depth"
 
         cloud = self._camera_depth_cloud
         if camera_point is None and cloud is not None:
@@ -966,13 +802,16 @@ class HardwareBridge(
                     max_range_m=max_range,
                 )
                 source_header = cloud_header
+                reason = "no_depth"
+            else:
+                reason = "stale_depth"
         if camera_point is None or source_header is None:
-            return None
+            return None, reason
         frame_id = getattr(source_header, "frame_id", "")
         if not frame_id:
-            return None
+            return None, "no_tf"
         try:
-            if frame_id == self.map_frame:
+            if frame_id == self.navigation_frame:
                 map_point = camera_point
             else:
                 stamp_msg = getattr(source_header, "stamp", None)
@@ -983,27 +822,40 @@ class HardwareBridge(
                 )
                 try:
                     tf = self.tf_buffer.lookup_transform(
-                        self.map_frame, frame_id, stamp, timeout=Duration(seconds=0.1)
+                        self.navigation_frame,
+                        frame_id,
+                        stamp,
+                        timeout=Duration(seconds=0.1),
                     )
                 except Exception:
                     tf = self.tf_buffer.lookup_transform(
-                        self.map_frame, frame_id, rclpy.time.Time()
+                        self.navigation_frame, frame_id, rclpy.time.Time()
                     )
                 map_point = transform_point(camera_point, tf.transform)
             if map_point is None:
-                return None
-            return {
+                return None, "no_depth"
+            position = {
                 "x": round(float(map_point[0]), 3),
                 "y": round(float(map_point[1]), 3),
             }
+            if with_height:
+                base = self.map_pose()
+                if "z" in base:
+                    position["height"] = round(
+                        float(map_point[2])
+                        - float(base["z"])
+                        + float(perception.get("base_height_m", 0.0)),
+                        3,
+                    )
+            return position, None
         except Exception as exc:
             now = time.monotonic()
             if now - self._last_depth_warning_at >= 10.0:
                 self._last_depth_warning_at = now
                 self.node.get_logger().warn(
-                    f"[{self.id}] cannot place camera detection in {self.map_frame}: {exc}"
+                    f"[{self.id}] cannot place camera detection in {self.navigation_frame}: {exc}"
                 )
-            return None
+            return None, "no_tf"
 
     # ------------------------------------------------------------- pose
 
@@ -1011,7 +863,7 @@ class HardwareBridge(
         """The robot's pose in its navigation-map frame, via tf2.
 
         A tf2 lookup rather than composing transforms we recognise by name.
-        `adapter_sim` can compose `map_frame -> odom -> base_link` because we
+        `adapter_sim` can compose `navigation_frame -> odom -> base_link` because we
         built that tree; a real robot's tree has links we do not know about, and
         hardcoding a chain through them is how an adapter ends up reporting a
         pose that is subtly wrong (this project has already made that mistake
@@ -1022,12 +874,13 @@ class HardwareBridge(
         """
         try:
             tf = self.tf_buffer.lookup_transform(
-                self.map_frame, self.base_frame, rclpy.time.Time()
+                self.navigation_frame, self.base_frame, rclpy.time.Time()
             )
             t = tf.transform
             return {
                 "x": t.translation.x,
                 "y": t.translation.y,
+                "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
         except Exception:
@@ -1036,61 +889,63 @@ class HardwareBridge(
                 return {"x": 0.0, "y": 0.0, "yaw": 0.0}
             if not self._pose_warned:
                 self._pose_warned = True
-                if getattr(self, "_odom_frame", "") == self.map_frame:
-                    detail = f"using direct {self.map_frame}-frame odometry instead"
+                if getattr(self, "_odom_frame", "") == self.navigation_frame:
+                    detail = (
+                        f"using direct {self.navigation_frame}-frame odometry instead"
+                    )
                 else:
                     detail = (
                         "falling back to raw odometry, which DRIFTS. Check that SLAM "
                         "or localisation is running and publishing TF"
                     )
                 self.node.get_logger().warn(
-                    f"[{self.id}] no {self.map_frame} -> {self.base_frame} transform; "
+                    f"[{self.id}] no {self.navigation_frame} -> {self.base_frame} transform; "
                     f"{detail}."
                 )
             return dict(fallback)
-
-    def pose7(self, stamp: Any | None = None) -> np.ndarray | None:
-        """Full ``T_map_base`` as ``[x,y,z,qx,qy,qz,qw]`` for keyframe upload."""
-        try:
-            tf = self.tf_buffer.lookup_transform(
-                self.map_frame,
-                self.base_frame,
-                stamp if stamp is not None else rclpy.time.Time(),
-                timeout=Duration(seconds=0.1),
-            )
-            t = tf.transform.translation
-            q = tf.transform.rotation
-            return np.array([t.x, t.y, t.z, q.x, q.y, q.z, q.w], dtype=np.float64)
-        except Exception:
-            stored = getattr(self, "_odom_pose7", None)
-            # Current odometry cannot replace a historical map pose: a delayed
-            # scan would acquire today's yaw, potentially in a different frame.
-            if stamp is not None:
-                return None
-            if stored is not None:
-                return np.asarray(stored, dtype=np.float64)
-            fallback = getattr(self, "_odom_pose", None)
-            if fallback is None:
-                return None
-            return pose7_from_xy_yaw(fallback["x"], fallback["y"], fallback["yaw"])
 
     # ------------------------------------------------------------- commands
 
     def drive(self, linear: float, angular: float) -> None:
         if self.pub_cmd is None:
             return
-        moving = abs(linear) > 1e-3 or abs(angular) > 1e-3
-        # Operator motion always preempts autonomy. Changing nav_status stops
-        # the isolated velocity relay immediately; cancel_goal() also asks the
-        # action server to terminate its work.
-        if moving and self.nav_status == "active":
+        with self._goal_lock:
+            moving = abs(linear) > 1e-3 or abs(angular) > 1e-3
+            # Operator motion always preempts autonomy. Changing nav_status
+            # stops the isolated relay; cancel also terminates the ROS action.
+            if moving:
+                if (
+                    self._nav_execution_enabled
+                    or self._goal_handle is not None
+                    or self._trajectory_target is not None
+                    or bool(self._trajectory_step)
+                ):
+                    self.cancel_goal()
+                else:
+                    # A planner may own a generation while no action exists.
+                    # Invalidate it without calling Spot's stop service for
+                    # every subsequent joystick sample.
+                    self._goal_generation += 1
+                    self.goal = None
+                    self.planned_path = []
+                    self._local_planned_path = []
+                    self._global_planned_path = []
+                    self.nav_status = "cancelled"
+            twist = Twist()
+            twist.linear.x = float(linear)
+            twist.angular.z = float(angular)
+            self.pub_cmd.publish(twist)
+            self.mode = "teleop" if moving else self.mode
+            self._last_drive_at = time.monotonic() if moving else 0.0
+
+    def stop(self) -> None:
+        exploration = getattr(self, "exploration", None)
+        with self._goal_lock:
+            # Ended in the goal-lock section a zone-expiry restart starts in.
+            if exploration is not None:
+                exploration.stop()
             self.cancel_goal()
-        twist = Twist()
-        twist.linear.x = float(linear)
-        twist.angular.z = float(angular)
-        self.pub_cmd.publish(twist)
-        self.mode = "teleop" if moving else self.mode
-        self._last_drive_at = time.monotonic() if moving else 0.0
+            self.mode = "estop"
 
     def set_stand_height(self, height: float) -> bool:
         """Command Spot's stand height in range [-0.15, 0.15] meters relative to default."""
@@ -1148,7 +1003,7 @@ class HardwareBridge(
 
     def body_command(
         self, action: str, height: float | None = None, **kwargs: Any
-    ) -> None:
+    ) -> str | None:
         """Claim/release the body lease, sit/stand, or adjust stand height.
 
         `stand` powers the motors first when `services.power_on` is set —
@@ -1157,34 +1012,48 @@ class HardwareBridge(
         keepalive; without that, `/power_on` returns KeepaliveMotorsOffError
         and the GUI button looks like a no-op. Each call is a Trigger;
         failures are logged and not retried here.
+
+        Returns the refusal reason (unknown action, the action's own service
+        missing or not succeeding), or None; the session reports it.
         """
         action = str(action or "")
         if action == "set_height" or (action == "stand" and height is not None):
             if height is not None:
-                self.set_stand_height(float(height))
-                return
+                if not self.set_stand_height(height):
+                    return f"invalid stand height {height!r}"
+                return None
         if action not in BODY_ACTIONS:
-            return
+            return f"unknown body action {action!r}"
         pub = getattr(self, "pub_body_cmd", None)
         if pub is not None and String is not None:
             msg = String()
             msg.data = action
             pub.publish(msg)
-            return
+            return None
         if action == "claim":
-            self._call_trigger("claim")
+            ok = self._call_trigger("claim")
             self._call_trigger("estop_release")
             self._call_trigger("clear_keepalive")
-            return
+            return self._body_refusal("claim", ok)
         if action == "stand":
             self._call_trigger("estop_release")
             self._call_trigger("clear_keepalive")
             self._call_trigger("power_on")
-            self._call_trigger("stand")
+            ok = self._call_trigger("stand")
             if self._target_body_height != 0.0:
                 self.set_stand_height(self._target_body_height)
-            return
-        self._call_trigger(action)
+            return self._body_refusal("stand", ok)
+        return self._body_refusal(action, self._call_trigger(action))
+
+    def _body_refusal(self, name: str, ok: bool) -> str | None:
+        """The reason a body action's own Trigger did not succeed, or None.
+        Optional helper services (e-stop release, keepalive, power) stay
+        logged only, as before."""
+        if ok:
+            return None
+        if self._body_clients.get(name) is None or Trigger is None:
+            return f"body command {name!r} has no service configured"
+        return f"body service {name!r} did not succeed"
 
     def _call_trigger(self, name: str) -> bool:
         client = self._body_clients.get(name)
@@ -1276,49 +1145,463 @@ class HardwareBridge(
         future.add_done_callback(report_result)
         return True
 
-    def navigate_to(self, goal: dict[str, float]) -> None:
-        if self.traj_client is not None:
-            self._navigate_trajectory(goal)
-            return
-        if self.nav_client is None:
-            return
-        # Goal submission runs in the adapter's executor worker, not the
-        # websocket receive coroutine, so a brief startup wait cannot stop the
-        # 5 Hz state heartbeat. This matters when Nav2 is still activating: a
-        # click during that window should not be silently turned into a failed
-        # goal just because the action server was a moment late.
+    def plan_objective(self, objective: str, goal: dict | None = None) -> bool:
+        planner = getattr(self, "objective_planner", None)
+        if planner is None:
+            return False
+        return planner.plan(objective, goal or {})
+
+    def return_home(self, goal: dict | None = None) -> bool:
+        planner = getattr(self, "objective_planner", None)
+        return bool(planner and planner.return_home(goal))
+
+    def follow_path(
+        self,
+        plan,
+        expected_generation: int | None = None,
+        not_after: float | None = None,
+        pre_submit=None,
+    ) -> int | bool | None:
+        """Submit the complete validated MGG route to Nav2's controller."""
+        if not plan.poses:
+            return False
+        if expected_generation is not None:
+            with self._goal_lock:
+                if expected_generation != self._goal_generation:
+                    return None
+                if not_after is not None and time.monotonic() >= not_after:
+                    return None
+        if self.path_client is None:
+            if expected_generation is None:
+                self.nav_status = "failed"
+            return False
+        remaining = (
+            math.inf if not_after is None else max(0.0, not_after - time.monotonic())
+        )
+        if remaining <= 0.0:
+            return None
         if (
-            not self.nav_client.server_is_ready()
-            and not self.nav_client.wait_for_server(timeout_sec=3.0)
+            not self.path_client.server_is_ready()
+            and not self.path_client.wait_for_server(timeout_sec=min(3.0, remaining))
         ):
             self.node.get_logger().warn(
-                f"[{self.id}] navigation action server not available; goal dropped"
+                f"[{self.id}] FollowPath action server not available; path dropped"
             )
-            self.nav_status = "failed"
+            if expected_generation is None:
+                self.nav_status = "failed"
+            return False
+
+        from adapters.exploration import follow_path_goal
+
+        msg = follow_path_goal(plan)
+
+        final = plan.poses[-1]
+        with self._goal_lock:
+            if not_after is not None and time.monotonic() >= not_after:
+                return None
+            if (
+                expected_generation is not None
+                and expected_generation != self._goal_generation
+            ):
+                return None
+            if pre_submit is not None and not pre_submit():
+                return None
+            if expected_generation is None:
+                self.cancel_goal()
+            generation = self._goal_generation
+            # A whole route is not a spliced local path: no prefix fence.
+            self._local_fence = None
+            self._trajectory_target = None
+            self._arm_goal({"x": final.x, "y": final.y}, relay_nav=True)
+            self.goal.update(z=final.z, frame_id=plan.frame_id)
+            self.planned_path = [{"x": pose.x, "y": pose.y} for pose in plan.poses]
+            try:
+                future = self.path_client.send_goal_async(msg)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] path submission failed: {exc}"
+                )
+                if expected_generation is None:
+                    self._finish_goal("failed")
+                else:
+                    self._nav_execution_enabled = False
+                    self.goal = None
+                    self.planned_path = []
+                    self.nav_status, self.mode = "active", "idle"
+                return False
+            self._follow_path_display = (generation, plan)
+            self._reset_route_watchdog()
+            future.add_done_callback(
+                lambda f, g=generation: self._on_goal_response(f, g)
+            )
+            return generation
+
+    # -- spliced local paths (exploration v2) ------------------------------
+    #
+    # The local planner extends the executing path every cycle. Each extension
+    # is a new FollowPath goal that preempts the running one inside Nav2's
+    # controller, so the robot never stops between plans; the relay stays
+    # open and the replaced handle retires silently. The local motion fence
+    # (adapters/local_motion_fence.py) caps every relayed command so the robot
+    # can stop within the committed prefix of the accepted path.
+
+    def splice_path(self, plan, expected_generation: int) -> int | bool | None:
+        """Hand a validated ``LocalPath`` to the controller without stopping.
+
+        Returns the goal generation once the goal is sent (the dispatch the
+        splicer may accept on), None when ``expected_generation`` lost
+        ownership, and False when nothing was sent. While a path of the same
+        session executes behind an open relay, the relay stays open;
+        otherwise it opens only when Nav2 accepts. The fence is armed with
+        ``plan`` only on acceptance, and never after a Stop, cancel, teleop
+        or ``fence_local_motion`` that came first. Never waits for the
+        action server: a local path is due within a planning cycle.
+        """
+        route = plan.plan
+        if not route.poses:
+            return False
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+        if self.path_client is None or not self.path_client.server_is_ready():
+            self.node.get_logger().warn(
+                f"[{self.id}] FollowPath action server not available; "
+                "local path dropped"
+            )
+            return False
+
+        from adapters.exploration import follow_path_goal
+
+        msg = follow_path_goal(route, reverse=any(plan.reverse))
+        fence = bridge_local_fence(self)
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+            self._local_fence = fence  # a whole route may have dropped it
+            continuous = (
+                self._goal_handle is not None
+                and self._nav_execution_enabled
+                and fence.armed
+                and fence.session_id == plan.session_id
+            )
+            if not continuous:
+                fence.invalidate()
+                self._trajectory_target = None
+                final = route.poses[-1]
+                self._arm_goal({"x": final.x, "y": final.y}, relay_nav=False)
+                self._show_route(route)
+            generation = self._goal_generation
+            token = getattr(self, "_local_fence_token", 0)
+            serial = getattr(self, "_splice_serial", 0) + 1
+            self._splice_serial = serial
+            try:
+                future = self.path_client.send_goal_async(msg)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path submission failed: {exc}"
+                )
+                if not continuous:
+                    self._nav_execution_enabled = False
+                    self.goal = None
+                    self.planned_path = []
+                    self.nav_status, self.mode = "active", "idle"
+                return False
+            if not continuous:
+                self._follow_path_display = (generation, route)
+            self._note_pending_splice(serial)
+            future.add_done_callback(
+                lambda f: self._on_splice_response(f, generation, token, serial, plan)
+            )
+            return generation
+
+    def _show_route(self, route) -> None:
+        final = route.poses[-1]
+        self.goal = {
+            "x": float(final.x),
+            "y": float(final.y),
+            "z": float(final.z),
+            "frame_id": route.frame_id,
+        }
+        self.planned_path = [{"x": pose.x, "y": pose.y} for pose in route.poses]
+
+    def _splice_current(self, generation: int, token: int, serial: int) -> bool:
+        """Whether a splice sent as ``serial`` may still execute. Caller locks."""
+        return (
+            generation == self._goal_generation
+            and token == getattr(self, "_local_fence_token", 0)
+            and serial > getattr(self, "_splice_accepted", 0)
+            and self.nav_status == "active"
+        )
+
+    def _fail_splice(self) -> None:
+        """Stop the executing path as well as the failed splice. Caller locks."""
+        handle = self._goal_handle
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception:
+                pass
+        self._finish_goal("failed")
+
+    def _note_pending_splice(self, serial: int) -> None:
+        """Remember that splice ``serial`` is in flight. Caller locks."""
+        pending = set(getattr(self, "_pending_splices", ()))
+        pending.add(serial)
+        self._pending_splices = pending
+
+    def _on_splice_result(self, future, generation, handle, serial) -> None:
+        """The terminal of a goal ``splice_path`` sent as ``serial``.
+
+        Continuous splices keep the goal generation, so only the current goal
+        may end it: a replaced, fenced, failed or late goal settles silently,
+        however many replacements followed. Nav2 may also deliver the current
+        goal's preempted result before a newer splice's acceptance; that
+        result waits until no splice sent after it is pending.
+        """
+        with self._goal_lock:
+            if handle is not self._goal_handle or generation != self._goal_generation:
+                if handle is getattr(self, "_route_stalled_handle", None):
+                    self._route_stalled_handle = None
+                return
+            if any(later > serial for later in getattr(self, "_pending_splices", ())):
+                deferred = list(getattr(self, "_deferred_results", []))
+                deferred.append((future, generation, handle, serial))
+                self._deferred_results = deferred
+                return
+            from adapters.local_execution import local_controller_result
+
+            if local_controller_result(self, future):
+                return
+            self._on_goal_result(future, generation, handle)
+
+    def _resolve_pending_splice(self, serial: int) -> None:
+        """Release results no later pending splice holds back any more."""
+        with self._goal_lock:
+            pending = set(getattr(self, "_pending_splices", ()))
+            pending.discard(serial)
+            self._pending_splices = pending
+            ready, waiting = [], []
+            for entry in getattr(self, "_deferred_results", []):
+                held = any(later > entry[3] for later in pending)
+                (waiting if held else ready).append(entry)
+            self._deferred_results = waiting
+            # A replaced goal is no longer current and settles silently; any
+            # other outcome (rejection, Stop, fence) is decided as usual.
+            for entry in ready:
+                self._on_splice_result(*entry)
+
+    def _on_splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            self._settle_splice(future, generation, token, serial, plan)
+        finally:
+            self._resolve_pending_splice(serial)
+
+    def _settle_splice(self, future, generation, token, serial, plan) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            with self._goal_lock:
+                if not self._splice_current(generation, token, serial):
+                    return
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path request failed: {exc}"
+                )
+                self._fail_splice()
             return
-        self._goal_generation += 1
-        generation = self._goal_generation
-        self._trajectory_target = None
-        self._trajectory_step = ""
-        self._trajectory_step_count = 0
-        self._trajectory_step_error = None
+        with self._goal_lock:
+            if not self._splice_current(generation, token, serial):
+                # Stop, teleop, a fence or a newer splice won the race. The
+                # late goal is cancelled once and never reopens the relay.
+                if handle.accepted:
+                    try:
+                        handle.cancel_goal_async()
+                    except Exception:
+                        pass
+                return
+            if not handle.accepted:
+                self.node.get_logger().warn(f"[{self.id}] local path rejected")
+                self._fail_splice()
+                return
+            previous = self._goal_handle
+            if previous is not None and previous is not getattr(
+                self, "_splice_handle", None
+            ):
+                # A whole route preempted by a local path: its late result
+                # goes through _on_goal_result, which must not end this goal.
+                preempted = list(getattr(self, "_preempted_route_handles", []))
+                preempted.append(previous)
+                self._preempted_route_handles = preempted[-MAX_PREEMPTED_ROUTE_HANDLES:]
+            self._goal_handle = handle
+            self._splice_handle = handle
+            self._splice_accepted = serial
+            bridge_local_fence(self).arm(plan.session_id, plan)
+            # A path break or restart within the route holds its stall clock
+            # (adapters/route_progress.py route_progress_tick).
+            bridge_route_watchdog(self).splice(plan.plan)
+            self._show_route(plan.plan)
+            self._follow_path_display = (generation, plan.plan)
+            exploration = getattr(self, "exploration", None)
+            if exploration is not None:
+                exploration.controller_accepted(generation)
+            try:
+                result = handle.get_result_async()
+                result.add_done_callback(
+                    lambda f, g=generation, h=handle, n=serial: (
+                        self._on_splice_result(f, g, h, n)
+                    )
+                )
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] navigation result monitor failed: {exc}"
+                )
+                self._fail_splice()
+                return
+            self._nav_execution_enabled = True
 
-        msg = NavigateToPose.Goal()
-        msg.pose.header.frame_id = self.map_frame
-        msg.pose.header.stamp = self.node.get_clock().now().to_msg()
-        msg.pose.pose.position.x = float(goal["x"])
-        msg.pose.pose.position.y = float(goal["y"])
-        # NavigateToPose requires an orientation even though SwarmDeck's GUI
-        # command is a point. The Bunker/Nav2 point-goal checker intentionally
-        # accepts any final heading, so this neutral quaternion is not a
-        # request to rotate the robot to yaw zero.
-        yaw = float(goal.get("yaw", 0.0))
-        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
-        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+    def fence_local_motion(self, reason: str) -> None:
+        """Stop local-path motion now, whatever the cancel latency.
 
-        self._arm_goal(goal)
-        future = self.nav_client.send_goal_async(msg)
-        future.add_done_callback(lambda f, g=generation: self._on_goal_response(f, g))
+        For an invalidated prefix, Stop or the end of a session: the relay
+        closes and a zero command goes out before the controller goal is
+        cancelled. The goal generation and an active status are kept, so the
+        owner can splice a replacement path; any splice already in flight is
+        cancelled on acceptance instead of executing.
+        """
+        with self._goal_lock:
+            self._local_fence_token = getattr(self, "_local_fence_token", 0) + 1
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
+            self._nav_execution_enabled = False
+            self._nav_enable_on_accept = False
+            if self.pub_cmd is not None:
+                zero = Twist()
+                zero.linear.x = 0.0
+                zero.linear.y = 0.0
+                zero.angular.z = 0.0
+                self.pub_cmd.publish(zero)
+            handle = self._goal_handle
+            self._goal_handle = None
+            if handle is not None:
+                # Its late result is no longer current: _on_splice_result
+                # settles it silently.
+                try:
+                    handle.cancel_goal_async()
+                except Exception:
+                    pass
+            self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
+
+    def _on_traversability_grid(self, msg: OccupancyGrid) -> None:
+        grid = getattr(self, "_cbf_static_grid", None)
+        if grid is None:
+            return
+        info = msg.info
+        grid.update(
+            msg.data,
+            int(info.width),
+            int(info.height),
+            float(info.resolution),
+            float(info.origin.position.x),
+            float(info.origin.position.y),
+            frame_id=getattr(msg.header, "frame_id", ""),
+            stamp_s=time.monotonic(),
+        )
+
+    def linear_velocity(self) -> tuple[float, float, float]:
+        """Current odometry-frame linear velocity (vx, vy, vz) in m/s."""
+        return getattr(self, "_world_velocity", (0.0, 0.0, 0.0))
+
+    def is_cooperative_autonomy(self) -> bool:
+        """True while autonomously executing a route (shares 50/50 CBF responsibility)."""
+        return bool(
+            getattr(self, "_nav_execution_enabled", False)
+            and getattr(self, "nav_status", None) == "active"
+        )
+
+    def _on_nav_cmd_vel(self, msg) -> None:
+        """Relay Nav2's smoothed command through reciprocal CBF-QP and the local motion fence."""
+        if not self._nav_execution_enabled:
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or not self._nav_execution_enabled:
+                return
+            filtered = apply_ground_cbf(self, msg, time.monotonic())
+            super()._on_nav_cmd_vel(local_fence_command(self, filtered))
+
+    def _on_odom(self, msg) -> None:
+        super()._on_odom(msg)
+        # Where, how fast and when it was measured, for the local motion fence.
+        p = msg.pose.pose.position
+        try:
+            yaw = yaw_of(msg.pose.pose.orientation)
+            lin = msg.twist.twist.linear
+            self._world_velocity = body_twist_to_world_velocity(
+                yaw, float(lin.x), float(lin.y), float(lin.z)
+            )
+        except Exception:
+            pass
+        stamp = stamp_seconds(getattr(msg, "header", None))
+        ros_now = ros_clock_seconds(self.node)
+        mono_now = time.monotonic()
+        self._local_pose = newer_sample(
+            getattr(self, "_local_pose", None),
+            (p.x, p.y, odometry_speed(msg)),
+            stamp,
+            ros_now,
+            mono_now,
+        )
+        # Keep 6-DOF roll/pitch from raw odometry so TiltGuard remains live even
+        # when odom_to_tf publishes a flattened planar TF for 2D Nav2 consumers.
+        try:
+            roll, pitch = roll_pitch_of(msg.pose.pose.orientation)
+            self._odom_attitude = newer_sample(
+                getattr(self, "_odom_attitude", None),
+                (float(p.x), float(p.y), float(roll), float(pitch)),
+                stamp,
+                ros_now,
+                mono_now,
+            )
+        except Exception:
+            pass
+
+    def _local_motion_sample(self, frame, *, after=None):
+        """The odometry position in ``frame``, its speed and age; None if stale.
+
+        Local paths are planned in the odometry frame, so the odometry topic
+        is the pose; a path in any other frame is held at zero. The age counts
+        from the message stamp, so a late delivery is stale.
+        """
+        target = str(frame or "").lstrip("/")
+        odom_frame = str(getattr(self, "_odom_frame", "") or "").lstrip("/")
+        pose = getattr(self, "_local_pose", None)
+        if not target or target != odom_frame:
+            if getattr(self, "_local_frame_warned", None) != target:
+                self._local_frame_warned = target
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path frame {target!r} is not the "
+                    f"odometry frame {odom_frame!r}; local motion held"
+                )
+            return None
+        if pose is None:
+            return None
+        age = time.monotonic() - pose.measured_at
+        if after is not None and pose.measured_at <= after:
+            return None
+        if age > POSE_STALE_S:
+            return None
+        x, y, speed = pose.value
+        return (x, y), speed, age
+
+    def local_motion_fence_watchdog(self) -> None:
+        """50 Hz: re-cap the relayed command as the robot nears the boundary."""
+        try:
+            with goal_lock_if_free(self) as held:
+                if held:
+                    local_fence_tick(self)
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] local motion fence watchdog failed: {exc}"
+            )
 
     def _navigate_trajectory(self, goal: dict[str, float]) -> None:
         """Spot click-to-pose: map-frame goal -> body-frame Trajectory.
@@ -1346,21 +1629,22 @@ class HardwareBridge(
             self.nav_status = "failed"
             self.mode = "idle"
             return
-        self._goal_generation += 1
-        generation = self._goal_generation
-        self._arm_goal(goal)
-        if self._trajectory_is_diff_drive():
-            self._trajectory_target = {
-                "x": float(goal["x"]),
-                "y": float(goal["y"]),
-            }
-            if "yaw" in goal and goal["yaw"] is not None:
-                self._trajectory_target["yaw"] = float(goal["yaw"])
-            self._trajectory_step_count = 0
-            self._continue_diff_trajectory(generation)
-            return
-        self._trajectory_target = None
-        self._send_trajectory_pose(pose, generation, "holonomic")
+        with self._goal_lock:
+            self._goal_generation += 1
+            generation = self._goal_generation
+            self._arm_goal(goal)
+            if self._trajectory_is_diff_drive():
+                self._trajectory_target = {
+                    "x": float(goal["x"]),
+                    "y": float(goal["y"]),
+                }
+                if "yaw" in goal and goal["yaw"] is not None:
+                    self._trajectory_target["yaw"] = float(goal["yaw"])
+                self._trajectory_step_count = 0
+                self._continue_diff_trajectory(generation)
+                return
+            self._trajectory_target = None
+            self._send_trajectory_pose(pose, generation, "holonomic")
 
     def _trajectory_is_diff_drive(self) -> bool:
         tcfg = self.cfg.get("trajectory") or {}
@@ -1494,22 +1778,27 @@ class HardwareBridge(
         msg.disable_obstacle_avoidance = bool(
             tcfg.get("disable_obstacle_avoidance", False)
         )
-        self._trajectory_step = step
         yaw = yaw_of(pose.pose.orientation)
         self.node.get_logger().info(
             f"[{self.id}] Spot trajectory step={step} "
             f"x={float(pose.pose.position.x):.3f} "
             f"y={float(pose.pose.position.y):.3f} yaw={yaw:.3f}"
         )
-        try:
-            future = self.traj_client.send_goal_async(msg)
-        except Exception as exc:
-            self.node.get_logger().warn(
-                f"[{self.id}] Spot trajectory submission failed: {exc}"
+        with self._goal_lock:
+            if generation != self._goal_generation:
+                return
+            self._trajectory_step = step
+            try:
+                future = self.traj_client.send_goal_async(msg)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] Spot trajectory submission failed: {exc}"
+                )
+                self._finish_goal("failed")
+                return
+            future.add_done_callback(
+                lambda f, g=generation: self._on_goal_response(f, g)
             )
-            self._finish_goal("failed")
-            return
-        future.add_done_callback(lambda f, g=generation: self._on_goal_response(f, g))
 
     def _apply_trajectory_velocity_limit(self) -> bool:
         """Apply Spot's configured mobility limit before accepting a goal.
@@ -1583,10 +1872,15 @@ class HardwareBridge(
             return False
         return True
 
-    def _arm_goal(self, goal: dict[str, float]) -> None:
+    def _arm_goal(self, goal: dict[str, float], *, relay_nav=False) -> None:
         self.goal = {"x": float(goal["x"]), "y": float(goal["y"])}
         self.nav_status = "active"
+        self._nav_failure_reason = None
         self.mode = "nav"
+        # Keep Nav2 output closed until this generation is accepted. The old
+        # action can still publish while replacement acceptance is in flight.
+        self._nav_execution_enabled = False
+        self._nav_enable_on_accept = relay_nav
 
     def _goal_in_body(
         self, goal: dict[str, float], *, frame: str | None = None
@@ -1594,11 +1888,11 @@ class HardwareBridge(
         frame = frame or str((self.cfg.get("trajectory") or {}).get("frame") or "body")
         try:
             tf = self.tf_buffer.lookup_transform(
-                frame, self.map_frame, rclpy.time.Time()
+                frame, self.navigation_frame, rclpy.time.Time()
             )
         except Exception as exc:
             self.node.get_logger().warn(
-                f"[{self.id}] {self.map_frame} -> {frame} TF failed; goal dropped: {exc}"
+                f"[{self.id}] {self.navigation_frame} -> {frame} TF failed; goal dropped: {exc}"
             )
             return None
         xyz = transform_point((float(goal["x"]), float(goal["y"]), 0.0), tf.transform)
@@ -1642,35 +1936,84 @@ class HardwareBridge(
         try:
             handle = future.result()
         except Exception as exc:
-            if generation != self._goal_generation:
-                return
-            self.node.get_logger().warn(
-                f"[{self.id}] navigation goal response failed: {exc}"
-            )
-            self._finish_goal("failed")
+            with self._goal_lock:
+                if generation != self._goal_generation:
+                    return
+                self.node.get_logger().warn(
+                    f"[{self.id}] navigation goal response failed: {exc}"
+                )
+                self._finish_goal("failed")
             return
         # A cancellation or newer goal can win while send_goal_async is still
         # in flight. Cancel an accepted stale handle instead of abandoning an
         # action that would continue computing and publishing velocity forever.
-        if generation != self._goal_generation:
-            if handle.accepted:
-                handle.cancel_goal_async()
-            return
-        if not handle.accepted:
-            self.node.get_logger().warn(
-                f"[{self.id}] navigation goal rejected"
-                + (f" during {self._trajectory_step}" if self._trajectory_step else "")
-            )
-            self._finish_goal("failed")
-            return
-        self._goal_handle = handle
-        handle.get_result_async().add_done_callback(
-            lambda f, g=generation: self._on_goal_result(f, g)
-        )
+        with self._goal_lock:
+            if generation != self._goal_generation:
+                if handle.accepted:
+                    handle.cancel_goal_async()
+                return
+            if not handle.accepted:
+                self.node.get_logger().warn(
+                    f"[{self.id}] navigation goal rejected"
+                    + (
+                        f" during {self._trajectory_step}"
+                        if self._trajectory_step
+                        else ""
+                    )
+                )
+                self._finish_goal("failed")
+                return
+            self._goal_handle = handle
+            exploration = getattr(self, "exploration", None)
+            if exploration is not None:
+                exploration.controller_accepted(generation)
+            try:
+                result = handle.get_result_async()
+                result.add_done_callback(
+                    lambda f, g=generation, h=handle: self._on_goal_result(f, g, h)
+                )
+            except Exception as exc:
+                try:
+                    handle.cancel_goal_async()
+                except Exception:
+                    pass
+                self._nav_execution_enabled = False
+                if self.pub_cmd is not None:
+                    zero = Twist()
+                    zero.linear.x = 0.0
+                    zero.linear.y = 0.0
+                    zero.angular.z = 0.0
+                    self.pub_cmd.publish(zero)
+                self.node.get_logger().warn(
+                    f"[{self.id}] navigation result monitor failed: {exc}"
+                )
+                self._finish_goal("failed")
+                return
+            self._nav_execution_enabled = self._nav_enable_on_accept
 
-    def _on_goal_result(self, future, generation: int) -> None:
-        if generation != self._goal_generation:
-            return
+    def _on_goal_result(self, future, generation: int, handle=None) -> None:
+        with self._goal_lock:
+            preempted = getattr(self, "_preempted_route_handles", [])
+            if handle is not None and any(entry is handle for entry in preempted):
+                # A whole route a local path replaced: its owner has moved on.
+                self._preempted_route_handles = [
+                    entry for entry in preempted if entry is not handle
+                ]
+                return
+            if handle is not None and handle is getattr(
+                self, "_route_stalled_handle", None
+            ):
+                # The route progress watchdog already recorded this goal's
+                # failure and cancelled it. Its generation is still current,
+                # possibly with a replacement route in flight, so this late
+                # result must not relabel the outcome.
+                self._route_stalled_handle = None
+                return
+            if generation != self._goal_generation:
+                return
+            self._finish_goal_result(future, generation)
+
+    def _finish_goal_result(self, future, generation: int) -> None:
         from action_msgs.msg import GoalStatus
 
         try:
@@ -1681,6 +2024,9 @@ class HardwareBridge(
             self._finish_goal("failed")
             return
         result = getattr(outcome, "result", None)
+        reason = navigation_failure_reason(
+            result, aborted=status == GoalStatus.STATUS_ABORTED
+        )
         reported_success = bool(getattr(result, "success", True))
         message = str(getattr(result, "message", "") or "")
         if status == GoalStatus.STATUS_SUCCEEDED and reported_success:
@@ -1713,7 +2059,7 @@ class HardwareBridge(
             + (f" step={self._trajectory_step}" if self._trajectory_step else "")
             + (f": {message}" if message else "")
         )
-        self._finish_goal("failed")
+        self._finish_goal("failed", reason=reason)
 
     def _diff_trajectory_made_progress(self) -> bool:
         """Accept a driver `not at goal` only when TF proves useful motion."""
@@ -1747,8 +2093,11 @@ class HardwareBridge(
         )
         return after <= tolerance or after <= before - minimum
 
-    def _finish_goal(self, status: str) -> None:
+    def _finish_goal(self, status: str, *, reason: str | None = None) -> None:
+        self._finish_goal_motion()
+        self._nav_enable_on_accept = False
         self.nav_status = status
+        self._nav_failure_reason = reason if status == "failed" else None
         self.mode = "idle"
         self.goal = None
         self.planned_path = []
@@ -1759,38 +2108,153 @@ class HardwareBridge(
         self._trajectory_step = ""
         self._trajectory_step_count = 0
         self._trajectory_step_error = None
+        self._reset_route_watchdog()
+        # Exploration asks MGG for the next path on this terminal event rather
+        # than on its next periodic tick, while the robot stands.
+        exploration = getattr(self, "exploration", None)
+        if exploration is not None:
+            exploration.controller_finished()
 
-    def cancel_goal(self) -> None:
-        self._goal_generation += 1
-        if self._goal_handle is not None:
+    # -- route progress watchdog ------------------------------------------
+    #
+    # Nav2's SimpleProgressChecker measures displacement, so a robot rocking on
+    # a step it cannot climb never produces `Failed to make progress`. The
+    # shared watchdog in adapters/route_progress.py measures progress along
+    # the FollowPath route instead and reports the same kind of failure.
+
+    def _reset_route_watchdog(self) -> None:
+        watchdog = getattr(self, "_route_watchdog", None)
+        if watchdog is not None:
+            watchdog.reset()
+
+    def _route_progress_pose(self, frame) -> dict[str, float] | None:
+        """The robot's XYZ pose and yaw in the route's frame, via tf2, or None."""
+        if frame is None:
+            return None
+        target = str(frame).lstrip("/")
+        if target == str(self.navigation_frame).lstrip("/"):
+            return self.map_pose()
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                target, self.base_frame, rclpy.time.Time()
+            )
+            pose = {
+                "x": float(tf.transform.translation.x),
+                "y": float(tf.transform.translation.y),
+                "z": float(tf.transform.translation.z),
+                "yaw": float(yaw_of(tf.transform.rotation)),
+            }
+        except Exception:
+            return None
+        return pose
+
+    def _attitude_sample(self) -> AttitudeSample | None:
+        """Position and attitude of base_frame in the navigation frame, or None.
+
+        Prefers fresh 6-DOF odometry attitude (so planar TF flattening never
+        blinds TiltGuard), falling back to TF map -> base_frame.
+        """
+        odom_att = getattr(self, "_odom_attitude", None)
+        if (
+            odom_att is not None
+            and (time.monotonic() - odom_att.measured_at) <= POSE_STALE_S
+        ):
+            x, y, roll, pitch = odom_att.value
+            return AttitudeSample(x, y, roll, pitch)
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.navigation_frame, self.base_frame, rclpy.time.Time()
+            )
+            t = tf.transform
+            roll, pitch = roll_pitch_of(t.rotation)
+            return AttitudeSample(
+                float(t.translation.x), float(t.translation.y), roll, pitch
+            )
+        except Exception:
+            return None
+
+    def _fail_route_progress(self, generation: int, reason: str) -> bool:
+        """Retire the route as the controller no-progress failure it is.
+
+        The goal generation stays current, exactly as after Nav2's own
+        ``Failed to make progress`` abort, so the exploration and objective
+        recovery paths keep their ownership of it and can submit a replacement
+        route. The cancelled handle is remembered so its late result cannot
+        relabel this failure. The velocity relay closes with the failure, and
+        a zero command stops the driver that received the last relayed one.
+        """
+        with self._goal_lock:
+            if generation != self._goal_generation or self.nav_status != "active":
+                return False
+            handle = self._goal_handle
+            if handle is None:
+                return False
             try:
-                self._goal_handle.cancel_goal_async()
+                handle.cancel_goal_async()
             except Exception:
                 pass
-            self._goal_handle = None
-        self.goal = None
-        self.planned_path = []
-        self._local_planned_path = []
-        self._global_planned_path = []
-        self.nav_status = "cancelled"
-        self.mode = "idle"
-        self._trajectory_target = None
-        self._trajectory_step = ""
-        self._trajectory_step_count = 0
-        self._trajectory_step_error = None
-        # Clearpath's ROS 2 Trajectory server never checks cancel/preempt
-        # (the ROS 1 path that called spot_wrapper.stop() is commented out).
-        # A zero cmd_vel preempts the SDK trajectory immediately. Also enqueue
-        # `/stop` as a backstop, but never wait for that service round trip here:
-        # drive() calls this inline before publishing the operator's command.
-        if self.traj_client is not None:
+            self._route_stalled_handle = handle
+            self.node.get_logger().warn(
+                f"[{self.id}] {reason}; cancelling the route as a controller "
+                "no-progress failure"
+            )
+            self._finish_goal("failed", reason=reason)
             if self.pub_cmd is not None:
                 zero = Twist()
                 zero.linear.x = 0.0
                 zero.linear.y = 0.0
                 zero.angular.z = 0.0
                 self.pub_cmd.publish(zero)
+            return True
+
+    def cancel_goal(self) -> int:
+        with self._goal_lock:
+            from adapters.local_execution import LocalPathExecutor
+
+            executor = getattr(self, "local_executor", None)
+            if isinstance(executor, LocalPathExecutor):
+                executor.end("cancelled")
+            # A latched drive must not re-apply after a cancel or stop.
+            self._pending_drive = None
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
+            self._goal_generation += 1
+            generation = self._goal_generation
+            self._nav_execution_enabled = False
+            self._nav_enable_on_accept = False
+            if self.pub_cmd is not None:
+                zero = Twist()
+                zero.linear.x = 0.0
+                zero.linear.y = 0.0
+                zero.angular.z = 0.0
+                self.pub_cmd.publish(zero)
+            if self._goal_handle is not None:
+                try:
+                    self._goal_handle.cancel_goal_async()
+                except Exception:
+                    pass
+                self._goal_handle = None
+            self.goal = None
+            self.planned_path = []
+            self._local_planned_path = []
+            self._global_planned_path = []
+            self.nav_status = "cancelled"
+            self._nav_failure_reason = None
+            self.mode = "idle"
+            self._trajectory_target = None
+            self._trajectory_step = ""
+            self._trajectory_step_count = 0
+            self._trajectory_step_error = None
+            self._reset_route_watchdog()
+        # Clearpath's ROS 2 Trajectory server never checks cancel/preempt
+        # (the ROS 1 path that called spot_wrapper.stop() is commented out).
+        # A zero cmd_vel preempts the SDK trajectory immediately. Also enqueue
+        # `/stop` as a backstop, but never wait for that service round trip here:
+        # drive() calls this inline before publishing the operator's command.
+        if self.traj_client is not None:
             self._call_trigger_async("stop")
+        return generation
 
     def stop_for_exit(self) -> None:
         """Flush a synchronous SDK stop before the ROS executor is torn down."""
@@ -1805,197 +2269,6 @@ class HardwareBridge(
             self._call_trigger("stop")
 
     # ------------------------------------------------------------- uploads
-
-    def upload_map(self) -> dict[str, Any] | None:
-        """Push the occupancy grid; return the `map_meta` to send afterwards."""
-        if not self._grid_dirty or self.grid is None:
-            return None
-        self._grid_dirty = False
-        g = self.grid
-        cells = np.array(g.data, dtype=np.int8)
-        body = zlib.compress(np.ascontiguousarray(cells).tobytes())
-        url = (
-            f"{self.http_url}/api/adapter/map?robot_id={self.id}"
-            f"&resolution={g.info.resolution}&width={g.info.width}"
-            f"&height={g.info.height}"
-            f"&origin_x={g.info.origin.position.x}"
-            f"&origin_y={g.info.origin.position.y}"
-        )
-        try:
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    url, data=body, headers={"Content-Type": "application/octet-stream"}
-                ),
-                timeout=float(self.cfg["upload_timeout_s"]),
-            ).read()
-        except Exception as exc:
-            self.node.get_logger().warn(f"[{self.id}] map upload failed: {exc}")
-            return None
-        return {
-            "type": "map_meta",
-            "robot_id": self.id,
-            "resolution": g.info.resolution,
-            "width": g.info.width,
-            "height": g.info.height,
-            "origin": {
-                "x": g.info.origin.position.x,
-                "y": g.info.origin.position.y,
-            },
-        }
-
-    def upload_costmaps(self) -> None:
-        """Push the newest global/local Nav2 snapshots to the read-only overlay."""
-        with self._costmap_lock:
-            pending = [
-                (kind, self._costmaps[kind])
-                for kind in tuple(self._costmap_dirty)
-                if kind in self._costmaps
-            ]
-            for kind, _ in pending:
-                self._costmap_dirty.discard(kind)
-
-        for kind, snapshot in pending:
-            body = zlib.compress(
-                np.ascontiguousarray(snapshot.cells, dtype=np.int8).tobytes(), 1
-            )
-            frame = urllib.parse.quote(snapshot.frame_id, safe="")
-            url = (
-                f"{self.http_url}/api/adapter/costmap?robot_id={self.id}"
-                f"&kind={kind}&resolution={snapshot.resolution}"
-                f"&width={snapshot.width}&height={snapshot.height}"
-                f"&origin_x={snapshot.origin_x}&origin_y={snapshot.origin_y}"
-                f"&frame_id={frame}"
-            )
-            try:
-                urllib.request.urlopen(
-                    urllib.request.Request(
-                        url,
-                        data=body,
-                        headers={"Content-Type": "application/octet-stream"},
-                    ),
-                    timeout=float(self.cfg.get("upload_timeout_s", 25.0)),
-                ).read()
-            except Exception as exc:
-                with self._costmap_lock:
-                    if self._costmaps.get(kind) is snapshot:
-                        self._costmap_dirty.add(kind)
-                self.node.get_logger().warn(
-                    f"[{self.id}] {kind} costmap upload failed: {exc}"
-                )
-
-    def upload_scan(self) -> None:
-        """Upload registered XY returns for server-side occupancy raytracing."""
-        if not self._scan_dirty or self._scan_points is None:
-            return
-        self._scan_dirty = False
-        if not len(self._scan_points):
-            return
-        # The pose these points were captured at, not the pose now. See _on_map_cloud.
-        origin = self._scan_origin or self.map_pose()
-        points = self._scan_points
-        # A deck-mounted 3D lidar can see the chassis beneath and behind it.
-        # Those returns are already in the map frame, so remove the robot's
-        # configured footprint around the same origin used for raytracing.
-        # Otherwise ScanGridAccumulator quite correctly treats each self-hit
-        # as permanently occupied and the moving robot paints a trail of itself.
-        footprint_radius = max(0.0, float(self.cfg.get("footprint_radius", 0.0)))
-        if footprint_radius:
-            offsets = points - np.array([origin["x"], origin["y"]], dtype=np.float32)
-            outside_footprint = np.einsum("ij,ij->i", offsets, offsets) > (
-                footprint_radius * footprint_radius
-            )
-            points = points[outside_footprint]
-        if not len(points):
-            return
-        quantised = np.round(points / MAP_CLOUD_SCALE).astype(np.int16)
-        url = (
-            f"{self.http_url}/api/adapter/scan?robot_id={self.id}"
-            f"&origin_x={origin['x']}&origin_y={origin['y']}"
-            f"&scale={MAP_CLOUD_SCALE}"
-            f"&retain_free_space={1 if self.cfg.get('retain_free_space', False) else 0}"
-        )
-        try:
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    url,
-                    data=zlib.compress(quantised.tobytes()),
-                    headers={"Content-Type": "application/octet-stream"},
-                ),
-                timeout=float(self.cfg["upload_timeout_s"]),
-            ).read()
-        except Exception as exc:
-            self.node.get_logger().warn(f"[{self.id}] scan upload failed: {exc}")
-
-    def _lookup_color_transform(self, header):
-        # Do not block the single ROS executor waiting for TF it must dispatch.
-        return self.tf_buffer.lookup_transform(
-            header.frame_id, self.map_frame, rclpy.time.Time.from_msg(header.stamp)
-        )
-
-    def upload_cloud(self) -> None:
-        """Upload a voxel-reduced XYZ scan for the optional 3D map view."""
-        points, rgb = getattr(self, "_cloud_snapshot", None) or (
-            self._cloud_points,
-            getattr(self, "_cloud_rgb", None),
-        )
-        if not self._cloud_dirty or points is None:
-            return
-        self._cloud_dirty = False
-        if not len(points):
-            return
-        scale = max(MAP_CLOUD_SCALE, float(np.max(np.abs(points))) / 32767)
-        body = (
-            np.round(points / scale).astype("<i2").tobytes()
-            if rgb is None
-            else points.astype("<f4").tobytes() + rgb.tobytes()
-        )
-        url = (
-            f"{self.http_url}/api/adapter/cloud?robot_id={self.id}"
-            f"&scale={scale}" + ("&format=xyzrgb32" if rgb is not None else "")
-        )
-        try:
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    url,
-                    data=zlib.compress(body, 1),
-                    headers={"Content-Type": "application/octet-stream"},
-                ),
-                timeout=float(self.cfg["upload_timeout_s"]),
-            ).read()
-        except Exception as exc:
-            self.node.get_logger().warn(f"[{self.id}] 3D cloud upload failed: {exc}")
-
-    def upload_keyframe(self) -> None:
-        """Best-effort keyframe POST. Drops rather than blocking telemetry."""
-        if not self._keyframes.upload_one() and self._keyframes.last_error:
-            self.node.get_logger().warn(
-                f"[{self.id}] keyframe upload failed: {self._keyframes.last_error}"
-            )
-
-    def pull_nav_map(self) -> None:
-        """Publish the merged occupancy in this robot's map frame for Nav2."""
-        client = getattr(self, "_nav_map", None)
-        pub = getattr(self, "pub_global_map", None)
-        if client is None or pub is None:
-            return
-        downloaded = client.poll()
-        if downloaded is None:
-            if client.last_error:
-                self.node.get_logger().warn(
-                    f"[{self.id}] nav map download failed: {client.last_error}"
-                )
-            return
-        grid = OccupancyGrid()
-        pose = self.map_pose()
-        apply_to_occupancy_grid(
-            grid,
-            downloaded,
-            self.map_frame,
-            pose_xy=(pose["x"], pose["y"]),
-            clear_radius_m=float(self.cfg.get("footprint_radius", 0.35)) + 0.15,
-        )
-        grid.header.stamp = self.node.get_clock().now().to_msg()
-        pub.publish(grid)
 
 
 async def run_robot(bridge: HardwareBridge, ws_url: str) -> None:

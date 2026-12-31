@@ -1,0 +1,42 @@
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -1,3 +1,4 @@
+ #!/usr/bin/env python3
++from cslam.closure_rejections import RejectionCounters
+ import numpy as np
+ from cslam.epoch_fence import EpochFence
+@@ -145,6 +146,7 @@
+         self.node = node
+         self.params = params
+         self.epochs = EpochFence.for_node(node, "lidar")
++        self.rejection_counters = RejectionCounters(node, self.epochs)
+ 
+         qos_profile = QoSProfile(
+             reliability=ReliabilityPolicy.BEST_EFFORT,
+@@ -256,6 +258,8 @@
+                 continue
+             pc = self.local_descriptors_map[frame_id]
+             transform, success = icp_utils.compute_transform(pc, icp_utils.ros_to_open3d(msg.data), self.params["frontend.voxel_size"], self.params["frontend.registration_min_inliers"], self.params["frontend.registration_min_overlap"])
++            if not success:
++                self.rejection_counters.record("registration")
+             out_msg = self.epochs.stamp(InterRobotLoopClosure(), msg.robot_map_epochs)
+             out_msg.robot0_id = self.params["robot_id"]
+             out_msg.robot0_keyframe_id = frame_id
+@@ -278,6 +282,8 @@
+         pc0 = self.local_descriptors_map[msg.keyframe0_id]
+         pc1 = self.local_descriptors_map[msg.keyframe1_id]
+         transform, success = icp_utils.compute_transform(pc0, pc1, self.params["frontend.voxel_size"], self.params["frontend.registration_min_inliers"], self.params["frontend.registration_min_overlap"])
++        if not success:
++            self.rejection_counters.record("registration")
+         odom0 = self.local_odom_map.get(msg.keyframe0_id)
+         odom1 = self.local_odom_map.get(msg.keyframe1_id)
+         path0 = self.local_odom_path_length.get(msg.keyframe0_id, 0.0)
+@@ -292,6 +298,8 @@
+                             self.params["frontend.registration_odom_rotation_floor_rad"],
+                             self.params["frontend.registration_odom_rotation_sigma_per_m"],
+                             self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics)):
++            for gate in diagnostics.get("failed", ["missing_odometry"]):
++                self.rejection_counters.record(gate)
+             self.node.get_logger().info(
+                 "Rejecting intra-robot loop closure %s -> %s: %s" % (
+                     msg.keyframe0_id, msg.keyframe1_id,

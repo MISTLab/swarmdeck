@@ -18,22 +18,36 @@
 
 FROM ros:jazzy-ros-base
 
+# Keep peer message dependencies on the same signed Jazzy snapshot as sim/MGG.
+COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
+RUN bash /tmp/use-ros-snapshot.sh
+
+ARG BUILD_JOBS=4
+ARG TEASER_REF=52a9c52ee7d4c838c5e8a75458c33178be5bfb70
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Swarm-SLAM's C++ front end links librtabmap and rtabmap_conversions
+# (cslam/package.xml); the rest are its other declared ROS dependencies. No
+# RTAB-Map SLAM or odometry node runs in this image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake git \
       python3-pip python3-vcstool python3-numpy python3-scipy \
       python3-colcon-common-extensions \
       libeigen3-dev libboost-all-dev libtbb-dev pybind11-dev \
       libpcl-dev \
-      ros-jazzy-gtsam \
+      ros-jazzy-gtsam ros-jazzy-nav2-msgs \
       ros-jazzy-rmw-zenoh-cpp \
       ros-jazzy-pcl-conversions \
       ros-jazzy-perception-pcl \
       ros-jazzy-tf2-ros \
-      ros-jazzy-rtabmap-odom ros-jazzy-rtabmap-slam ros-jazzy-rtabmap-util \
+      ros-jazzy-rtabmap ros-jazzy-rtabmap-msgs ros-jazzy-rtabmap-conversions \
+      ros-jazzy-cv-bridge ros-jazzy-image-transport ros-jazzy-image-geometry \
+      ros-jazzy-laser-geometry ros-jazzy-message-filters ros-jazzy-pluginlib \
+      ros-jazzy-pcl-ros ros-jazzy-diagnostic-msgs ros-jazzy-stereo-msgs \
+      ros-jazzy-tf2-eigen \
     && rm -rf /var/lib/apt/lists/*
 
 # TEASER++ with Python bindings — the lidar registration back end. Built before
@@ -61,13 +75,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the first time two robots have something to verify. Both the import and the
 # solver symbol are asserted here so that cannot ship.
 WORKDIR /opt
-RUN git clone --depth 1 https://github.com/MIT-SPARK/TEASER-plusplus.git \
+RUN git clone https://github.com/MIT-SPARK/TEASER-plusplus.git \
+    && git -C TEASER-plusplus checkout "${TEASER_REF}" \
     && cmake -S TEASER-plusplus -B TEASER-plusplus/build \
          -DCMAKE_BUILD_TYPE=Release \
          -DBUILD_TEASER_FPFH=ON \
-         -DBUILD_TESTS=OFF \
+         -DBUILD_TESTING=OFF \
          -DBUILD_PYTHON_BINDINGS=ON \
-    && cmake --build TEASER-plusplus/build -j"$(nproc)" \
+    && cmake --build TEASER-plusplus/build -j"${BUILD_JOBS}" \
     && cmake --install TEASER-plusplus/build \
     && ldconfig \
     && SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
@@ -77,8 +92,11 @@ RUN git clone --depth 1 https://github.com/MIT-SPARK/TEASER-plusplus.git \
     && python3 -c "import teaserpp_python; assert hasattr(teaserpp_python, 'RobustRegistrationSolver'); print('teaserpp_python OK')"
 
 WORKDIR /cslam_ws
-RUN git clone --depth 1 https://github.com/MISTLab/Swarm-SLAM.git src/Swarm-SLAM \
-    && vcs import src < src/Swarm-SLAM/cslam.repos
+# Pin every repository; the upstream umbrella file follows moving branches.
+COPY deploy/cslam/upstream.repos /tmp/cslam.repos
+RUN mkdir -p src && vcs import src < /tmp/cslam.repos
+RUN git clone https://github.com/MISTLab/Swarm-SLAM.git /opt/Swarm-SLAM \
+    && git -C /opt/Swarm-SLAM checkout af17c4b71432f750571ea699a0beccfbe9004872
 
 # Install the repo's OWN requirements.txt rather than a guessed subset. Getting
 # this wrong does not fail the build: colcon compiles cslam regardless, and the
@@ -97,20 +115,117 @@ RUN git clone --depth 1 https://github.com/MISTLab/Swarm-SLAM.git src/Swarm-SLAM
 # aborts. Installing a pip-managed copy alongside satisfies the resolver without
 # pip having to remove a distro package.
 RUN pip3 install --break-system-packages --no-cache-dir --ignore-installed psutil \
-    && sed -e '/^torch/d' -e '/^torchvision/d' src/Swarm-SLAM/requirements.txt > /tmp/req.txt \
-    && pip3 install --break-system-packages --no-cache-dir -r /tmp/req.txt
+    && sed -e '/^torch/d' -e '/^torchvision/d' /opt/Swarm-SLAM/requirements.txt > /tmp/req.txt \
+    && printf 'numpy==1.26.4\nscipy==1.11.4\n' > /tmp/constraints.txt \
+    && pip3 install --break-system-packages --no-cache-dir -c /tmp/constraints.txt -r /tmp/req.txt
 
-# Not `|| true`: the whole point of the spike is a definite answer.
+COPY deploy/patches/cslam-solution-version.patch /tmp/cslam-solution-version.patch
+COPY deploy/patches/cslam-keyframe-readiness.patch /tmp/cslam-keyframe-readiness.patch
+COPY deploy/patches/cslam-registration-budget.patch /tmp/cslam-registration-budget.patch
+# The overlap gate depends on both of the patches above: it reads the refinement
+# that registration-budget bounded, and it adds a parameter the handler patched
+# by keyframe-readiness declares. Apply it last.
+COPY deploy/patches/cslam-registration-overlap.patch /tmp/cslam-registration-overlap.patch
+# A stationary robot otherwise never re-observes a scene that changed in front
+# of it. Touches only the lidar handler, after the overlap patch that edits it.
+COPY deploy/patches/cslam-scene-change-keyframe.patch /tmp/cslam-scene-change-keyframe.patch
+# Swarm-SLAM's selector does not treat a zero budget as off; this guard does.
+COPY deploy/patches/cslam-inter-robot-switch.patch /tmp/cslam-inter-robot-switch.patch
+# The budget rations candidates per period, not closures per pair: a linked
+# pair kept being re-registered (707 closures per peer in 20 minutes). The cap
+# hunks sit right after the switch's early return, so it applies after it.
+COPY deploy/patches/cslam-inter-robot-pair-cap.patch /tmp/cslam-inter-robot-pair-cap.patch
+# Inter-robot closures carry a fraction of a degree of pitch and roll error
+# and the optimizer rotates a whole robot's chain to absorb it (0.7 to 1.5
+# degrees measured on 2026-09-20), which puts the shared floor 0.5 m off at
+# 20 m. An attitude prior on every pose keeps the solution upright; the
+# sigma is backend.upright_prior_sigma_rad, off at zero.
+COPY deploy/patches/cslam-upright-prior.patch /tmp/cslam-upright-prior.patch
+# Per-robot epoch fencing extends the versioned wire contract after all prior
+# graph and loop-closure changes.
+COPY deploy/patches/cslam-map-epoch.patch /tmp/cslam-map-epoch.patch
+COPY deploy/patches/cslam-inter-robot-descriptors.patch /tmp/cslam-inter-robot-descriptors.patch
+COPY deploy/patches/cslam-closure-consistency.patch /tmp/cslam-closure-consistency.patch
+COPY deploy/patches/cslam-unchanged-graph.patch /tmp/cslam-unchanged-graph.patch
+COPY deploy/patches/cslam-scancontext-index.patch /tmp/cslam-scancontext-index.patch
+COPY deploy/patches/cslam-downsample-buffer.patch /tmp/cslam-downsample-buffer.patch
+COPY deploy/patches/cslam-scancontext-distance.patch /tmp/cslam-scancontext-distance.patch
+COPY deploy/patches/cslam-gnc-known-inliers.patch /tmp/cslam-gnc-known-inliers.patch
+# Upstream made every robot defer to any neighbour with a lower id, so a
+# robot not linked to robot 0 by an inter-robot closure was never optimized
+# and its intra-robot loop closures never corrected its drift. It now defers
+# only to a robot it is linked to; unlinked robots optimize their own graph.
+# It adds a request id to RobotIds and PoseGraph, so every peer needs this image.
+COPY deploy/patches/cslam-optimizer-election.patch /tmp/cslam-optimizer-election.patch
+COPY deploy/patches/cslam-closure-quota.patch /tmp/cslam-closure-quota.patch
+COPY deploy/cslam/closure_quota.py /cslam_ws/src/cslam/cslam/closure_quota.py
+COPY deploy/cslam/closure_rejections.py /cslam_ws/src/cslam/cslam/closure_rejections.py
+COPY deploy/patches/cslam-rejection-counters.patch /tmp/cslam-rejection-counters.patch
+COPY deploy/cslam/include/ /cslam_ws/src/cslam/include/
+COPY deploy/patches/cslam-closure-instrumentation.patch /tmp/cslam-closure-instrumentation.patch
+COPY deploy/patches/cslam-inter-robot-gate.patch /tmp/cslam-inter-robot-gate.patch
+COPY deploy/patches/cslam-backend-noise.patch /tmp/cslam-backend-noise.patch
+COPY deploy/patches/cslam-review-r1.patch /tmp/cslam-review-r1.patch
+COPY deploy/patches/cslam-tune-intra.patch /tmp/cslam-tune-intra.patch
+# Read live GNC configuration/weights in both solves; never change the solver.
+COPY deploy/patches/cslam-gnc-configuration-evidence.patch /tmp/cslam-gnc-configuration-evidence.patch
+# Simulated mesh (exploration v2): every peer publisher and subscription goes
+# through cslam/mesh_topics, which keeps the legacy topics and QoS unless
+# swarmdeck.mesh_topics is set. It touches endpoints added by earlier patches,
+# so it applies last; the audit below fails the build on any unlisted endpoint.
+COPY deploy/cslam/mesh_topics.py /cslam_ws/src/cslam/cslam/mesh_topics.py
+COPY deploy/patches/cslam-mesh-endpoints.patch /tmp/cslam-mesh-endpoints.patch
+COPY deploy/patches/cslam-performance.patch /tmp/cslam-performance.patch
+COPY deploy/cslam/mesh_endpoints.json /tmp/mesh_endpoints.json
+COPY deploy/cslam/tests/check_mesh_endpoints.py /tmp/check_mesh_endpoints.py
+RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
+    && git apply /tmp/cslam-solution-version.patch \
+    && git apply /tmp/cslam-keyframe-readiness.patch \
+    && git apply /tmp/cslam-registration-budget.patch \
+    && git apply /tmp/cslam-registration-overlap.patch \
+    && git apply /tmp/cslam-scene-change-keyframe.patch \
+    && git apply /tmp/cslam-inter-robot-switch.patch \
+    && git apply /tmp/cslam-inter-robot-pair-cap.patch \
+    && git apply /tmp/cslam-upright-prior.patch \
+    && git apply /tmp/cslam-map-epoch.patch \
+    && git apply /tmp/cslam-inter-robot-descriptors.patch \
+    && git apply /tmp/cslam-closure-consistency.patch \
+    && git apply /tmp/cslam-unchanged-graph.patch \
+    && git apply /tmp/cslam-scancontext-index.patch \
+    && git apply /tmp/cslam-downsample-buffer.patch \
+    && git apply /tmp/cslam-scancontext-distance.patch \
+    && git apply /tmp/cslam-gnc-known-inliers.patch \
+    && git apply /tmp/cslam-optimizer-election.patch \
+    && git apply /tmp/cslam-closure-quota.patch \
+    && git apply /tmp/cslam-rejection-counters.patch \
+    && git apply /tmp/cslam-closure-instrumentation.patch \
+    && git apply /tmp/cslam-inter-robot-gate.patch \
+    && git apply /tmp/cslam-backend-noise.patch \
+    && git apply /tmp/cslam-review-r1.patch \
+    && git apply /tmp/cslam-tune-intra.patch \
+    && git apply /tmp/cslam-gnc-configuration-evidence.patch \
+    && git apply /tmp/cslam-mesh-endpoints.patch \
+    && git apply /tmp/cslam-performance.patch \
+    && python3 /tmp/check_mesh_endpoints.py --source /cslam_ws/src/cslam --manifest /tmp/mesh_endpoints.json
+
+# Native compilation verifies the versioned peer message contract.
 RUN . /opt/ros/jazzy/setup.sh \
-    && colcon build --symlink-install \
+    && MAKEFLAGS="-j${BUILD_JOBS}" colcon build --symlink-install --parallel-workers 2 \
          --cmake-args -DCMAKE_BUILD_TYPE=Release \
          --packages-skip cslam_experiments
 
 # SwarmDeck's own wiring, built on top of the cslam workspace. Last layer, so
 # editing the launch/config rebuilds in seconds rather than re-running apt.
+# swarmdeck_peer is the peer runtime (bridge, launch file); symlink-install
+# links its installed files to /cslam_ws/src, where compose may bind-mount the
+# checkout.
 COPY swarmdeck_ros/src/swarmdeck_cslam /cslam_ws/src/swarmdeck_cslam
+COPY swarmdeck_ros/src/swarmdeck_peer /cslam_ws/src/swarmdeck_peer
+COPY adapters /app/adapters
+COPY autonomy /app/autonomy
+ENV PYTHONPATH=/app
 RUN . /opt/ros/jazzy/setup.sh \
     && . /cslam_ws/install/setup.sh \
-    && colcon build --symlink-install --packages-select swarmdeck_cslam
+    && colcon build --symlink-install --packages-select swarmdeck_cslam swarmdeck_peer
 
 CMD ["bash"]

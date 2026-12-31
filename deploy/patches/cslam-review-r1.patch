@@ -1,0 +1,149 @@
+diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
+index 59a4ebe..1ebf933 100755
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -447,9 +447,10 @@ class LidarHandler:
+         # descriptor or graph consumer. Wait for the configured onboard
+         # consumers before allocating identity zero; the input queue is bounded.
+         if self.nb_local_keyframes == 0:
+-            required = self.params.get("frontend.keyframe_min_subscribers", 1)
+-            if (self.keyframe_pointcloud_publisher.get_subscription_count() < required or
+-                    self.keyframe_odom_publisher.get_subscription_count() < required):
++            required_cloud = self.params.get("frontend.keyframe_pointcloud_min_subscribers", 2)
++            required_odom = self.params.get("frontend.keyframe_odom_min_subscribers", 3)
++            if (self.keyframe_pointcloud_publisher.get_subscription_count() < required_cloud or
++                    self.keyframe_odom_publisher.get_subscription_count() < required_odom):
+                 return
+         if len(self.received_data) > 0:
+             data = self.received_data.popleft()
+@@ -498,7 +499,8 @@ if __name__ == '__main__':
+             namespace='',
+             parameters=[('frontend.pointcloud_topic', 'pointcloud'),
+                         ('frontend.odom_topic', 'odom'),
+-                        ('frontend.keyframe_min_subscribers', 1),
++                        ('frontend.keyframe_pointcloud_min_subscribers', 2),
++                        ('frontend.keyframe_odom_min_subscribers', 3),
+                         ('frontend.map_manager_process_period_ms', 100),
+                         ('frontend.voxel_size', 0.5),
+                         ('frontend.registration_min_inliers', 60),
+@@ -525,8 +527,9 @@ if __name__ == '__main__':
+                         ('visualization.enable', False),
+                         ])
+     params = {}
+-    params['frontend.keyframe_min_subscribers'] = node.get_parameter(
+-        'frontend.keyframe_min_subscribers').value
++    for topic in ('pointcloud', 'odom'):
++        name = f'frontend.keyframe_{topic}_min_subscribers'
++        params[name] = node.get_parameter(name).value
+     params['frontend.pointcloud_topic'] = node.get_parameter(
+         'frontend.pointcloud_topic').value 
+     params['frontend.odom_topic'] = node.get_parameter(
+diff --git a/cslam/include/cslam/back_end/decentralized_pgo.h b/cslam/include/cslam/back_end/decentralized_pgo.h
+index 492277a..29e3bc0 100644
+--- a/cslam/include/cslam/back_end/decentralized_pgo.h
++++ b/cslam/include/cslam/back_end/decentralized_pgo.h
+@@ -30,6 +30,7 @@
+ 
+ #include <chrono>
+ #include <future>
++#include <atomic>
+ #include <gtsam/slam/dataset.h>
+ #include <limits>
+ #include <list>
+@@ -333,6 +334,9 @@ namespace cslam
+         std::string cached_closure_diagnostics_json_;
+         GateParameters gate_parameters_;
+         BackendNoise backend_noise_;
++        std::atomic<uint64_t> pre_solve_failures_{0};
++        std::atomic<uint64_t> missing_keyframe0_skips_{0};
++        rclcpp::Publisher<std_msgs::msg::String>::SharedPtr backend_status_publisher_;
+         std::shared_ptr<rclcpp::Node> node_;
+ 
+         unsigned int max_nb_robots_, robot_id_, optimization_count_;
+diff --git a/cslam/src/back_end/decentralized_pgo.cpp b/cslam/src/back_end/decentralized_pgo.cpp
+index a32ad53..a587e27 100644
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -40,6 +40,16 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+ 
+   const bool simulation_model = node_->declare_parameter<bool>("backend.use_simulation_model", false);
+   const auto simulation_gate = GateParameters::simulation();
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.max_translation_error_m", gate_parameters_.translation_cap);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.max_translation_error_m", simulation_gate.translation_cap);
++    gate_parameters_.translation_cap = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.pcm_min_separation_m", gate_parameters_.pcm_min_separation_m);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.pcm_min_separation_m", simulation_gate.pcm_min_separation_m);
++    gate_parameters_.pcm_min_separation_m = simulation_model ? simulation : hardware;
++  }
+   const auto simulation_noise = BackendNoise::simulation();
+   {
+     const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_translation_floor_m", backend_noise_.odometry_translation_floor_m);
+@@ -267,6 +277,8 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+         std::bind(&DecentralizedPGO::broadcast_tf_callback, this));
+   }
+ 
++  backend_status_publisher_ = node_->create_publisher<std_msgs::msg::String>(
++      "cslam/backend_status", rclcpp::QoS(1).transient_local());
+   heartbeat_publisher_ =
+       node_->create_publisher<cslam_common_interfaces::msg::RobotHeartbeat>("cslam/heartbeat", 10);
+   heartbeat_timer_ = node_->create_wall_timer(
+@@ -1025,6 +1037,16 @@ void DecentralizedPGO::heartbeat_timer_callback()
+   msg.robot_id = robot_id_;
+   msg.origin_robot_id = origin_robot_id_;
+   heartbeat_publisher_->publish(msg);
++  // The async solver updates atomic counters; publish epoch-fenced state only
++  // on the node thread, including when failed solves produce no result.
++  std::ostringstream status;
++  status << "{\"mission_id\":" << std::quoted(msg.mission_id)
++         << ",\"robot_id\":" << robot_id_ << ",\"map_epoch\":" << msg.map_epoch
++         << ",\"counters\":{\"pre_solve_failures\":" << pre_solve_failures_.load()
++         << ",\"missing_keyframe0_skips\":" << missing_keyframe0_skips_.load() << "}}";
++  std_msgs::msg::String report;
++  report.data = status.str();
++  backend_status_publisher_->publish(report);
+ }
+ 
+ void DecentralizedPGO::visualization_callback()
+@@ -1136,12 +1158,15 @@ DecentralizedPGO::optimize(const gtsam::NonlinearFactorGraph::shared_ptr &input_
+ {
+   gtsam::Values result;
+   auto graph = input_graph;
++  bool pre_solve_complete = false;
++  optimization_succeeded_ = false;
+   auto joint_initial = initial;
+   if (enable_logs_){
+     logger_->start_timer();
+   }
+   try{
+     auto gated = gate_inter_robot_closures(*input_graph, gate_parameters_);
++    pre_solve_complete = true;
+     graph = boost::make_shared<gtsam::NonlinearFactorGraph>(gated.graph);
+     joint_initial = boost::make_shared<gtsam::Values>(gated.reference);
+     RCLCPP_INFO(node_->get_logger(), "Inter-robot gate pre-solve %.3f ms decisions=%s",
+@@ -1183,7 +1208,12 @@ DecentralizedPGO::optimize(const gtsam::NonlinearFactorGraph::shared_ptr &input_
+   }
+   catch (const std::exception &e)
+   {
+-    RCLCPP_ERROR(node_->get_logger(), "Optimization failed: %s", e.what());
++    if (!pre_solve_complete) {
++      ++pre_solve_failures_;
++      RCLCPP_WARN(node_->get_logger(), "Skipping solve after trusted pre-solve failure: %s", e.what());
++    } else {
++      RCLCPP_ERROR(node_->get_logger(), "Optimization failed: %s", e.what());
++    }
+     result = *initial;
+   }
+   if (enable_logs_){
+@@ -1222,5 +1252,9 @@ void DecentralizedPGO::start_optimization()
+ 
+   if (!current_pose_estimates_->exists(first_symbol))
+   {
++    ++missing_keyframe0_skips_;
++    RCLCPP_WARN(node_->get_logger(), "Skipping pose graph solve: missing keyframe 0 for robot %u", robot_id_);
++    // Retry on the next round, not every optimization-loop tick.
++    optimizer_state_ = OptimizerState::IDLE;
+     return;
+   }

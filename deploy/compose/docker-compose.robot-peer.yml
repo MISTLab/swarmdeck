@@ -1,0 +1,112 @@
+# Optional ROS 2 onboard mapping participant. Start only after the robot's
+# capture-time TF/odometry inputs and this image are validated on its platform.
+# All peers need the same ordered names, mission UUID, and peer ROS domain.
+# ROS_DOMAIN_ID remains the robot-local sensor/planning domain; optionally set
+# SWARMDECK_PEER_DOMAIN_ID to the common cross-robot mapping domain.
+services:
+  peer_mapping:
+    profiles: [peer_mapping]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.cslam
+    image: swarmdeck-cslam:planning
+    network_mode: host
+    environment:
+      PYTHONPATH: /cslam_ws/src/swarmdeck_peer:/app
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_jazzy_humble_interop.xml
+      ROS_DOMAIN_ID: "${SWARMDECK_PEER_DOMAIN_ID:-${ROS_DOMAIN_ID:?Set the robot-local ROS domain}}"
+      SWARMDECK_INTER_ROBOT_CLOSURES: "${SWARMDECK_INTER_ROBOT_CLOSURES:-false}"
+      SWARMDECK_SENSOR_DOMAIN_ID: "${ROS_DOMAIN_ID:?Set the robot-local ROS domain}"
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:?Set the ordered JSON fleet robot names}"
+      SWARMDECK_PEER_INDEX: "${SWARMDECK_PEER_INDEX:?Set this robot's zero-based index}"
+      SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
+      SWARMDECK_SENSOR_NAMESPACE: "${SWARMDECK_SENSOR_NAMESPACE:-}"
+      SWARMDECK_CLOUD_TOPIC: "${SWARMDECK_CLOUD_TOPIC:?Set the sensor-frame cloud topic}"
+      SWARMDECK_BASE_FRAME: "${SWARMDECK_BASE_FRAME:?Set the physical base frame}"
+      SWARMDECK_ODOM_FRAME: "${SWARMDECK_ODOM_FRAME:?Set the continuous odometry frame}"
+      SWARMDECK_TF_TOPIC: "${SWARMDECK_TF_TOPIC:-/tf}"
+      SWARMDECK_TF_STATIC_TOPIC: "${SWARMDECK_TF_STATIC_TOPIC:-/tf_static}"
+      SWARMDECK_COLOR_TOPIC: "${SWARMDECK_COLOR_TOPIC:-}"
+      SWARMDECK_DEPTH_TOPIC: "${SWARMDECK_DEPTH_TOPIC:-}"
+      SWARMDECK_DEPTH_ENABLED: "${SWARMDECK_DEPTH_ENABLED:-false}"
+      SWARMDECK_DEPTH_PLATFORM: "${SWARMDECK_DEPTH_PLATFORM:-unknown}"
+      SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"
+      SWARMDECK_DEPTH_STRIDE: "${SWARMDECK_DEPTH_STRIDE:-8}"
+      SWARMDECK_DEPTH_MIN_M: "${SWARMDECK_DEPTH_MIN_M:-0.15}"
+      SWARMDECK_DEPTH_RANGE_M: "${SWARMDECK_DEPTH_RANGE_M:-3.5}"
+      SWARMDECK_DEPTH_HZ: "${SWARMDECK_DEPTH_HZ:-2.0}"
+      SWARMDECK_DEPTH_MAX_POSE_AGE_S: "${SWARMDECK_DEPTH_MAX_POSE_AGE_S:-0.1}"
+      SWARMDECK_COLOR_INFO_TOPIC: "${SWARMDECK_COLOR_INFO_TOPIC:-}"
+      SWARMDECK_COLOR_FRAME: "${SWARMDECK_COLOR_FRAME:-}"
+      SWARMDECK_COLOR_FRAME_CONVENTION: "${SWARMDECK_COLOR_FRAME_CONVENTION:-optical}"
+      SWARMDECK_USE_SIM_TIME: "false"
+      SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+      SWARMDECK_PLANNING_PRODUCT_ROOT: "${SWARMDECK_PLANNING_PRODUCT_ROOT:-}"
+      SWARMDECK_SERVER_URL: "${SWARMDECK_SERVER_URL:-}"
+      SWARMDECK_MISSION_GC_KEEP_RECENT: "${SWARMDECK_MISSION_GC_KEEP_RECENT:-3}"
+      SWARMDECK_MISSION_GC_DRY_RUN: "${SWARMDECK_MISSION_GC_DRY_RUN:-false}"
+      SWARMDECK_SIM_RESET_DIR: "${SWARMDECK_SIM_RESET_DIR:-/maps/reset}"
+      SWARMDECK_SELF_MASK_BOX: "${SWARMDECK_SELF_MASK_BOX:-}"
+      SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
+      SWARMDECK_CAPTURE_PROVENANCE_TOPIC: "${SWARMDECK_CAPTURE_PROVENANCE_TOPIC:-}"
+    volumes:
+      - ../../autonomy:/app/autonomy:ro
+      - ../../deploy/dds:/app/deploy/dds:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer:/cslam_ws/src/swarmdeck_peer:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py:/cslam_ws/install/swarmdeck_peer/lib/swarmdeck_peer/cslam_bridge.py:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/colorize.py:/cslam_ws/install/swarmdeck_peer/lib/python3.12/site-packages/swarmdeck_peer/colorize.py:ro
+      - onboard_peer_maps:/maps
+    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && source /cslam_ws/install/setup.bash && exec ros2 launch swarmdeck_peer peer.launch.py"]
+    restart: "no"
+
+  # Server-independent MOLA serialization of the peer's coherent snapshots.
+  # This process does not join ROS or publish TF.
+  peer_mola_mapping:
+    profiles: [peer_mapping]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.mapping
+    image: swarmdeck-mapping:mola-native
+    environment:
+      SWARMDECK_MAPS_ROOT: /maps
+      # The sidecar is mission pinned. Its volume is robot-local, while the
+      # worker still uses the same snapshot discovery contract as the fleet
+      # overlay.
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_MOLA_IMPORTER: /mapping_ws/install/swarmdeck_mapping/bin/swarmdeck-mola-import
+      SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+      SWARMDECK_MOLA_TIMEOUT_S: "${SWARMDECK_MOLA_TIMEOUT_S:-30}"
+      SWARMDECK_MOLA_POLL_S: "${SWARMDECK_MOLA_POLL_S:-0.2}"
+      SWARMDECK_MOLA_RETRY_S: "${SWARMDECK_MOLA_RETRY_S:-5}"
+      # Archival <peer>/mola builds per robot at most this often (0: every change).
+      SWARMDECK_MOLA_ARCHIVE_INTERVAL_S: "${SWARMDECK_MOLA_ARCHIVE_INTERVAL_S:-45}"
+      SWARMDECK_MOLA_MAX_OUTPUT_BYTES: "${SWARMDECK_MOLA_MAX_OUTPUT_BYTES:-268435456}"
+      SWARMDECK_MOLA_KEEP_GENERATIONS: "${SWARMDECK_MOLA_KEEP_GENERATIONS:-2}"
+      # A hardware peer builds only its own product, so one build at a time
+      # (and one native runtime) is enough on the robot.
+      SWARMDECK_MOLA_PARALLEL_PEERS: "${SWARMDECK_MOLA_PARALLEL_PEERS:-1}"
+    volumes:
+      - onboard_peer_maps:/maps
+    command:
+      - swarmdeck-mola-worker
+      - --maps-root
+      - /maps
+      - --timeout
+      - "${SWARMDECK_MOLA_TIMEOUT_S:-30}"
+      - --poll
+      - "${SWARMDECK_MOLA_POLL_S:-0.2}"
+      - --retry
+      - "${SWARMDECK_MOLA_RETRY_S:-5}"
+      - --max-output-bytes
+      - "${SWARMDECK_MOLA_MAX_OUTPUT_BYTES:-268435456}"
+      - --keep-generations
+      - "${SWARMDECK_MOLA_KEEP_GENERATIONS:-2}"
+      - --parallel-peers
+      - "${SWARMDECK_MOLA_PARALLEL_PEERS:-1}"
+    restart: "no"
+
+
+volumes:
+  onboard_peer_maps:

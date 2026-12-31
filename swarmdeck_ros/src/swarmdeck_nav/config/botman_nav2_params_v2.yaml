@@ -1,0 +1,156 @@
+# Bunker hardware (Botman and Aslan) trajectory tracking under
+# exploration (docs/operations/exploration-v2-ground.md).
+# MGG's local planner owns the route and the ground admission and splices its
+# path into FollowPath continuously; this stack only tracks it and keeps live
+# collision data. Controller and smoother only: no planner, behavior tree or
+# recovery server.
+# SuperOdometry's continuous navigation frame is `map`. Nav2 Humble.
+controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    odom_topic: /laser_odometry
+    min_x_velocity_threshold: 0.001
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: [progress_checker]
+    goal_checker_plugins: [goal_checker]
+    controller_plugins: [FollowPath, FollowReversePath]
+    progress_checker:
+      plugin: nav2_controller::SimpleProgressChecker
+      required_movement_radius: 0.10
+      movement_time_allowance: 15.0
+    goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 3.2
+      stateful: true
+    # Regulated Pure Pursuit: deterministic turn-on-the-spot for forward paths
+    # and dedicated reverse controller for MGG reverse departures.
+    FollowPath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.90
+      min_lookahead_dist: 0.45
+      max_lookahead_dist: 1.80
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: false
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 0.90
+      # Allow gentle curves up to ~37 deg to flow smoothly without stopping
+      # forward motion, while genuine sharp turns pivot cleanly on the spot.
+      rotate_to_heading_min_angle: 0.65
+      # RPP clamps rotateToHeading against odom.twist.angular.z + max_angular_accel * dt.
+      # From rest on /laser_odometry (twist ~ 0), 3.2 rad/s^2 capped commands at 0.16 rad/s,
+      # below Bunker Mini track breakaway stiction. Let velocity_smoother (OPEN_LOOP) own
+      # angular acceleration smoothing instead.
+      max_angular_accel: 20.0
+      transform_tolerance: 0.5
+      min_approach_linear_velocity: 0.12
+      approach_velocity_scaling_dist: 0.6
+      # MGG certifies and continuously re-certifies paths against live scans;
+      # RPP polygon collision detection double-inflates inscribed cells and
+      # vetoes unknown terrain cells.
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 1.67
+      regulated_linear_scaling_min_speed: 0.25
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 0.55
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
+      max_robot_pose_search_dist: 10.0
+    FollowReversePath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.90
+      min_lookahead_dist: 0.45
+      max_lookahead_dist: 1.80
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: true
+      use_rotate_to_heading: false
+      max_angular_accel: 20.0
+      transform_tolerance: 0.5
+      min_approach_linear_velocity: 0.12
+      approach_velocity_scaling_dist: 0.6
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 1.67
+      regulated_linear_scaling_min_speed: 0.25
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 0.55
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
+      max_robot_pose_search_dist: 10.0
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: map
+      robot_base_frame: os_lidar
+      rolling_window: true
+      width: 10
+      height: 10
+      resolution: 0.05
+      robot_radius: 0.77
+      footprint: "[]"
+      transform_tolerance: 0.5
+      always_send_full_costmap: true
+      # MGG's traversability grid: admitted 0, refused 100, unknown -1, which
+      # the static layer reads as 255.
+      track_unknown_space: true
+      trinary_costmap: true
+      lethal_cost_threshold: 100
+      unknown_cost_value: 255
+      plugins: [terrain_layer, obstacle_layer, inflation_layer]
+      # First, so it writes the master grid; the robot standing on refused
+      # terrain does not clear it.
+      terrain_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: /<robot_namespace>/mgg/local_planner/traversability
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        footprint_clearing_enabled: false
+        transform_tolerance: 0.5
+      # Live obstacles combine by max, so clearing raytraces never lower the
+      # terrain layer's refusals.
+      obstacle_layer:
+        plugin: nav2_costmap_2d::ObstacleLayer
+        enabled: true
+        combination_method: 1
+        observation_sources: scan
+        scan:
+          topic: <obstacle_scan_topic>
+          sensor_frame: <obstacle_sensor_frame>
+          data_type: LaserScan
+          clearing: true
+          marking: true
+          obstacle_min_range: 0.0
+          obstacle_max_range: 9.5
+          raytrace_min_range: 0.0
+          raytrace_max_range: 10.0
+          inf_is_valid: true
+          # footprint_cloud_to_scan already filters 0.15..1.80 m relative to
+          # the chassis plane; keep wide map-frame Z bounds for 3D outdoor
+          # elevation changes with planar:=false TF.
+          min_obstacle_height: -50.0
+          max_obstacle_height: 50.0
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.55
+velocity_smoother:
+  ros__parameters:
+    smoothing_frequency: 20.0
+    feedback: OPEN_LOOP
+    scale_velocities: true
+    velocity_timeout: 0.5
+    max_velocity: [1.5, 0.0, 1.0]
+    min_velocity: [-1.5, 0.0, -1.0]
+    max_accel: [0.65, 0.0, 2.5]
+    max_decel: [-0.90, 0.0, -2.5]
+    deadband_velocity: [0.0, 0.0, 0.0]
+    odom_topic: /laser_odometry
+    odom_duration: 0.1

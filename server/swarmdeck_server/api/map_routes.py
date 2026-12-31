@@ -1,72 +1,204 @@
-"""HTTP handlers for merged, local, and adapter-uploaded map products.
+"""Map endpoints for deployment-frame raster products.
 
-The FastAPI application keeps compatibility wrappers for these handlers in
-``api.app``.  Keeping map transport here prevents the websocket/control module
-from becoming the owner of binary upload validation and map rendering policy.
+Replica keyframes are the only source of optimized maps.  This module contains
+no occupancy-map merge, SLAM ingress, or server-side planning code.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-from dataclasses import dataclass
-import math
+import hashlib
+import json
+import os
+import secrets
 import threading
 import time
-import zlib
+from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
-from fastapi import Request, Response
+from fastapi import Response
 from fastapi.responses import JSONResponse
 
 from ..events.logger import events
 from ..fleet.registry import registry
 from ..mapsvc.service import GridMeta, map_service
 
-MAX_UPLOAD_BYTES = 64 * 1024 * 1024
-# 1 cm, which is finer than the 5 cm occupancy grid and keeps a cloud inside
-# int16 out to +/-327 m. This is part of the adapter HTTP wire format.
-CLOUD_SCALE = 0.01
-
-# Optimized grids the SLAM back-end renders per robot and per component.
-#
-# Held here rather than in map_service because they are a VIEW, never an input
-# to navigation or merging: the merged map keeps its rule that two components
-# are never overlaid, and these exist so an operator can look at a robot that
-# rule makes invisible -- one that has merged with nobody. Storing them
-# alongside the authoritative merged grid would invite exactly the confusion
-# the rule prevents.
-#
-# Bounded by fleet size (one entry per robot plus one per component). Each scope
-# is overwritten in place on every publish, and scopes the back-end has stopped
-# publishing are dropped by _prune_optimized_maps -- without that, a retired
-# component id would be served from here forever, because a scope only ever
-# arrives and nothing else could tell a live one from a dead one.
-_optimized: dict[str, tuple[GridMeta, np.ndarray, tuple[str, ...]]] = {}
+DEPLOYMENT_SCOPE_PREFIX = "deployment:"
+_optimized: dict[
+    str,
+    tuple[GridMeta, np.ndarray, tuple[str, ...], dict[str, dict[str, float]] | None],
+] = {}
 _optimized_lock = threading.Lock()
+_server_scopes: set[str] = set()
+_optimized_seq: dict[str, int] = {}
+# ``seq`` restarts at 1 after a retire, prune, reset or server restart, so it
+# cannot name a published raster on its own. Each publication also takes the
+# next value of a process-wide counter, and the ETag and PNG cache key use it
+# with a per-process nonce: no two publications ever share either.
+_OPTIMIZED_PROCESS_NONCE = secrets.token_hex(8)
+_optimized_publication_counter = 0
+_optimized_publication: dict[str, int] = {}
+_raster_generation = 0
+_raster_corrections: dict[str, dict[str, Any]] = {}
+_robot_epoch_locks: dict[str, asyncio.Lock] = {}
+_OPTIMIZED_PNG_CACHE_MAX_ENTRIES = 16
+_OPTIMIZED_PNG_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_optimized_png_cache: OrderedDict[tuple[str, int], tuple[str, bytes]] = OrderedDict()
+_optimized_png_cache_bytes = 0
+# scope -> (publication, ETag, PNG) encoded by the publisher, off the loop.
+_published_png: dict[str, tuple[int, str, bytes]] = {}
+_MAP_EPOCH_CACHE_MAX_ENTRIES = 256
+_map_epoch_cache: OrderedDict[tuple[int, str, str], int | None] = OrderedDict()
+_map_epoch_cache_lock = threading.Lock()
 
 
-@dataclass
-class CostmapEntry:
-    robot_id: str
-    kind: str
-    meta: GridMeta
-    cells: np.ndarray
-    frame_id: str
-    seq: int = 0
-    updated_at: float = 0.0
-    dirty: bool = True
+def robot_epoch_lock(robot_id: str) -> asyncio.Lock:
+    return _robot_epoch_locks.setdefault(robot_id, asyncio.Lock())
 
 
-# Costmaps are navigation products, not map inputs. They stay in this separate
-# store so a local rolling window can never affect collaborative map merging.
-_costmaps: dict[tuple[str, str], CostmapEntry] = {}
-_costmap_lock = threading.Lock()
+def raster_generation() -> int:
+    with _optimized_lock:
+        return _raster_generation
+
+
+def _map_epoch_cache_key(robot_id: str, session_id: str) -> tuple[int, str, str]:
+    from .autonomy_routes import store
+
+    return (id(store()), robot_id, session_id)
+
+
+def _cached_map_epoch(key: tuple[int, str, str]) -> int | None:
+    with _map_epoch_cache_lock:
+        if key not in _map_epoch_cache:
+            raise KeyError
+        value = _map_epoch_cache[key]
+        _map_epoch_cache.move_to_end(key)
+        return value
+
+
+def _remember_map_epoch_key(key: tuple[int, str, str], epoch: int | None) -> None:
+    with _map_epoch_cache_lock:
+        _map_epoch_cache[key] = epoch
+        _map_epoch_cache.move_to_end(key)
+        while len(_map_epoch_cache) > _MAP_EPOCH_CACHE_MAX_ENTRIES:
+            _map_epoch_cache.popitem(last=False)
+
+
+def cached_map_epoch(robot_id: str, session_id: str) -> int | None:
+    from .autonomy_routes import store
+
+    key = _map_epoch_cache_key(robot_id, session_id)
+    try:
+        return _cached_map_epoch(key)
+    except KeyError:
+        pass
+    value = store().map_epoch(robot_id, session_id)
+    _remember_map_epoch_key(key, value)
+    return value
+
+
+async def cached_map_epoch_async(robot_id: str, session_id: str) -> int | None:
+    from .autonomy_routes import store
+
+    replica_store = store()
+    key = (id(replica_store), robot_id, session_id)
+    try:
+        return _cached_map_epoch(key)
+    except KeyError:
+        pass
+    value = await asyncio.to_thread(replica_store.map_epoch, robot_id, session_id)
+    _remember_map_epoch_key(key, value)
+    return value
+
+
+def remember_map_epoch(robot_id: str, session_id: str, epoch: int | None) -> None:
+    _remember_map_epoch_key(_map_epoch_cache_key(robot_id, session_id), epoch)
+
+
+def clear_map_epoch_cache() -> None:
+    with _map_epoch_cache_lock:
+        _map_epoch_cache.clear()
+
+
+def is_deployment_scope(scope: str) -> bool:
+    return scope.startswith(DEPLOYMENT_SCOPE_PREFIX)
+
+
+def is_server_scope(scope: str) -> bool:
+    return is_deployment_scope(scope) or scope in _server_scopes
+
+
+def publish_optimized_map(
+    scope: str,
+    meta: GridMeta,
+    cells: np.ndarray,
+    robots: tuple[str, ...],
+    transforms: dict[str, dict[str, float]] | None,
+    *,
+    expected_generation: int | None = None,
+    png: bytes | None = None,
+) -> bool:
+    """Publish one optimized map; with ``png``, its encoding too.
+
+    A publisher that encodes the PNG itself (the raster refresher, in its
+    thread) passes it here, so the map and its bytes become visible together
+    and no request ever encodes this publication.
+    """
+    global _optimized_publication_counter
+    cells = np.asarray(cells, dtype=np.int8)
+    if cells.shape != (meta.height, meta.width):
+        raise ValueError("grid cells shape does not match metadata")
+    if transforms is not None and not set(transforms).issubset(robots):
+        raise ValueError("transform robot outside map scope")
+    with _optimized_lock:
+        if (
+            expected_generation is not None
+            and expected_generation != _raster_generation
+        ):
+            return False
+        _optimized[scope] = (meta, cells, tuple(robots), transforms)
+        _server_scopes.add(scope)
+        _optimized_seq[scope] = _optimized_seq.get(scope, 0) + 1
+        _optimized_publication_counter += 1
+        _optimized_publication[scope] = _optimized_publication_counter
+        if png is None:
+            _published_png.pop(scope, None)
+        else:
+            publication = _optimized_publication_counter
+            _published_png[scope] = (
+                publication,
+                _etag_for_optimized_map(scope, publication),
+                png,
+            )
+    return True
+
+
+def retire_server_scopes(keep: str | Iterable[str] | None = None) -> list[str]:
+    kept = {keep} if isinstance(keep, str) else set(keep or ())
+    with _optimized_lock:
+        dead = sorted(
+            scope
+            for scope in _optimized
+            if is_server_scope(scope) and scope not in kept
+        )
+        for scope in dead:
+            _optimized.pop(scope, None)
+            _raster_corrections.pop(scope, None)
+            _server_scopes.discard(scope)
+            _optimized_seq.pop(scope, None)
+            _optimized_publication.pop(scope, None)
+        _drop_optimized_png_cache(dead)
+    return dead
+
+
+def has_optimized_map(scope: str) -> bool:
+    with _optimized_lock:
+        return scope in _optimized
 
 
 def _map_headers(info: dict[str, Any]) -> dict[str, str]:
-    """Bind raster geometry to the image response, never a separate index poll."""
     return {
         "Cache-Control": "no-cache",
         "X-Map-Resolution": str(info["resolution"]),
@@ -75,729 +207,244 @@ def _map_headers(info: dict[str, Any]) -> dict[str, str]:
         "X-Map-Origin-X": str(info["origin"]["x"]),
         "X-Map-Origin-Y": str(info["origin"]["y"]),
         **({"X-Map-Seq": str(info["seq"])} if "seq" in info else {}),
+        **(
+            {"X-Map-Transforms": json.dumps(info["transforms"], separators=(",", ":"))}
+            if "transforms" in info
+            else {}
+        ),
     }
-
-
-async def get_map() -> Response:
-    from ..mapsvc.output import grid_png
-
-    snapshot = map_service.map_snapshot()
-    content = await asyncio.to_thread(grid_png, snapshot.meta, snapshot.merged)
-    return Response(
-        content=content,
-        media_type="image/png",
-        headers=_map_headers(snapshot.meta.as_dict(snapshot.seq)),
-    )
 
 
 async def get_map_status() -> dict[str, Any]:
-    """Merge mode, per-robot transforms, and registration quality (FR-M6)."""
     return map_service.status()
 
 
-async def get_map_info() -> dict[str, Any]:
-    return {"type": "map_info", "info": map_service.map_info()}
+def robot_command_error(robot_id: str) -> str | None:
+    from autonomy.live_mapping import LIVE_MAPPING_MAX_AGE_S
+    from .autonomy_routes import store
+    from .simulation_reset import reset_root, robot_reset_status
 
-
-def _robots_blocking_map_reset(robot_id: str | None = None) -> list[str]:
-    """Robots whose current command state makes a map reset unsafe."""
-    robots = (
-        [registry.robots[robot_id]]
-        if robot_id in registry.robots
-        else list(registry.robots.values()) if robot_id is None else []
-    )
-    return sorted(
-        robot.robot_id
-        for robot in robots
-        if robot.nav_status == "active" or robot.goal is not None
-    )
-
-
-async def _publish_map_reset(scope: str, robot_id: str | None = None) -> Response:
-    """Reset backend map products and publish the matching patch."""
-    from .app import broadcast
-
-    blocked = _robots_blocking_map_reset(robot_id)
-    if blocked:
-        return JSONResponse(
-            {
-                "error": "map reset refused while navigation is active",
-                "robots": blocked,
-            },
-            status_code=409,
-        )
-
-    graph_delete: dict[str, Any] | None = None
-    # Graph mode owns the keyframes that produced the fused grid, so ask it to
-    # remove the selected robot before clearing the server-side projections.
-    # The old implementation rejected this request because the server cannot
-    # subtract pixels from an already-fused grid; deleting graph inputs and
-    # re-rendering the survivors is the exact operation the UI means.
+    mission = os.environ.get("SWARMDECK_MISSION_ID")
+    if not mission:
+        # Mock/dev fleets have no mapping mission but still accept UI commands.
+        return None
+    root = reset_root()
+    if root is not None:
+        status = robot_reset_status(root, robot_id)
+        if status.get("mission_id") == mission and status.get("phase") in {
+            "accepted",
+            "stopping",
+            "starting",
+            "verifying",
+            "failed",
+        }:
+            return status.get("error") or "robot map reset is in progress"
+    floor = cached_map_epoch(robot_id, mission)
+    if floor is None:
+        return "robot mapping authority is missing or stale"
+    robot = registry.robots.get(robot_id)
+    live = robot.live_mapping if robot else None
     if (
-        robot_id is not None
-        and map_service.merge_mode == "graph"
-        and (
-            robot_id in map_service.slam_graphs
-            or robot_id in map_service.common_poses
-            or robot_id in map_service.cslam_frames
-        )
+        not live
+        or live.get("mission_id") != mission
+        or live.get("robot_map_epoch") != floor
+        or not robot.online
+        or live["authority_age_s"]
+        + max(0.0, time.monotonic() - robot.live_mapping_received_at)
+        > LIVE_MAPPING_MAX_AGE_S
     ):
-        from ..mapsvc import graph_bridge
+        return "robot mapping authority is missing or stale"
+    return None
 
-        code, graph_delete = await asyncio.to_thread(
-            graph_bridge.delete_robot, robot_id
-        )
-        if code < 200 or code >= 300:
-            return JSONResponse(
-                {
-                    "error": graph_delete.get(
-                        "error", "pose-graph keyframe deletion failed"
-                    )
-                },
-                status_code=code,
-            )
 
-    # The legacy collaborative backend supplies one already-fused grid and has
-    # no scoped graph-deletion endpoint. Its explicit fleet reset remains the
-    # only truthful operation.
-    if (
-        robot_id is not None
-        and map_service.merge_mode == "cslam"
-        and map_service.global_grid is not None
-    ):
-        return JSONResponse(
-            {
-                "error": "targeted reset unavailable for a fused collaborative map; reset all maps"
-            },
-            status_code=409,
-        )
+async def retire_robot_epoch(robot_id: str, mission_id: str, map_epoch: int) -> None:
+    from .state import CONFIG, broadcast
+    from .replica_live import invalidate_live_registrations
+    from ..bus import stamps
 
-    reset = await map_service.reset_robot_async(robot_id)
-    if robot_id is None:
-        from ..mapsvc import graph_bridge
+    global _raster_generation
+    invalidate_live_registrations()
+    from ..fleet.drone_pads import suspend_pad_marks
 
-        # The scoped grids are rendered from the pose graph, so they die with
-        # it. Without this they outlived every reset -- reset_optimized_maps
-        # existed for exactly this and was never called from anywhere.
-        reset_optimized_maps()
-        await asyncio.to_thread(graph_bridge.post_reset)
-    elif graph_delete is not None:
-        # Every scoped raster and the fused global raster describes the old
-        # graph until its queued re-solve publishes replacement products.
-        reset_optimized_maps()
-        with map_service._state_lock:
-            map_service.global_grid = None
-            map_service.global_map_seq += 1
-        map_service._remerge()
-    reset_costmaps(robot_id)
-    await broadcast({"type": "costmap_clear", "robot_id": robot_id})
+    suspend_pad_marks(CONFIG, registry.robots, robot_id)
+    robot = registry.robots.get(robot_id)
+    if robot is not None:
+        robot.command_generation += 1
+        robot.live_mapping = None
+        robot.peer_slam = None
+        robot.navigation_ready = False
+        robot.goal = None
+        robot.global_planned_path = []
+        robot.local_planned_path = []
+        robot.planned_path = []
+        robot.nav_status = "cancelled"
+        robot.mode = "idle"
+        robot.exploration_status = "stopped"
+        if robot_id not in ((CONFIG.get("map") or {}).get("start_poses") or {}):
+            robot.home_pose = None
+    with _optimized_lock:
+        _raster_generation += 1
+        dead = [
+            scope
+            for scope, (_, _, robots, _) in _optimized.items()
+            if is_server_scope(scope) or robot_id in robots
+        ]
+        for scope in dead:
+            _optimized.pop(scope, None)
+            _optimized_seq.pop(scope, None)
+            _optimized_publication.pop(scope, None)
+            _server_scopes.discard(scope)
+        _drop_optimized_png_cache(dead)
+    await registry.send(robot_id, {"type": "stop", **stamps()})
+    await map_service.reset_robot_async(robot_id)
     await broadcast({"type": "network_clear", "robot_id": robot_id})
-    patch = map_service.take_patch()
-    if patch is not None:
-        await broadcast(patch)
-    events.log("map_reset", {"scope": scope, "robot_id": robot_id, "robots": reset})
-    return JSONResponse(
+    await broadcast(
         {
-            "ok": True,
-            "scope": scope,
-            "robots": reset,
-            "keyframes": graph_delete,
-            "info": map_service.map_info(),
+            "type": "robot_map_reset",
+            "robot_id": robot_id,
+            "mission_id": mission_id,
+            "map_epoch": map_epoch,
         }
     )
 
 
-async def reset_robot_map(robot_id: str) -> Response:
-    """Clear one robot's backend map products without restarting its SLAM."""
-    return await _publish_map_reset("robot", robot_id)
+async def reset_robot_map(robot_id: str, request_id: str | None = None) -> Response:
+    from .autonomy_routes import store
+    from .simulation_reset import request_robot_reset, reset_root
+
+    root = reset_root()
+    mission = os.environ.get("SWARMDECK_MISSION_ID")
+    if not mission:
+        return JSONResponse({"error": "no active mission"}, status_code=409)
+    if root is None:
+        return JSONResponse(
+            {
+                "phase": "failed",
+                "ok": False,
+                "error": "robot map reset supervisor is unavailable",
+            },
+            status_code=503,
+        )
+    if robot_id not in registry.robots:
+        return JSONResponse({"error": "Unknown robot"}, status_code=404)
+    if request_id is None:
+        return JSONResponse({"error": "request_id is required"}, status_code=400)
+    try:
+        async with robot_epoch_lock(robot_id):
+            advanced: list[int] = []
+
+            def reserve():
+                current = cached_map_epoch(robot_id, mission)
+                peer = registry.robots[robot_id].peer_slam or {}
+                epoch = (
+                    max(
+                        current if current is not None else 0,
+                        peer.get("robot_map_epoch", 0),
+                    )
+                    + 1
+                )
+                store().reserve_map_epoch(robot_id, mission, epoch)
+                remember_map_epoch(robot_id, mission, epoch)
+                advanced.append(epoch)
+                return epoch
+
+            result = await asyncio.to_thread(
+                request_robot_reset, root, robot_id, mission, request_id, reserve
+            )
+            if advanced:
+                await retire_robot_epoch(robot_id, mission, advanced[0])
+        result["status_url"] = (
+            f"/api/map/reset/{robot_id}?request_id={result['request_id']}"
+        )
+        code = (
+            200
+            if result.get("phase") == "done"
+            else 503 if result.get("phase") == "failed" else 202
+        )
+        return JSONResponse(
+            result, status_code=code, headers={"Cache-Control": "no-store"}
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except OSError as exc:
+        return JSONResponse(
+            {"phase": "failed", "ok": False, "error": str(exc)}, status_code=503
+        )
+
+
+async def get_robot_map_reset(robot_id: str, request_id: str | None = None) -> Response:
+    from .simulation_reset import reset_root, robot_reset_status
+
+    if not os.environ.get("SWARMDECK_MISSION_ID"):
+        return JSONResponse({"error": "no active mission"}, status_code=409)
+    root = reset_root()
+    if root is None:
+        return JSONResponse(
+            {
+                "phase": "failed",
+                "ok": False,
+                "error": "robot map reset supervisor is unavailable",
+            },
+            status_code=503,
+        )
+    try:
+        return JSONResponse(
+            robot_reset_status(root, robot_id, request_id),
+            headers={"Cache-Control": "no-store"},
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 async def reset_all_maps() -> Response:
-    """Clear every backend map product, provided the fleet is stationary."""
-    return await _publish_map_reset("all")
+    from uuid import uuid4
 
+    from .simulation_reset import _fresh, _read, reset_root
 
-async def get_local_map(robot_id: str) -> Response:
-    """The robot's unregistered SLAM grid, expressed in its own map frame."""
-    from ..mapsvc.output import local_png_snapshot
-
-    snapshot = await asyncio.to_thread(local_png_snapshot, map_service, robot_id)
-    if snapshot is None:
-        return JSONResponse({"error": "local map not available"}, status_code=404)
-    content, info = snapshot
-    return Response(content=content, media_type="image/png", headers=_map_headers(info))
-
-
-async def get_local_map_info(robot_id: str) -> Response:
-    info = map_service.local_info(robot_id)
-    if info is None:
-        return JSONResponse({"error": "local map not available"}, status_code=404)
-    return JSONResponse(info)
-
-
-async def get_local_network(robot_id: str) -> Response:
-    """Full robot-local Wi-Fi heatmap for reconnects and view switches."""
-    snapshot = map_service.network_snapshot(robot_id)
-    if snapshot is None:
-        return JSONResponse({"error": "network heatmap not available"}, status_code=404)
-    return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
-
-
-def _costmap_payload(entry: CostmapEntry) -> dict[str, Any]:
-    """Make the full browser snapshot from a bottom-up ROS grid."""
-    # Canvas images are top-down while ROS OccupancyGrid data is bottom-up.
-    top_down = np.flipud(entry.cells)
-    return {
-        "type": "costmap",
-        "robot_id": entry.robot_id,
-        "kind": entry.kind,
-        "seq": entry.seq,
-        "resolution": entry.meta.resolution,
-        "origin": {
-            "x": entry.meta.origin_x,
-            "y": entry.meta.origin_y,
-        },
-        "width": entry.meta.width,
-        "height": entry.meta.height,
-        "frame_id": entry.frame_id,
-        "updated_at": entry.updated_at,
-        "data": base64.b64encode(
-            zlib.compress(np.ascontiguousarray(top_down, dtype=np.int8).tobytes(), 1)
-        ).decode("ascii"),
-    }
-
-
-def costmap_snapshots() -> list[dict[str, Any]]:
-    """Return current costmaps for a newly connected GUI websocket."""
-    with _costmap_lock:
-        return [_costmap_payload(entry) for entry in _costmaps.values()]
-
-
-def take_costmap_patches() -> list[dict[str, Any]]:
-    """Take newly uploaded full snapshots for the websocket fan-out."""
-    with _costmap_lock:
-        entries = [entry for entry in _costmaps.values() if entry.dirty]
-        for entry in entries:
-            entry.dirty = False
-        return [_costmap_payload(entry) for entry in entries]
-
-
-def reset_costmaps(robot_id: str | None = None) -> None:
-    """Forget visualization snapshots after a map/world reset."""
-    with _costmap_lock:
-        if robot_id is None:
-            _costmaps.clear()
-        else:
-            for key in list(_costmaps):
-                if key[0] == robot_id:
-                    del _costmaps[key]
-
-
-async def get_costmap(robot_id: str, kind: str) -> Response:
-    """Restore one full costmap for a browser that missed the websocket frame."""
-    if kind not in {"global", "local"}:
-        return JSONResponse({"error": "kind must be global or local"}, status_code=400)
-    with _costmap_lock:
-        entry = _costmaps.get((robot_id, kind))
-        if entry is None:
-            return JSONResponse({"error": "costmap not available"}, status_code=404)
-        payload = _costmap_payload(entry)
-    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
-
-
-def _inflate(body: bytes) -> bytes:
-    """zlib-decompress an upload, refusing anything past MAX_UPLOAD_BYTES."""
-    decompressor = zlib.decompressobj()
-    raw = decompressor.decompress(body, MAX_UPLOAD_BYTES)
-    if decompressor.unconsumed_tail:
-        raise ValueError("upload exceeds the maximum decompressed size")
-    return raw
-
-
-async def post_map(request: Request) -> Any:
-    """Adapter occupancy grid upload (zlib int8, row-major)."""
-    rid = request.query_params.get("robot_id", "")
-    if not rid:
-        return JSONResponse({"error": "robot_id required"}, status_code=400)
-    try:
-        meta = GridMeta(
-            resolution=float(request.query_params.get("resolution", 0.05)),
-            width=int(request.query_params.get("width", 0)),
-            height=int(request.query_params.get("height", 0)),
-            origin_x=float(request.query_params.get("origin_x", 0.0)),
-            origin_y=float(request.query_params.get("origin_y", 0.0)),
-        )
-    except (TypeError, ValueError):
-        return JSONResponse({"error": "malformed grid metadata"}, status_code=400)
-    if meta.width <= 0 or meta.height <= 0:
-        return JSONResponse({"error": "width and height required"}, status_code=400)
-    try:
-        raw = _inflate(await request.body())
-        cells = np.frombuffer(raw, dtype=np.int8)
-    except (zlib.error, ValueError) as exc:
-        return JSONResponse({"error": f"malformed grid: {exc}"}, status_code=400)
-    if cells.size != meta.width * meta.height:
-        return JSONResponse({"error": "size mismatch"}, status_code=400)
-    await map_service.ingest_async(rid, meta, cells.reshape(meta.height, meta.width))
-    return {"ok": True, "cells": int(cells.size)}
-
-
-async def post_costmap(request: Request) -> Any:
-    """Store one normalized Nav2 costmap for the dashboard overlay.
-
-    The body is zlib-compressed int8 data in ROS's bottom-up row order. It is
-    deliberately not passed to ``MapService``: costmaps describe the planner's
-    current obstacle view and must not become collaborative map evidence.
-    """
-    rid = request.query_params.get("robot_id", "")
-    kind = request.query_params.get("kind", "")
-    if not rid:
-        return JSONResponse({"error": "robot_id required"}, status_code=400)
-    if kind not in {"global", "local"}:
-        return JSONResponse({"error": "kind must be global or local"}, status_code=400)
-    try:
-        resolution = float(request.query_params.get("resolution", 0.0))
-        width = int(request.query_params.get("width", 0))
-        height = int(request.query_params.get("height", 0))
-        origin_x = float(request.query_params.get("origin_x", 0.0))
-        origin_y = float(request.query_params.get("origin_y", 0.0))
-    except (TypeError, ValueError):
-        return JSONResponse({"error": "malformed costmap metadata"}, status_code=400)
-    if (
-        not math.isfinite(resolution)
-        or resolution <= 0.0
-        or width <= 0
-        or height <= 0
-        or width * height > MAX_UPLOAD_BYTES
-        or not math.isfinite(origin_x)
-        or not math.isfinite(origin_y)
-    ):
-        return JSONResponse(
-            {"error": "invalid costmap dimensions or geometry"}, status_code=400
-        )
-
-    try:
-        raw = _inflate(await request.body())
-        cells = np.frombuffer(raw, dtype=np.int8)
-    except (zlib.error, ValueError) as exc:
-        return JSONResponse({"error": f"malformed costmap: {exc}"}, status_code=400)
-    if cells.size != width * height:
-        return JSONResponse({"error": "costmap size mismatch"}, status_code=400)
-
-    # Be defensive about adapters that hand us a value outside Nav2's range.
-    normalized = np.where(cells < 0, -1, np.clip(cells, 0, 100)).astype(np.int8)
-    frame_id = str(request.query_params.get("frame_id", "") or "").lstrip("/")
-    now = time.time()
-    key = (rid, kind)
-    with _costmap_lock:
-        previous = _costmaps.get(key)
-        entry = CostmapEntry(
-            robot_id=rid,
-            kind=kind,
-            meta=GridMeta(resolution, width, height, origin_x, origin_y),
-            cells=np.ascontiguousarray(normalized.reshape(height, width)).copy(),
-            frame_id=frame_id,
-            seq=(previous.seq + 1) if previous else 1,
-            updated_at=now,
-            dirty=True,
-        )
-        _costmaps[key] = entry
-    return {"ok": True, "kind": kind, "seq": entry.seq, "cells": int(cells.size)}
-
-
-async def post_global_map(request: Request) -> Any:
-    """Adopt a collaborative backend's already-merged common-frame grid."""
-    try:
-        meta = GridMeta(
-            resolution=float(request.query_params.get("resolution", 0.05)),
-            width=int(request.query_params.get("width", 0)),
-            height=int(request.query_params.get("height", 0)),
-            origin_x=float(request.query_params.get("origin_x", 0.0)),
-            origin_y=float(request.query_params.get("origin_y", 0.0)),
-        )
-    except (TypeError, ValueError):
-        return JSONResponse({"error": "malformed grid metadata"}, status_code=400)
-    if meta.width <= 0 or meta.height <= 0:
-        return JSONResponse({"error": "width and height required"}, status_code=400)
-    try:
-        raw = _inflate(await request.body())
-        cells = np.frombuffer(raw, dtype=np.int8)
-    except (zlib.error, ValueError):
-        return JSONResponse({"error": "malformed grid"}, status_code=400)
-    if cells.size != meta.width * meta.height:
-        return JSONResponse({"error": "size mismatch"}, status_code=400)
-    map_service.set_global_grid(meta, cells.reshape(meta.height, meta.width))
-    return {"ok": True, "cells": int(cells.size)}
-
-
-async def post_cloud(request: Request) -> Any:
-    """Adapter 3D map cloud upload (zlib int16 xyz triples)."""
-    rid = request.query_params.get("robot_id", "")
-    if not rid:
-        return JSONResponse({"error": "robot_id required"}, status_code=400)
-    try:
-        scale = float(request.query_params.get("scale", CLOUD_SCALE))
-        if not np.isfinite(scale) or scale <= 0:
-            raise ValueError("positive finite scale required")
-        body = await request.body()
-        if len(body) > MAX_UPLOAD_BYTES:
-            return JSONResponse({"error": "cloud too large"}, status_code=413)
-        raw = _inflate(body)
-        fmt = request.query_params.get("format", "xyz16")
-        rgb = None
-        if fmt == "xyzrgb32":
-            # Planar layout: N float32 xyz triples, followed by N uint8 RGB triples.
-            if len(raw) % 15:
-                raise ValueError("xyzrgb32 records expected")
-            n = len(raw) // 15
-            points = np.frombuffer(raw, dtype="<f4", count=n * 3).reshape(-1, 3).copy()
-            rgb = (
-                np.frombuffer(raw, dtype=np.uint8, offset=n * 12).reshape(-1, 3).copy()
-            )
-        elif fmt == "xyz16":
-            points = (
-                np.frombuffer(raw, dtype="<i2").reshape(-1, 3).astype(np.float32)
-                * scale
-            )
-        else:
-            raise ValueError("unsupported cloud format")
-        if len(points) > 2_000_000 or not np.isfinite(points).all():
-            raise ValueError("cloud exceeds bounds or contains non-finite points")
-    except (zlib.error, ValueError) as exc:
-        return JSONResponse({"error": f"malformed cloud: {exc}"}, status_code=400)
-    if rgb is None:
-        await map_service.set_cloud_async(rid, points)
-    else:
-        await map_service.set_cloud_async(rid, points, rgb=rgb)
-    return {"ok": True, "points": int(len(points))}
-
-
-async def post_scan(request: Request) -> Any:
-    """Adapter lidar scan upload for robots without an OccupancyGrid."""
-    rid = request.query_params.get("robot_id", "")
-    if not rid:
-        return JSONResponse({"error": "robot_id required"}, status_code=400)
-    try:
-        origin_x = float(request.query_params["origin_x"])
-        origin_y = float(request.query_params["origin_y"])
-    except (KeyError, ValueError):
-        return JSONResponse({"error": "origin_x/origin_y required"}, status_code=400)
-    scale = float(request.query_params.get("scale", CLOUD_SCALE))
-    retain_free_space = request.query_params.get(
-        "retain_free_space", "0"
-    ).strip().lower() in {"1", "true", "yes", "on"}
-    try:
-        raw = _inflate(await request.body())
-        quantised = np.frombuffer(raw, dtype=np.int16)
-    except (zlib.error, ValueError) as exc:
-        return JSONResponse({"error": f"malformed scan: {exc}"}, status_code=400)
-    if quantised.size % 2:
-        return JSONResponse({"error": "xy pairs expected"}, status_code=400)
-    points = quantised.reshape(-1, 2).astype(np.float32) * scale
-    await map_service.ingest_scan_async(
-        rid,
-        origin_x,
-        origin_y,
-        points,
-        retain_free_space=retain_free_space,
-    )
-    return {"ok": True, "points": int(len(points))}
-
-
-async def post_keyframe(request: Request) -> Any:
-    """Adapter keyframe upload. Validates identity, forwards the opaque body.
-
-    The server does not decode the cloud and does not run the optimizer. A
-    mismatch between the query-string robot_id and the blob's own robot_id is
-    rejected so one robot cannot inject another robot's trajectory.
-    """
-    from swarmdeck_protocol import (
-        MAX_KEYFRAME_BYTES,
-        ProtocolError,
-        peek_keyframe_header,
-    )
-
-    from ..mapsvc import graph_bridge
-
-    rid = request.query_params.get("robot_id", "")
-    if not rid:
-        return JSONResponse({"error": "robot_id required"}, status_code=400)
-    body = await request.body()
-    if not body:
-        return JSONResponse({"error": "empty body"}, status_code=400)
-    if len(body) > MAX_KEYFRAME_BYTES:
-        return JSONResponse({"error": "keyframe too large"}, status_code=413)
-    try:
-        header = peek_keyframe_header(body)
-    except ProtocolError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    blob_id = str(header.get("robot_id", ""))
-    if blob_id != rid:
-        return JSONResponse(
-            {"error": f"robot_id mismatch: query {rid!r} vs blob {blob_id!r}"},
-            status_code=400,
-        )
-    result = graph_bridge.enqueue(body)
-    return {"ok": True, "seq": header.get("seq"), **result}
-
-
-async def post_slam_update(request: Request) -> Any:
-    """Pose-graph back-end snapshot: membership, T_world_map, common poses."""
-    try:
-        payload = await request.json()
-    except Exception:
-        return JSONResponse({"error": "JSON body required"}, status_code=400)
-    if not isinstance(payload, dict):
-        return JSONResponse({"error": "JSON object required"}, status_code=400)
-    try:
-        map_service.apply_slam_update(payload)
-    except (TypeError, ValueError) as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    dropped = _prune_optimized_maps(payload.get("scopes"))
-    from .app import broadcast
-
-    graphs = payload.get("graphs")
-    if isinstance(graphs, dict):
-        for rid, graph in graphs.items():
-            if isinstance(graph, dict):
-                await broadcast(
-                    {"type": "slam_graph", "robot_id": str(rid), "graph": graph}
+    mission = os.environ.get("SWARMDECK_MISSION_ID")
+    if not mission:
+        return JSONResponse({"error": "no active mission"}, status_code=409)
+    root = reset_root()
+    if root is not None:
+        heartbeat = _read(root / "supervisor.json")
+        if _fresh(heartbeat) and heartbeat.get("mission_id") == mission:
+            supported = heartbeat.get("supported_robot_ids", [])
+            targets = [
+                robot_id
+                for robot_id in supported
+                if isinstance(robot_id, str) and robot_id in registry.robots
+            ]
+            if targets:
+                results: dict[str, Any] = {}
+                all_ok = True
+                for robot_id in targets:
+                    resp = await reset_robot_map(robot_id, request_id=str(uuid4()))
+                    try:
+                        payload = json.loads(resp.body.decode())
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        payload = {"ok": False, "status_code": resp.status_code}
+                    results[robot_id] = payload
+                    if resp.status_code >= 400 or payload.get("phase") == "failed":
+                        all_ok = False
+                return JSONResponse(
+                    {
+                        "ok": all_ok,
+                        "robots": targets,
+                        "results": results,
+                    },
+                    status_code=202 if all_ok else 503,
+                    headers={"Cache-Control": "no-store"},
                 )
-
-    return {
-        "ok": True,
-        "robots": sorted((payload.get("graphs") or {}).keys()),
-        "dropped_scopes": dropped,
-    }
-
-
-def _prune_optimized_maps(scopes: Any) -> list[str]:
-    """Forget every scoped grid the back-end no longer publishes.
-
-    Scoped grids only ever arrive; nothing here could tell a live scope from a
-    dead one on its own. ``component:<n>`` ids are positional over the
-    back-end's sorted union-find roots, so merging two robots drops the
-    component count and permanently retires the highest id -- and that grid,
-    a snapshot of a merge that no longer describes the fleet, would otherwise
-    be served from ``/api/map/optimized`` forever.
-
-    A back-end that sends no ``scopes`` key (an older one) prunes nothing, so
-    this cannot empty the store by accident.
-    """
-    if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
-        return []
-    live = set(scopes)
-    with _optimized_lock:
-        dead = sorted(set(_optimized) - live)
-        for scope in dead:
-            del _optimized[scope]
-    return dead
-
-
-async def get_nav_map(request: Request, robot_id: str) -> Response:
-    """Occupancy in this robot's map frame, for Nav2's global costmap.
-
-    The merged grid warped into that frame once the robot is in a multi-robot
-    component, and the robot's OWN raytraced grid before then -- see
-    ``MapService.nav_grid``, which falls back deliberately so Nav2's static
-    layer initializes without waiting for a merge. 404 only when the robot has
-    no map at all. 304 if the caller already has the current seq.
-
-    Local costmaps must not subscribe to the OccupancyGrid this becomes.
-    """
-    wanted = request.headers.get("if-none-match")
-    seq = map_service.nav_grid_seq(robot_id)
-    if seq is None:
-        return JSONResponse({"error": "nav map not available"}, status_code=404)
-    if wanted is not None and wanted.strip() == str(seq):
-        return Response(status_code=304)
-
-    product = await asyncio.to_thread(map_service.nav_grid, robot_id)
-    if product is None:
-        return JSONResponse({"error": "nav map not available"}, status_code=404)
-    meta, cells, seq = product
-    if wanted is not None and wanted.strip() == str(seq):
-        return Response(status_code=304)
-
-    body = await asyncio.to_thread(zlib.compress, np.ascontiguousarray(cells).tobytes())
-    return Response(
-        content=body,
-        media_type="application/octet-stream",
-        headers={
-            "Cache-Control": "no-store",
-            "ETag": str(seq),
-            "X-Map-Seq": str(seq),
-            "X-Map-Resolution": str(meta.resolution),
-            "X-Map-Width": str(meta.width),
-            "X-Map-Height": str(meta.height),
-            "X-Map-Origin-X": str(meta.origin_x),
-            "X-Map-Origin-Y": str(meta.origin_y),
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": "reset all maps is unsupported for peer mapping; use the full mission reset",
         },
+        status_code=409,
     )
-
-
-async def get_cloud(request: Request | None = None) -> Response:
-    """Bounded cloud transport. Expensive fusion/compression and upstream I/O run off-loop."""
-    from ..mapsvc.output import merged_cloud
-    from ..mapsvc.graph_bridge import SLAM_URL
-    import urllib.parse
-    import urllib.request
-
-    robot_id = str(request.query_params.get("robot_id", "") or "") if request else ""
-    source = request.query_params.get("source", "slam") if request else "slam"
-    if source not in {"slam", "optimized"}:
-        return JSONResponse({"error": "invalid cloud source"}, status_code=400)
-
-    delivery = map_service.cloud_delivery
-    chunk_id = request.query_params.get("chunk") if request else None
-    if chunk_id:
-        payload = await asyncio.to_thread(delivery.chunk, chunk_id)
-        if payload is None:
-            return Response(status_code=404)
-        return Response(
-            payload,
-            media_type="application/octet-stream",
-            headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "ETag": f'"{chunk_id}"',
-            },
-        )
-    with map_service._state_lock:
-        members = map_service.global_members()
-        selected = [robot_id] if robot_id else (members or map_service.cloud_maps)
-        has_cloud = any(
-            rid in map_service.cloud_maps and len(map_service.cloud_maps[rid].points)
-            for rid in selected
-        )
-        revision = (
-            map_service.cloud_epoch,
-            tuple(sorted(map_service.transforms.items())),
-            tuple(sorted(map_service.cloud_z_offsets.items())),
-            tuple(sorted(members)),
-        )
-
-    def upstream_cloud():
-        url = f"{SLAM_URL}/cloud"
-        if robot_id:
-            url += "?robot_id=" + urllib.parse.quote(robot_id, safe="")
-        with urllib.request.urlopen(url, timeout=3.0) as upstream:
-            data = upstream.read(MAX_UPLOAD_BYTES + 1)
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise ValueError("upstream cloud too large")
-            headers = {
-                k: upstream.headers.get(k, default)
-                for k, default in {
-                    "X-Cloud-Points": "0",
-                    "X-Cloud-Scale": str(CLOUD_SCALE),
-                    "X-Cloud-Robots": "",
-                    "X-Cloud-Format": "xyz16",
-                    "X-Cloud-RGB": "0",
-                    "X-Cloud-Frame": "world",
-                }.items()
-            }
-            return data, headers
-
-    def prepare():
-        # The optimized raster and tactical terrain must use the same solved
-        # keyframes. Live adapter clouds may contain only the latest scan.
-        attempted_upstream = source == "optimized" and bool(SLAM_URL)
-        if attempted_upstream:
-            try:
-                product = upstream_cloud()
-                if int(product[1]["X-Cloud-Points"]) > 0:
-                    return product
-            except (OSError, ValueError):
-                pass  # Before reconstruction is ready, retain live scan coverage.
-        points, indices, names, rgb = merged_cloud(
-            map_service, robot_id=robot_id or None, include_rgb=True, accumulated=True
-        )
-        if not len(points) and SLAM_URL and not attempted_upstream:
-            return upstream_cloud()
-        # Bound browser/GPU work by coarsening spatially, not sampling array
-        # offsets (which would change every tile when any robot adds points).
-        size = 0.10
-        while len(points) > 300_000:
-            keys = np.column_stack((indices, np.floor(points / size).astype(np.int64)))
-            _, keep = np.unique(keys, axis=0, return_index=True)
-            points, indices = points[keep], indices[keep]
-            if rgb is not None:
-                rgb = rgb[keep]
-            size *= 2
-        # Float32 avoids int16 wrap beyond 327 m.
-        raw = points.astype("<f4").tobytes() + indices.tobytes()
-        if rgb is not None:
-            raw += rgb.tobytes()
-        return zlib.compress(raw, 1), {
-            "X-Cloud-Points": str(len(points)),
-            "X-Cloud-Scale": "1",
-            "X-Cloud-Robots": ",".join(names),
-            "X-Cloud-Format": "xyz32",
-            "X-Cloud-RGB": "1" if rgb is not None else "0",
-            "X-Cloud-Frame": "local" if robot_id else "world",
-        }
-
-    try:
-        product = await asyncio.to_thread(
-            delivery.prepare,
-            (robot_id, source, SLAM_URL),
-            revision,
-            prepare,
-            upstream=bool(SLAM_URL) and (source == "optimized" or not has_cloud),
-        )
-        headers = product.headers
-        if request and request.headers.get("if-none-match") == headers["ETag"]:
-            return Response(status_code=304, headers=headers)
-        if request and request.query_params.get("manifest") == "1":
-            manifest = await asyncio.to_thread(delivery.manifest, product)
-            return JSONResponse(manifest, headers=headers)
-        return Response(
-            product.body, media_type="application/octet-stream", headers=headers
-        )
-    except Exception as exc:
-        return JSONResponse(
-            {"error": f"cloud unavailable: {type(exc).__name__}"}, status_code=503
-        )
-
-
-async def post_optimized_map(request: Request) -> Any:
-    """Accept one scoped optimized grid from the SLAM back-end.
-
-    ``scope`` is opaque here: the back-end names them ``robot:<id>`` and
-    ``component:<n>``, and this endpoint deliberately does not parse or validate
-    that shape, so adding a scope later needs no server change.
-    """
-    scope = request.query_params.get("scope", "")
-    if not scope:
-        return JSONResponse({"error": "scope required"}, status_code=400)
-    try:
-        meta = GridMeta(
-            resolution=float(request.query_params.get("resolution", 0.05)),
-            width=int(request.query_params.get("width", 0)),
-            height=int(request.query_params.get("height", 0)),
-            origin_x=float(request.query_params.get("origin_x", 0.0)),
-            origin_y=float(request.query_params.get("origin_y", 0.0)),
-        )
-    except (TypeError, ValueError):
-        return JSONResponse({"error": "malformed grid metadata"}, status_code=400)
-    if meta.width <= 0 or meta.height <= 0:
-        return JSONResponse({"error": "width and height required"}, status_code=400)
-    body = await request.body()
-    if len(body) > MAX_UPLOAD_BYTES:
-        return JSONResponse({"error": "grid too large"}, status_code=413)
-    try:
-        cells = np.frombuffer(_inflate(body), dtype=np.int8)
-    except (zlib.error, ValueError):
-        return JSONResponse({"error": "malformed grid"}, status_code=400)
-    if cells.size != meta.width * meta.height:
-        return JSONResponse({"error": "size mismatch"}, status_code=400)
-    robots = tuple(r for r in request.query_params.get("robots", "").split(",") if r)
-    with _optimized_lock:
-        _optimized[scope] = (meta, cells.reshape(meta.height, meta.width), robots)
-    return {"ok": True, "scope": scope, "cells": int(cells.size)}
 
 
 async def get_optimized_index() -> dict[str, Any]:
-    """Which optimized scopes exist, so the UI can offer them without guessing."""
     with _optimized_lock:
         items = [
             {
@@ -807,68 +454,142 @@ async def get_optimized_index() -> dict[str, Any]:
                 "width": meta.width,
                 "height": meta.height,
                 "origin": {"x": meta.origin_x, "y": meta.origin_y},
+                "seq": _optimized_seq.get(scope, 0),
+                **_raster_corrections.get(scope, {}),
             }
-            for scope, (meta, _cells, robots) in sorted(_optimized.items())
+            for scope, (meta, _cells, robots, _transforms) in sorted(_optimized.items())
         ]
     return {"type": "optimized_maps", "maps": items}
 
 
-async def get_optimized_map(scope: str) -> Response:
+def set_raster_corrections(
+    scope: str, stale_slots: int, oldest_stale_s: float | None
+) -> None:
+    """A server raster's pending corrections, listed with its index entry.
+
+    A stale submap can be drawn arbitrarily far off until its correction
+    completes (design 2.7), so the index says how many and for how long, on
+    every raster tick, whether or not a new PNG was published.
+    """
+    with _optimized_lock:
+        _raster_corrections[scope] = {
+            "stale_slots": stale_slots,
+            "oldest_stale_s": oldest_stale_s,
+        }
+
+
+def _etag_for_optimized_map(scope: str, publication: int) -> str:
+    token = hashlib.sha256(
+        f"{_OPTIMIZED_PROCESS_NONCE}\0{scope}\0{publication}".encode()
+    ).hexdigest()[:24]
+    return f'"optimized-map-{token}"'
+
+
+def _client_has_etag(header: str | None, etag: str) -> bool:
+    if not header:
+        return False
+    return any(item.strip() == etag for item in header.split(","))
+
+
+def _drop_optimized_png_cache(scopes: Iterable[str] | None = None) -> None:
+    global _optimized_png_cache_bytes
+    if scopes is None:
+        _published_png.clear()
+        _optimized_png_cache.clear()
+        _optimized_png_cache_bytes = 0
+        return
+    dead = set(scopes)
+    for scope in dead:
+        _published_png.pop(scope, None)
+    for key in list(_optimized_png_cache):
+        if key[0] in dead:
+            _optimized_png_cache_bytes -= len(_optimized_png_cache.pop(key)[1])
+
+
+def _png_for_optimized_map(
+    scope: str, publication: int, meta: GridMeta, cells: np.ndarray
+) -> tuple[str, bytes]:
+    global _optimized_png_cache_bytes
+    cache_key = (scope, publication)
+    with _optimized_lock:
+        cached = _optimized_png_cache.get(cache_key)
+        if cached is not None:
+            _optimized_png_cache.move_to_end(cache_key)
+            return cached
+    from ..mapsvc.output import grid_png
+
+    encoded = (_etag_for_optimized_map(scope, publication), grid_png(meta, cells))
+    with _optimized_lock:
+        cached = _optimized_png_cache.get(cache_key)
+        if cached is not None:
+            _optimized_png_cache.move_to_end(cache_key)
+            return cached
+        _optimized_png_cache[cache_key] = encoded
+        _optimized_png_cache_bytes += len(encoded[1])
+        while (
+            len(_optimized_png_cache) > _OPTIMIZED_PNG_CACHE_MAX_ENTRIES
+            or _optimized_png_cache_bytes > _OPTIMIZED_PNG_CACHE_MAX_BYTES
+        ):
+            _old_key, (_old_etag, body) = _optimized_png_cache.popitem(last=False)
+            _optimized_png_cache_bytes -= len(body)
+    return encoded
+
+
+async def get_optimized_map(scope: str, if_none_match: str | None = None) -> Response:
     with _optimized_lock:
         entry = _optimized.get(scope)
+        seq = _optimized_seq.get(scope, 0)
+        publication = _optimized_publication.get(scope, 0)
+        published = _published_png.get(scope)
     if entry is None:
         return JSONResponse(
             {"error": f"no optimized map for {scope!r}"}, status_code=404
         )
-    meta, cells, _robots = entry
-    from ..mapsvc.output import grid_png
-
-    return Response(
-        content=grid_png(meta, cells),
-        media_type="image/png",
-        headers=_map_headers(meta.as_dict()),
-    )
-
-
-async def get_slam_backend() -> Any:
-    """Operator view of the pose-graph process: status, merge knobs, reachability."""
-    from ..mapsvc import graph_bridge
-
-    status_code, status_body = await asyncio.to_thread(
-        graph_bridge.fetch_json, "/status"
-    )
-    config_code, config_body = (503, {})
-    if status_code == 200:
-        config_code, config_body = await asyncio.to_thread(
-            graph_bridge.fetch_json, "/config"
+    meta, cells, _robots, transforms = entry
+    if published is not None and published[0] == publication:
+        _, etag, body = published
+    else:
+        # Encoding is never done on the event loop: a publication without
+        # its PNG (or one evicted from the cache) is encoded in a thread.
+        etag, body = await asyncio.to_thread(
+            _png_for_optimized_map, scope, publication, meta, cells
         )
-    reachable = status_code == 200
-    payload = {
-        "ok": reachable,
-        "reachable": reachable,
-        "status": status_body if status_code == 200 else None,
-        "settings": config_body.get("settings") if config_code == 200 else None,
-        "defaults": config_body.get("defaults") if config_code == 200 else None,
-        "error": None if reachable else status_body.get("error", "slam unreachable"),
+    headers = {
+        **_map_headers(
+            {
+                **meta.as_dict(),
+                "seq": seq,
+                **({"transforms": transforms} if transforms is not None else {}),
+            }
+        ),
+        "ETag": etag,
     }
-    return JSONResponse(payload, status_code=200 if reachable else 503)
-
-
-async def put_slam_config(request: Request) -> Any:
-    """Forward merge knobs to the slam process. Never runs the solver here."""
-    from ..mapsvc import graph_bridge
-
-    try:
-        payload = await request.json()
-    except Exception:
-        return JSONResponse({"error": "JSON body required"}, status_code=400)
-    if not isinstance(payload, dict):
-        return JSONResponse({"error": "JSON object required"}, status_code=400)
-    code, body = await asyncio.to_thread(graph_bridge.put_json, "/config", payload)
-    return JSONResponse(body, status_code=code)
+    if _client_has_etag(if_none_match, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="image/png", headers=headers)
 
 
 def reset_optimized_maps() -> None:
-    """Drop every scoped grid. Used when the session or the graph resets."""
+    from .replica_index import reset_all
+
+    global _raster_generation
+    reset_all()
     with _optimized_lock:
         _optimized.clear()
+        _raster_corrections.clear()
+        _server_scopes.clear()
+        _optimized_seq.clear()
+        _optimized_publication.clear()
+        _drop_optimized_png_cache()
+        _raster_generation += 1
+
+
+class CachedEpochStore:
+    """Registry-facing view of the API's bounded epoch cache."""
+
+    def map_epoch(self, robot_id: str, session_id: str) -> int | None:
+        return cached_map_epoch(robot_id, session_id)
+
+
+def command_guard(robot_id: str) -> str | None:
+    return robot_command_error(robot_id)

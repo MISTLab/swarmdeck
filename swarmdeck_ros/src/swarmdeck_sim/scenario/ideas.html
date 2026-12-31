@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmDeck | Experimenter</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{font:16px/1.45 system-ui;background:#101926;color:#edf4fa;max-width:840px;margin:4vh auto;padding:0 20px 80px}
+h1{font-size:1.65rem;margin-bottom:8px}
+h2,fieldset,.span{grid-column:1/-1}
+h2{font-size:18px;color:#88e1ca;margin:14px 0 0}
+p{margin:8px 0 16px}
+form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 20px}
+input,select,textarea,button{font:inherit;background:#21364d;color:white;border:1px solid #64839c;border-radius:6px;padding:9px 12px}
+input:not([type=checkbox]),select,textarea{display:block;margin-top:5px;width:100%}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button:not(:disabled):hover{background:#345776}
+small{display:block;color:#bcd1e6}
+strong{color:#78e9c8}
+output{display:block;overflow-wrap:anywhere}
+a{color:#9ed2ff}
+#prepare,#start,#copy{background:#176b5b;border-color:#52b59f}
+#prepare:hover,#start:hover,#copy:hover{background:#207d6c}
+#review,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:12px 0}
+#pairing{margin:16px 0;padding:18px;background:#15283b;border:1px solid #3e697c;border-radius:10px}
+#pairing h2{margin-top:0}
+#pair{font:1rem/1.5 ui-monospace,monospace;user-select:all;background:#0d1928;border-radius:6px;padding:10px 12px;margin-top:10px}
+#message:not(:empty){padding:12px;margin:10px 0;background:#442921;color:#ffdbca;border-radius:6px}
+#scenario{color:#bcd1e6;font-size:.9rem}
+#state{display:block;margin:14px 0}
+#participant-preview{width:100%;max-height:55vh;object-fit:contain;background:#071423}
+#medical,#editor{padding:16px;border:1px solid #3e697c;border-radius:8px;background:#15283b}
+.fields,.package{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
+#plan{display:block;width:100%;border-radius:6px}
+#plan.editable{cursor:crosshair}
+#editor input,#editor select,#medical input,#medical select{min-width:0}
+#edit-status,#mission-status{margin:10px 0;color:#b9e4fa}
+@media(max-width:570px){form,.fields{grid-template-columns:minmax(0,1fr)}}
+</style>
+<h1>SwarmDeck | Experimenter</h1>
+<p>Synthetic pretest. Preparing a scenario creates files. Check the layout and fleet in the live simulation separately.</p>
+<output role="alert" id="message"></output>
+<strong id="state" role="status">Connecting…</strong>
+<a href="/replay" target="_blank" rel="noopener noreferrer">Review a recording</a>
+<img id="participant-preview" hidden alt="Shared participant screen">
+<small id="preview-info"></small>
+<section id="pairing" aria-labelledby="pair-title" hidden>
+  <h2 id="pair-title">Dashboard pairing code</h2>
+  <small id="summary"></small>
+  <output id="pair" aria-labelledby="pair-title"></output>
+  <div class="actions">
+    <button id="copy" type="button">Copy code</button>
+    <a id="dashboard" target="_blank" rel="noopener noreferrer">Open participant dashboard</a>
+    <small id="copied" role="status"></small>
+  </div>
+  <small id="guide">Paste the code into Pairing code, then choose Connect to trial. Start the clock here when the participant is ready.</small>
+</section>
+<div id="controls" hidden>
+  <div id="runtime" hidden>
+    <p id="sim-status" role="status"></p>
+    <div class="actions">
+      <button id="launch">Launch / reset simulation</button>
+      <button id="shutdown">Stop simulation</button>
+    </div>
+    <small id="launch-help">Reset creates a fresh ARGoS run. Pair the participant again after launch. Stopping the recording leaves the simulator running.</small>
+  </div>
+  <div class="actions">
+    <button id="start" disabled>Start clock</button>
+    <button id="cancel" disabled>Cancel setup</button>
+    <button id="stop" disabled>Stop recording</button>
+    <button id="save" disabled>Download log</button>
+    <button id="csv" disabled>Download CSV</button>
+  </div>
+  <div class="actions" id="markers" hidden>
+    <label for="label">Event label</label><input id="label" maxlength="100" style="width:min(100%,320px)">
+    <button id="tag" disabled>Mark event</button>
+  </div>
+  <output id="scenario"></output>
+</div>
+<form id="setup" hidden>
+<label>Participant code<input name="participant" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<label>Duration in seconds<input name="duration" type="number" min="1" max="86400" required></label>
+<label>Layout<select name="layout"><option value="1">1 - Courtyard</option><option value="2">2 - Clinic</option><option value="3">3 - Switchbacks</option><option value="4">4 - Four wings</option><option value="5">5 - Spiral</option><option value="6">6 - Warehouse</option></select></label>
+<label>Robots<input type="number" name="robots" min="1" max="6" value="4" required></label>
+<label>Width (m)<input type="number" step="any" name="width" min="24" max="26" value="24" required></label>
+<label>Depth (m)<input type="number" step="any" name="depth" min="24" max="26" value="24" required></label>
+<label>Seed<input type="number" name="seed" value="20260801" required></label>
+<label>Robot starts<select name="spawn"><option value="preset">Layout presets</option><option value="grouped">Grouped near first indoor start</option><option value="seeded">Seeded positions</option></select></label>
+<h2>Environment and targets</h2>
+<label>Room contents<select name="furnished"><option value="yes">Furnished</option><option value="no">Walls only</option></select></label>
+<label>Target count<input type="number" name="count" min="0" max="10" value="10" required></label>
+<label>Object model<select name="model"><option value="mixed">Mixed catalog</option><option value="rubber_duck">Rubber duck</option><option value="wooden_block">Wooden block</option><option value="disc_cone">Disc cone</option><option value="filament_spool">Filament spool</option><option value="pool_noodle">Pool noodle</option></select></label>
+<label>Target placement<select id="placement"><option>Seeded</option><option>Manual</option></select></label>
+<label class="span" id="coords" hidden>One x,y pair per line in metres from map centre<textarea id="positions" rows="4" placeholder="-7.45,0.45"></textarea><small>Keep targets at least 2.45 m apart and clear of walls, furniture and robots.</small></label>
+<button class="span" id="preview-button" type="button">Preview and place on map</button>
+<small class="span" id="placement-note">Move any robot or target before preparing. Changes to the layout, fleet, seed or targets reset the map edits.</small>
+<label class="span"><input type="checkbox" id="mission"> Medical packages and decoys</label>
+<fieldset id="medical" class="span" hidden disabled>
+  <legend>Package collection</legend>
+  <small>Object models are illustrative. Collection uses distance to the package in a matching simulation. A decoy earns $0.</small>
+  <label>Collection radius (m)<input type="number" id="radius" step="any" required></label>
+  <h2>Packages</h2>
+  <div id="packages"></div>
+  <h2>Robot values</h2>
+  <div class="fields" id="robot-values"></div>
+  <h2>Exit at the deadline</h2>
+  <label><input id="zone" type="checkbox"> Define an exit rectangle</label>
+  <small>A robot counts as out when its centre is in this rectangle at the deadline. Loss and net value require a complete simulator observation at the deadline.</small>
+  <div class="fields" id="zone-fields" hidden>
+    <label>Minimum x (m)<input id="xmin" type="number" step="any" required disabled></label>
+    <label>Minimum y (m)<input id="ymin" type="number" step="any" required disabled></label>
+    <label>Maximum x (m)<input id="xmax" type="number" step="any" required disabled></label>
+    <label>Maximum y (m)<input id="ymax" type="number" step="any" required disabled></label>
+  </div>
+</fieldset>
+<h2>Simulated conditions</h2>
+<small class="span">These restrictions affect 2D map goal requests only. They do not stop moving robots or change physical telemetry.</small>
+<label>2D goal assistance<select name="mode"><option value="inherit">Use dashboard settings</option><option value="known">Disable exploration into unknown areas</option><option value="disabled">Block 2D goals</option></select></label>
+<label>Simulated starting battery (%)<input type="number" name="battery" min="0" max="100" placeholder="Off"></label>
+<label>Drain (percentage points/min)<input name="drain" type="number" min="0" max="100" value="0" required></label>
+<label>2D goal outage<select name="fault" id="fault"></select></label>
+<label>Outage starts (seconds)<input name="at" type="number" min="0" value="0"></label>
+<label>Restored at (seconds)<input name="recovery" type="number" min="1"></label>
+<h2>Trial ending and review</h2>
+<label>Stop recording<select name="finish"><option value="timer">At deadline or manual stop</option><option value="all">Also when all targets confirmed</option></select></label>
+<label>Points per confirmed target<input name="points" type="number" min="0" max="10000" placeholder="Show counts only"></label>
+<label class="span"><input id="eye" type="checkbox" disabled>Sample Smart Eye clock on start <small id="clock"></small></label>
+<button class="span" id="prepare" disabled>Prepare scenario</button></form>
+<figure id="preview" hidden style="margin:16px auto;max-width:520px">
+<div id="editor" hidden>
+  <label>Move on map<select id="item"></select></label>
+  <small>Choose a robot or target. Click a clear point on the map or enter metres from the map centre. Positive y points up.</small>
+  <div class="fields">
+    <label>X (m)<input id="move-x" type="number" step="any"></label>
+    <label>Y (m)<input id="move-y" type="number" step="any"></label>
+  </div>
+  <div class="actions">
+    <button id="move">Apply position</button>
+    <button id="reset-moves">Reset positions</button>
+    <button id="back">Back to setup</button>
+  </div>
+  <output id="edit-status" role="status"></output>
+</div>
+<canvas id="plan" width="780" height="780" aria-label="Experimenter map showing robot starts and target locations"></canvas>
+<figcaption id="metrics"></figcaption>
+<small>Blue robots, amber targets and purple decoys. A dashed rectangle marks the optional exit. Static routes exclude robots and targets as obstacles.</small></figure>
+<output id="mission-status" role="status"></output>
+<section id="target-review" hidden>
+  <h2>Experimenter target review</h2><small>Confirm only after reviewing evidence. Confirmations are final for this trial.</small>
+  <div id="review"></div><output id="score"></output>
+</section>
+<script>
+const el=id=>document.getElementById(id), key=location.hash.slice(1);
+history.replaceState(null,'','/');
+const form=el('setup');
+function fleet(){
+ const f=el('fault'), old=f.value;
+ f.replaceChildren(new Option('None',''));
+ for(let i=0;i<Math.min(6,Number(form.elements.robots.value));i++) f.add(new Option('Robot '+i,'robot_'+i));
+ if([...f.options].some(o=>o.value===old)) f.value=old;
+ outage()
+}
+function outage(){for(const k of ['at','recovery']){form.elements[k].disabled=!el('fault').value;form.elements[k].required=!!el('fault').value}}
+form.elements.robots.oninput=fleet;el('fault').onchange=outage;fleet();
+el('placement').onchange=()=>el('coords').hidden=el('placement').value!=='Manual';
+const limits={robots:6,count:10};
+function size(name){
+ return Math.trunc(Math.max(0,Math.min(limits[name],form.elements[name].valueAsNumber||0)));
+}
+function amountField(id,label){
+ const field=document.createElement('label'),input=document.createElement('input');
+ input.id=id;
+ input.inputMode='decimal';
+ input.placeholder='0.00';
+ input.required=true;
+ field.append(label,input);
+ return field;
+}
+function resizeRows(container,n,make){
+ while(container.children.length>n)container.lastElementChild.remove();
+ while(container.children.length<n)container.append(make(container.children.length));
+}
+function configureMission(){
+ const enabled=el('mission').checked;
+ el('medical').disabled=el('medical').hidden=!enabled;
+ for(const k of ['finish','points']){
+   form.elements[k].disabled=enabled;
+   form.elements[k].closest('label').hidden=enabled;
+ }
+ if(!enabled)return;
+ resizeRows(el('robot-values'),size('robots'),i=>amountField('cost-'+i,'Robot '+i+' ($)'));
+ resizeRows(el('packages'),size('count'),i=>{
+   const row=document.createElement('div'),label=document.createElement('label');
+   const kind=document.createElement('select'),amount=amountField('value-'+i,'Value ($)');
+   row.className='package';
+   kind.id='kind-'+i;
+   kind.required=true;
+   kind.append(new Option('Choose type',''),new Option('Real','real'),new Option('Decoy','decoy'));
+   kind.onchange=()=>{amount.hidden=amount.querySelector('input').disabled=kind.value==='decoy'};
+   label.append('Package '+(i+1),kind);
+   row.append(label,amount);
+   return row;
+ });
+ el('zone-fields').hidden=!el('zone').checked;
+ for(const box of el('zone-fields').querySelectorAll('input'))box.disabled=!el('zone').checked;
+}
+function cents(id){
+ const text=el(id).value.trim();
+ if(!/^[0-9]+(?:\.[0-9]{1,2})?$/.test(text))throw Error('Enter each dollar amount with up to two decimal places.');
+ const [dollars,fraction='']=text.split('.');
+ const value=Number(dollars+fraction.padEnd(2,'0'));
+ if(!Number.isSafeInteger(value)||value>=2**49)throw Error('Dollar amount exceeds the supported range.');
+ return value;
+}
+function missionSettings(preview=false){
+ if(!el('mission').checked)return null;
+ const radius_m=el('radius').valueAsNumber;
+ if(!preview&&!(radius_m>0))throw Error('Enter a positive collection radius in metres.');
+ let exit_zone=null;
+ if(el('zone').checked){
+   const rect=['xmin','ymin','xmax','ymax'].map(id=>el(id).valueAsNumber);
+   if(rect[0]<rect[2]&&rect[1]<rect[3])exit_zone=rect;
+   else if(!preview)throw Error('Enter an exit rectangle with both minimums below their maximums.');
+ }
+ const packages=Array.from({length:size('count')},(_,i)=>{
+   const kind=el('kind-'+i).value;
+   if(!preview&&!kind)throw Error('Choose real or decoy for each package.');
+   const decoy=kind==='decoy';
+   return {decoy,value_cents:decoy||preview?0:cents('value-'+i)};
+ });
+ const robot_values_cents=preview?[]:Array.from({length:size('robots')},(_,i)=>cents('cost-'+i));
+ return {radius_m,packages,robot_values_cents,exit_zone};
+}
+let draft=null, moves={}, lastPrepared=null;
+function clearDraft(reset=true){
+ draft=null;
+ if(reset)moves={};
+ el('plan').classList.remove('editable');
+ el('preview').hidden=el('editor').hidden=true;
+ if(reset)el('placement-note').textContent='Layout edits reset. Preview again to move individual robots or targets.';
+}
+form.addEventListener('input',event=>{
+ const field=event.target;
+ if(['robots','count'].includes(field.name))configureMission();
+ if(['robots','count','layout','seed','width','depth','spawn','furnished','model'].includes(field.name)
+     || ['placement','positions'].includes(field.id)){
+   if(draft||Object.keys(moves).length)clearDraft();
+ }
+});
+el('zone').onchange=el('mission').onchange=configureMission;
+form.addEventListener('change',event=>{
+ if(draft&&(event.target===el('mission')||el('medical').contains(event.target)))drawDraft();
+});
+configureMission();
+function draw(s){
+ const g=s.geometry,canvas=el('plan'),c=canvas.getContext('2d');
+ el('preview').hidden=!g;
+ if(!g)return;
+ const px=x=>390+x*28,py=y=>390-y*28;
+ c.fillStyle='#0b1624';c.fillRect(0,0,780,780);
+ c.fillStyle='#d3e4f5';
+ for(const [a,b,x,y] of g.walls)c.fillRect(px(a),py(y),(x-a)*28,(y-b)*28);
+ if(s.mission_settings?.exit_zone){
+   const [xmin,ymin,xmax,ymax]=s.mission_settings.exit_zone;
+   c.save();c.strokeStyle='#62dec1';c.lineWidth=3;c.setLineDash([8,5]);
+   c.strokeRect(px(xmin),py(ymax),(xmax-xmin)*28,(ymax-ymin)*28);c.restore();
+ }
+ function dot(x,y,r,color,label){
+   c.fillStyle=color;c.beginPath();c.arc(px(x),py(y),r,0,2*Math.PI);c.fill();
+   c.fillStyle='#071423';c.font='bold 15px system-ui';c.textAlign='center';c.fillText(label,px(x),py(y)+5)
+ }
+ for(const [x,y,r] of g.furniture)dot(x,y,r*28,'#62788c','');
+ g.starts.forEach(([x,y],i)=>dot(x,y,17,'#6ac4ff','R'+i));
+ s.objects.forEach((o,i)=>{
+   const color=s.mission_settings?.packages[i].decoy?'#ce9cf7':'#ffd078';
+   dot(o.x,o.y,13,s.confirmed?.includes(i)?'#62dec1':color,String(i+1));
+ });
+ el('metrics').textContent=g.reachable_m2+' square metres reachable | '+g.total_m+' m summed nearest-start approaches'
+}
+let reviewKey='', busy=false, revision=0;
+function showPairing(s){
+ if(s && !s.operator && lastPrepared?.id===s.id)s={...s,...lastPrepared};
+ const code=s?.operator ? (s.pairing_port||location.port)+'.'+s.operator : '';
+ if(el('pair').textContent!==code){
+   el('pair').textContent=code;
+   el('copied').textContent='';
+ }
+ el('pairing').hidden=!code;
+ el('scenario').textContent=s?.scenario||'';
+ if(!code){
+   el('dashboard').removeAttribute('href');
+   el('summary').textContent='';
+   return;
+ }
+ const setup=s.setup;
+ el('summary').textContent=setup?[setup.participant,setup.layout,setup.robots+' robots',setup.duration+' s'].join(' · '):'';
+ el('dashboard').hidden=!s.dashboard;
+ if(s.dashboard)el('dashboard').href=s.dashboard;
+ el('guide').textContent=s.delivery==='pending'
+   ? 'The participant dashboard has checked in. Keep that tab open until delivery is verified.'
+   : 'Paste the code into Pairing code, then choose Connect to trial. Start the clock here when the participant is ready.';
+}
+el('copy').onclick=async()=>{
+ const code=el('pair').textContent;
+ if(!code)return;
+ try{
+   await navigator.clipboard.writeText(code);
+   if(el('pair').textContent===code)el('copied').textContent='Code copied';
+ }catch{
+   if(el('pair').textContent!==code)return;
+   window.getSelection().selectAllChildren(el('pair'));
+   el('copied').textContent='Code selected. Press Ctrl+C or ⌘C to copy.';
+ }
+};
+async function call(path,data={}){
+ const r=await fetch('/'+path,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(data)});
+ if(r.status===403)throw Error('Open the full experimenter URL printed in the console, including the part after #.');
+ if(r.status===400)throw Error((await r.json()).error||'Check the trial configuration.');
+ if(!r.ok) throw Error('Request failed ('+r.status+'). Check access, settings and trial state.');
+ return r.json()
+}
+function render(s){
+ const locked=s.phase==='ready'||s.phase==='running';
+ const packages=s.setup?.packages||!!s.mission;
+ if(!locked)lastPrepared=null;
+ if(locked&&draft)clearDraft(false);
+ form.hidden=locked||s.phase==='error';
+ el('controls').hidden=!locked&&s.phase!=='ended';
+ el('markers').hidden=s.phase!=='running';
+ el('target-review').hidden=packages||!s.objects?.length||!!draft;
+ const sim=s.simulator;
+ showPairing(locked&&(!sim||sim.ready)?s:null);
+ el('runtime').hidden=!sim;
+ el('sim-status').textContent=sim?.detail||'';
+ el('launch').hidden=s.phase!=='ready';
+ el('shutdown').hidden=el('launch-help').hidden=s.phase==='running';
+ el('launch').disabled=el('shutdown').disabled=!!sim?.busy;
+ el('eye').disabled=locked||!s.clockAvailable;
+ el('clock').textContent=s.clockAvailable?'Clock offset only. No gaze recording.':'Start console with --smart-eye-host to enable.';
+ const k=JSON.stringify([s.id,s.phase,s.confirmed]);
+ if(reviewKey!==k){
+   if(!draft)draw(s);
+   reviewKey=k;el('review').replaceChildren();
+   if(!packages)(s.objects||[]).forEach((o,index)=>{
+     const b=document.createElement('button');
+     b.textContent=(s.confirmed.includes(index)?'Confirmed ':'Confirm ')+(index+1)+' '+o.model+' ('+o.x.toFixed(2)+', '+o.y.toFixed(2)+')';
+     b.disabled=s.phase!=='running'||s.confirmed.includes(index);
+     b.onclick=run(()=>call('confirm',{index}));el('review').append(b)
+   })
+ }
+ el('score').textContent=s.scoreboard?'Confirmed '+s.scoreboard.confirmed+(s.scoreboard.score===null?'':' | Points '+s.scoreboard.score):'';
+ const m=s.mission;
+ const dollars=n=>n==null?'unverified':'$'+(n/100).toFixed(2);
+ el('mission-status').textContent=m
+   ? 'Packages '+m.found+' · Decoys '+m.decoys+' · Gain '+dollars(m.gain_cents)+' · Loss '+dollars(m.loss_cents)+' · Net '+dollars(m.net_cents)+' · Robots observed '+m.observed_robots+' · Exited '+m.exited.length+
+     (m.missing_robots.length?' · Missing simulator positions for '+m.missing_robots.join(', '):'')
+   : packages?'Collection requires matching simulator positions. Manual confirmation is disabled.':'';
+ el('state').textContent={
+   idle:'Prepare a scenario to get the dashboard pairing code.',
+   ready:sim&&!sim.ready?sim.detail:s.delivery==='pending'?'Participant checked in':'Ready to pair',
+   running:'Recording · '+s.remaining+' s remaining',
+   ended:'Recording ended · Participant delivery '+s.delivery,
+   error:'Trial storage or integrity check failed. Preserve the session folder for recovery.'
+ }[s.phase]||s.phase;
+ for(const [id,allowed] of Object.entries({prepare:['idle','ended'],cancel:['ready'],start:['ready'],stop:['running'],tag:['running'],save:['ended'],csv:['ended']})){
+   el(id).disabled=!allowed.includes(s.phase);
+   el(id).hidden=el(id).disabled;
+ }
+ if(sim?.busy)el('cancel').disabled=true;
+ if(sim?!sim.ready:packages)el('start').disabled=true;
+ if(m?.interrupted)el('mission-status').textContent+=' · Simulator stream interrupted. Score incomplete.';
+}
+async function poll(){
+ if(busy)return;
+ const before=revision;
+ try{
+   const s=await call('status');
+   if(before===revision)render(s);
+ }catch(err){
+   if(before!==revision)return;
+   showPairing(null);
+   form.hidden=el('controls').hidden=el('target-review').hidden=el('preview').hidden=true;
+   reviewKey='';
+   el('state').textContent='Disconnected. '+err.message;
+ }
+}
+function run(fn){
+ return async e=>{
+   e.preventDefault();
+   if(busy)return;
+   busy=true;
+   form.inert=el('editor').inert=true;
+   revision++;
+   el('message').textContent='';
+   try{
+     await fn(e);
+   }catch(err){
+     el('message').textContent=err.message;
+     el('message').scrollIntoView({block:'center'});
+   }finally{
+     form.inert=el('editor').inert=false;
+     busy=false;
+     await poll();
+   }
+ }
+}
+function configuration(){
+ const data=Object.fromEntries(new FormData(el('setup')));
+ for(const k of ['robots','layout','duration','width','depth','count','seed','drain','at','recovery','battery','points'])data[k]=data[k]===''||data[k]===undefined?null:Number(data[k]);
+ data.eye=el('eye').checked;data.fault=data.fault||null;data.furnished=data.furnished==='yes';
+ if(el('placement').value==='Manual'){
+   const rows=el('positions').value.trim();
+   data.positions=rows?rows.split(/\r?\n/).map(line=>line.split(',').map(x=>x.trim()?Number(x):null)):[];
+   if(data.positions.length!==data.count||data.positions.some(p=>p.length!==2||!p.every(Number.isFinite)))throw Error('Enter one x,y pair per target.')
+ }
+ return {...data,moves};
+}
+function drawDraft(){
+ if(!draft)return;
+ draw({...draft,mission_settings:missionSettings(true)});
+ const items=el('item').options;
+ draft.objects.forEach((o,i)=>{
+   const type=el('mission').checked?(el('kind-'+i).value||'unassigned'):null;
+   items[draft.geometry.starts.length+i].textContent=(type?'Package '+(i+1)+' · '+type:'Target '+(i+1))+' · '+o.model;
+ });
+ const [kind,n]=el('item').value.split('_');
+ const [x,y]=kind==='robot'?draft.geometry.starts[n]:[draft.objects[n].x,draft.objects[n].y];
+ el('move-x').value=x;el('move-y').value=y;
+ const c=el('plan').getContext('2d');
+ c.save();c.beginPath();c.arc(390+x*28,390-y*28,23,0,2*Math.PI);
+ c.strokeStyle='white';c.lineWidth=3;c.stroke();c.restore();
+}
+async function preview(proposed){
+ const data=configuration();
+ const snapshot=JSON.stringify(data);
+ const response=await call('preview',{...data,moves:proposed});
+ if(snapshot!==JSON.stringify(configuration()))throw Error('Settings changed during preview. Preview again.');
+ const select=el('item'), selected=select.value;
+ draft=response;
+ moves=proposed;
+ select.replaceChildren();
+ draft.geometry.starts.forEach((_,i)=>select.add(new Option('Robot '+i,'robot_'+i)));
+ draft.objects.forEach((o,i)=>select.add(new Option('','target_'+i)));
+ if([...select.options].some(o=>o.value===selected))select.value=selected;
+ el('editor').hidden=false;
+ el('plan').classList.add('editable');
+ el('placement-note').textContent=Object.keys(moves).length+' adjusted positions. Prepare scenario saves these positions.';
+ el('edit-status').textContent='Position checks passed. Use Prepare scenario to save.';
+ drawDraft();
+}
+el('preview-button').onclick=run(async()=>{
+ await preview(moves);
+ el('preview').scrollIntoView({block:'start'});
+});
+el('item').onchange=drawDraft;
+el('back').onclick=()=>el('preview-button').scrollIntoView({block:'start'});
+el('reset-moves').onclick=run(()=>preview({}));
+async function place(x,y){
+ if(!draft)return;
+ try{
+   if(!Number.isFinite(x)||!Number.isFinite(y))throw Error('Enter x and y in metres.');
+   await preview({...moves,[el('item').value]:[x,y]});
+ }catch(err){
+   el('edit-status').textContent=err.message+'. The previous valid position is still selected.';
+   drawDraft();
+ }
+}
+el('move').onclick=run(()=>place(el('move-x').valueAsNumber,el('move-y').valueAsNumber));
+el('plan').onclick=run(e=>{
+ if(!draft)return;
+ const rect=el('plan').getBoundingClientRect();
+ const x=((e.clientX-rect.left)*780/rect.width-390)/28;
+ const y=(390-(e.clientY-rect.top)*780/rect.height)/28;
+ return place(Number(x.toFixed(2)),Number(y.toFixed(2)));
+});
+el('setup').onsubmit=run(async()=>{
+ const data=configuration();
+ data.mission=missionSettings();
+ if(data.fault&&!(data.at<data.recovery&&data.recovery<=data.duration))throw Error('Outage must end after its start and within the trial.');
+ if(data.drain&&data.battery===null)throw Error('Enter the starting battery.');
+ lastPrepared=await call('prepare',data);
+ el('label').value='';
+ window.scrollTo(0,0);
+});
+el('cancel').onclick=run(()=>call('cancel'));
+for(const name of ['start','stop','tag','launch','shutdown'])el(name).onclick=run(()=>call(name,{label:el('label').value}));
+el('csv').onclick=run(async()=>{
+ const result=await call('csv'),a=document.createElement('a');
+ a.download=result.id+'.csv';
+ a.href=URL.createObjectURL(new Blob(['\uFEFF',result.csv],{type:'text/csv;charset=utf-8'}));
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+});
+el('save').onclick=run(async()=>{
+ const result=await call('export'),a=document.createElement('a');
+ a.download=JSON.parse(result.body).id+'.json';
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(result)],{type:'application/json'}));
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+});
+if(!key){
+ el('state').textContent='Reopen the full URL printed by the experimenter console, including the part after #.';
+}else{
+ poll();setInterval(poll,1000);
+}
+</script>
+<script src="/preview.js"></script>
+</html>

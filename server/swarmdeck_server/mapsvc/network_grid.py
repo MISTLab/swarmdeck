@@ -10,7 +10,7 @@ from .grid_meta import GridMeta
 
 NO_DATA = 255
 EXPAND_MARGIN_M = 3.0
-MAX_SIDE_M = 400.0
+MAX_SIDE_M = 1000.0
 MAX_CELL_WEIGHT = 6.0
 
 

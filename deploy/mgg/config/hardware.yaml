@@ -3,6 +3,7 @@
 # Sensor FOV is a gain-scoring model; mapping uses the actual sensor TF.
 /**/mggplanner_node:
   ros__parameters:
+    communication_range: 0.0
     map:
       resolution: 0.15
       max_range: 20.0
@@ -103,12 +104,12 @@
       GridGraphLocal:
         type: kCuboid
         min_val:
-        - -6.0
-        - -6.0
+        - -7.5
+        - -7.5
         - -0.2
         max_val:
-        - 6.0
-        - 6.0
+        - 7.5
+        - 7.5
         - 0.3
         resolution:
         - 0.4
@@ -167,10 +168,14 @@
       bound_mode: kExtremeBound
       exp_sensor_list:
       - VLP16
+      v_max: 1.5
+      path_clearance_margin: 0.4
+      ground_gain_angular_resolution_deg: 7.5
+      ground_gain_max_range: 10.0
       edge_length_min: 0.05
       edge_length_max: 1.2
       edge_overshoot: 0.0
-      num_vertices_max: 500
+      num_vertices_max: 800
       num_edges_max: 10000
       num_loops_cutoff: 2000
       num_loops_max: 200000
@@ -182,8 +187,9 @@
       augment_free_voxels_time: 1
       free_frustum_before_planning: false
       use_ray_model_for_volumetric_gain: true
-      path_length_penalty: 0.07
-      path_direction_penalty: 0.3
+      # exp(-penalty * route length): 0.25 keeps 8 percent of a leaf's gain
+      # through a 10 m route and 47 percent through 3 m (see the Bistro config).
+      path_length_penalty: 0.25
       hanging_vertex_penalty: 5.0
       exp_gain_voxel_size: 0.5
       occupied_voxel_gain: 0.0
@@ -192,9 +198,13 @@
       nonuniform_ray_cast: true
       ray_cast_step_size_multiplier: 1.0
       freespace_cloud_enable: false
-      leafs_only_for_volumetric_gain: false
+      # Gain is what the planner spends its time on: with clustering at 0.2 m
+      # on a 0.5 m lattice nothing clustered and a 700-vertex lattice cost
+      # 4.0 s per request in simulation (2026-09-17). Leaves are where
+      # exploration goes next.
+      leafs_only_for_volumetric_gain: true
       cluster_vertices_for_gain: true
-      clustering_radius: 0.2
+      clustering_radius: 1.0
       build_grid_local_graph: true
       max_ground_height: 0.3
       robot_height: 0.2
@@ -212,7 +222,6 @@
       global_frame_id: map
       global_path_inclination_check: true
       go_home_if_fully_explored: true
-      geofence_checking_enable: false
     AdaptiveObbParams:
       type: kPca
       local_pointcloud_range: 40.0

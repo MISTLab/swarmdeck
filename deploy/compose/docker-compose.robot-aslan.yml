@@ -22,13 +22,39 @@ x-aslan-stack: &aslan-stack
     LD_LIBRARY_PATH: "/usr/local/lib:${LD_LIBRARY_PATH:-}"
     RMW_IMPLEMENTATION: rmw_fastrtps_cpp
     # Raises the FastDDS shared-memory segment from its 512 KiB default to
-    # 16 MB. A 1.57 MB /ouster/points sample does not fit the default, which
-    # held the cloud to 2-5 Hz against a configured 10 Hz and starved
-    # SuperOdometry with it. See deploy/dds/fastdds_large_data.xml.
-    FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+    # 16 MB and confines single-robot UDPv4 traffic to 127.0.0.1 so SPDP
+    # multicast never floods the ad-hoc mesh (eno1) or Ouster VLAN (eno1.2).
+    # See deploy/dds/fastdds_local_large_data.xml.
+    FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
   restart: unless-stopped
 
 services:
+  # Onboard peer mapping (profile peer_mapping): aslan's Swarm-SLAM peer and
+  # MOLA sidecar, with OAK-D Pro colorization and Bunker Mini self-mask
+  # defaulted so they cannot silently drop if an env file omits them.
+  peer_mapping:
+    extends:
+      file: docker-compose.robot-peer.yml
+      service: peer_mapping
+    profiles: [peer_mapping]
+    restart: unless-stopped
+    environment:
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_peer_eno1_interop.xml
+      SWARMDECK_HARDWARE_BOOT_ACK: "true"
+      SWARMDECK_COLOR_TOPIC: "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}"
+      SWARMDECK_DEPTH_TOPIC: "${SWARMDECK_DEPTH_TOPIC:-/oak/stereo/image_raw}"
+      SWARMDECK_COLOR_INFO_TOPIC: "${SWARMDECK_COLOR_INFO_TOPIC:-/oak/rgb/camera_info}"
+      SWARMDECK_COLOR_FRAME: "${SWARMDECK_COLOR_FRAME:-oak_rgb_camera_optical_frame}"
+      SWARMDECK_COLOR_FRAME_CONVENTION: "${SWARMDECK_COLOR_FRAME_CONVENTION:-optical}"
+      SWARMDECK_SELF_MASK_BOX: "${SWARMDECK_SELF_MASK_BOX:--0.73,0.41,-0.45,0.45,-0.53,0.35}"
+
+  peer_mola_mapping:
+    extends:
+      file: docker-compose.robot-peer.yml
+      service: peer_mola_mapping
+    profiles: [peer_mapping]
+    restart: unless-stopped
+
   # Planner and PCI stay onboard; only operator commands cross the fleet link.
   mgg:
     build:
@@ -40,11 +66,18 @@ services:
     environment:
       ROS_DOMAIN_ID: *ros_domain
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_jazzy_humble_interop.xml
+      SWARMDECK_PEER_DDS_PROFILE: /app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml
       SWARMDECK_ROBOT_ID: aslan_0
       SWARMDECK_ROBOT_CONFIG: /app/swarmdeck/adapters/adapter_ros2/config/aslan_bunker.yaml
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:-}"
+      SWARMDECK_PEER_NAMES: '${SWARMDECK_PEER_NAMES:-["aslan_0"]}'
+      SWARMDECK_PEER_DOMAIN_ID: "${SWARMDECK_PEER_DOMAIN_ID:-}"
+      SWARMDECK_MAPS_ROOT: /maps
+      SWARMDECK_PLANNER_RESOLUTION_M: "${SWARMDECK_PLANNER_RESOLUTION_M:-}"
     volumes:
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - onboard_peer_maps:/maps:ro
     command:
       - bash
       - -lc
@@ -85,6 +118,7 @@ services:
       - >-
         export LD_LIBRARY_PATH=/usr/local/lib:$${LD_LIBRARY_PATH:-} &&
         . /aslan_overlay/setup.bash &&
+        until python3 -c "import urllib.request; urllib.request.urlopen('http://192.168.2.118/api/v1/sensor/metadata/sensor_info', timeout=2).read()" >/dev/null 2>&1; do echo '[lidar] waiting for Ouster 192.168.2.118...'; sleep 2; done &&
         ros2 launch
         /app/swarmdeck/adapters/adapter_ros2/launch/aslan_bunker.launch.py
         start_base:=false
@@ -100,7 +134,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /aslan_overlay/setup.sh 2>/dev/null || true &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/ouster/points'
@@ -110,13 +144,9 @@ services:
       start_period: 15s
     restart: unless-stopped
 
-  slam:
+  vectornav:
     <<: *aslan-stack
-    container_name: swarmdeck-aslan-slam
-    runtime: nvidia
-    depends_on:
-      lidar:
-        condition: service_healthy
+    container_name: swarmdeck-aslan-vectornav
     command:
       - bash
       - -c
@@ -128,21 +158,54 @@ services:
         /app/swarmdeck/adapters/adapter_ros2/launch/aslan_bunker.launch.py
         start_base:=false
         start_lidar:=false
-        start_slam:=true
-        start_imu:=true
+        start_slam:=false
         start_vectornav:=${ASLAN_START_VECTORNAV:-true}
-        imu_topic:=${ASLAN_IMU_TOPIC:-/vectornav/imu}
-        config_file:=/app/swarmdeck/adapters/adapter_ros2/config/${ASLAN_SUPERODOM_CONFIG:-aslan_superodom.yaml}
-        calibration_file:=/app/swarmdeck/adapters/adapter_ros2/config/${ASLAN_SUPERODOM_CALIB:-aslan_superodom_calibration.yaml}
+
+  # Aslan's odometry (/laser_odometry): UltraFusion (swarmdeck-ultrafusion:local),
+  # Fast-LIVO2 (swarmdeck-fast-livo2:local), or SuperOdometry (bunker:dev),
+  # selected by ASLAN_ODOMETRY_BACKEND.
+  slam:
+    image: ${ASLAN_ODOMETRY_IMAGE:-swarmdeck-ultrafusion:local}
+    container_name: swarmdeck-aslan-slam
+    network_mode: host
+    ipc: host
+    privileged: true
+    runtime: nvidia
+    depends_on:
+      lidar:
+        condition: service_healthy
+      vectornav:
+        condition: service_started
+    volumes:
+      - /dev:/dev
+      - ${ASLAN_MIST_WS:-/ssd/mist_ws_ros2}:/workspace:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/docker/ultrafusion:/uf_cfg:ro
+      - ${ASLAN_OVERLAY:-/ssd/swarmdeck/.aslan_ros}/install:/aslan_overlay:ro
+    environment:
+      ROS_DOMAIN_ID: *ros_domain
+      LD_LIBRARY_PATH: "/usr/local/lib:${LD_LIBRARY_PATH:-}"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      ASLAN_ODOMETRY_BACKEND: ${ASLAN_ODOMETRY_BACKEND:-ultrafusion}
+      ASLAN_ULTRAFUSION_MODE: ${ASLAN_ULTRAFUSION_MODE:-lvwio}
+      ASLAN_IMU_TOPIC: ${ASLAN_IMU_TOPIC:-/vectornav/imu}
+      ASLAN_SUPERODOM_CONFIG: ${ASLAN_SUPERODOM_CONFIG:-aslan_superodom.yaml}
+      ASLAN_SUPERODOM_CALIB: ${ASLAN_SUPERODOM_CALIB:-aslan_superodom_calibration.yaml}
+    command:
+      - bash
+      - /app/swarmdeck/adapters/adapter_ros2/launch/aslan_odometry.sh
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
+          . /uf_ws/install/setup.sh 2>/dev/null || true &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
           . /aslan_overlay/setup.sh 2>/dev/null || true &&
-          pgrep -f '^/aslan_overlay/lib/super_odometry/imu_preintegration_node( |$)' >/dev/null &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/laser_odometry'
       interval: 20s
       timeout: 12s
@@ -150,7 +213,7 @@ services:
       start_period: 15s
     restart: unless-stopped
 
-  # SuperOdometry publishes /laser_odometry but not map -> base TF. Despite
+  # SuperOdometry publishes /laser_odometry but not continuous odometry -> base TF. Despite
   # naming os_lidar as the message child, its pose is the physical-forward
   # frame; aslan.launch.py adds the measured pi-yaw edge to raw os_lidar.
   # Same host-side bridge Aslan already runs as swarmdeck-aslan-odom-tf.
@@ -164,9 +227,12 @@ services:
       - slam
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -178,13 +244,15 @@ services:
       - -p
       - odom_topic:=/laser_odometry
       - -p
-      - parent_frame:=map
+      - navigation_frame:=map
       - -p
       - child_frame:=aslan_base_link
       - -p
-      - planar:=true
+      - planar:=false
       - -p
-      - use_receive_time:=true
+      - use_receive_time:=${ASLAN_ODOM_TF_RECEIVE_TIME:-false}
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
 
@@ -209,9 +277,9 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       # footprint_cloud_to_scan reads the 1.57 MB /ouster/points RELIABLE, so it
       # needs the same enlarged segment as the writer. See the lidar service.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     # publish_odom_tf:=false because the odom_tf service above already
-    # broadcasts map -> os_lidar. Same split as Botman: keep one bridge
+    # broadcasts continuous navigation -> os_lidar. Same split as Botman: keep one bridge
     # independent of Nav2 so costmaps still get a pose if Nav2 restarts,
     # and keep Nav2 from starting a second broadcaster for that same edge.
     command:
@@ -226,24 +294,25 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /nav_ws/install/setup.sh &&
-          timeout --signal=SIGINT --kill-after=1s 4s ros2 action list | grep -qx '/aslan_0/navigate_to_pose' &&
-          timeout --signal=SIGINT --kill-after=1s 4s ros2 lifecycle get /aslan_0/bt_navigator | grep -q '^active'
+          timeout --signal=SIGINT --kill-after=1s 4s ros2 action list | grep -qx '/aslan_0/follow_path' &&
+          timeout --signal=SIGINT --kill-after=1s 4s ros2 lifecycle get /aslan_0/controller_server | grep -q '^active'
       interval: 20s
       timeout: 12s
       retries: 12
       start_period: 20s
     restart: unless-stopped
 
-  # bunker:dev already has rclpy. websockets is a one-time --user install into
-  # /ssd/swarmdeck/.aslan_pip (the Jetson pip index does not carry it):
-  #   docker run --rm --entrypoint pip3 \
-  #     -v /ssd/swarmdeck/.aslan_pip:/root/.local bunker:dev \
-  #     install --user --index-url https://pypi.org/simple websockets==10.4
+  # Uses swarmdeck-robot-ros2:local (matching Botman and the media service) so
+  # adapter_ros2.py has MGG v2 mgg_msgs, swarmdeck_protocol, and websockets
+  # compiled in. bunker_msgs (/bunker_status) degrades gracefully if absent.
   adapter:
-    image: bunker:dev
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.robot-ros2
+    image: swarmdeck-robot-ros2:local
     container_name: swarmdeck-aslan-adapter
     depends_on:
       lidar:
@@ -258,31 +327,78 @@ services:
         condition: service_started
       oak_mount_tf:
         condition: service_started
+      ouster_mount_tf:
+        condition: service_started
     network_mode: host
     ipc: host
     volumes:
-      - ${ASLAN_MIST_WS:-/ssd/mist_ws_ros2}:/workspace:ro
-      # `/app/swarmdeck`, matching every other robot and the `aslan-stack`
-      # anchor above. This service used to mount the repo at `/app` instead,
-      # which is why aslan alone needed different paths in its command.
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
-      - ${ROBOT_REPO:-/ssd/swarmdeck}/.aslan_pip:/root/.local:ro
+      - ${ASLAN_MIST_WS:-/ssd/mist_ws_ros2}:/workspace:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
       SWARMDECK_DETECTOR_URL: http://127.0.0.1:8091
-      SWARMDECK_ODOMETRY_BACKEND: ${ASLAN_ODOMETRY_BACKEND:-superodometry}
+      SWARMDECK_ODOMETRY_BACKEND: ${ASLAN_ODOMETRY_BACKEND:-ultrafusion}
+      PYTHONPATH: "/app/swarmdeck/adapters/protocol:/app/swarmdeck:/app/adapters/protocol:/app:/opt/swarmdeck-mgg-msgs/local/lib/python3.10/dist-packages:/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages"
     command:
-      - python3
-      - /app/swarmdeck/adapters/adapter_ros2/adapter_ros2.py
-      - --robot-id
-      - aslan_0
-      - --config
-      - /app/swarmdeck/adapters/adapter_ros2/config/aslan_bunker.yaml
-      - --host
-      - "${BACKEND_HOST:?set BACKEND_HOST to the SwarmDeck operator host}"
-      - --port
-      - "${BACKEND_PORT:-8080}"
+      - bash
+      - -c
+      - >-
+        if [ -d /workspace/install/bunker_msgs ]; then
+        export PYTHONPATH="/workspace/install/bunker_msgs/local/lib/python3.10/dist-packages:$${PYTHONPATH:-}";
+        export LD_LIBRARY_PATH="/workspace/install/bunker_msgs/lib:$${LD_LIBRARY_PATH:-}";
+        export AMENT_PREFIX_PATH="/workspace/install/bunker_msgs:$${AMENT_PREFIX_PATH:-}";
+        fi &&
+        exec python3 /app/swarmdeck/adapters/adapter_ros2/adapter_ros2.py
+        --robot-id aslan_0
+        --config /app/swarmdeck/adapters/adapter_ros2/config/aslan_bunker.yaml
+        --host "${BACKEND_HOST:?set BACKEND_HOST to the SwarmDeck operator host}"
+        --port "${BACKEND_PORT:-8080}"
+    restart: unless-stopped
+
+  # The peer reads its scans in os_lidar and its pose in aslan_base_link, so
+  # it needs aslan_base_link -> os_sensor (the Ouster driver publishes only
+  # os_sensor -> os_lidar). Check:
+  #   ros2 run tf2_ros tf2_echo aslan_base_link os_lidar
+  #   -> Translation [0, 0, 0], Rotation quaternion [0, 0, 1, 0]
+  ouster_mount_tf:
+    image: swarmdeck-robot-ros2:local
+    container_name: swarmdeck-aslan-ouster-tf
+    depends_on:
+      lidar:
+        condition: service_started
+    network_mode: host
+    ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
+    environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
+    command:
+      - ros2
+      - run
+      - tf2_ros
+      - static_transform_publisher
+      - --x
+      - "${ASLAN_OUSTER_X:-0.0}"
+      - --y
+      - "${ASLAN_OUSTER_Y:-0.0}"
+      - --z
+      - "${ASLAN_OUSTER_Z:--0.03618}"
+      - --qx
+      - "0"
+      - --qy
+      - "0"
+      - --qz
+      - "0"
+      - --qw
+      - "1"
+      - --frame-id
+      - aslan_base_link
+      - --child-frame-id
+      - os_sensor
     restart: unless-stopped
 
   # Same OAK-D RGB-D profile as Botman. depthai_ros_driver must be in the
@@ -314,9 +430,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -360,6 +479,7 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - python3
       - /app/swarmdeck/adapters/media/ros2_rtsp.py
@@ -400,3 +520,4 @@ services:
 
 volumes:
   duck_detector_models:
+  onboard_peer_maps:

@@ -1,0 +1,68 @@
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -84,6 +84,10 @@
+   }
+   backend_noise_.odometry(0.0);  // Validate configured floors before callbacks.
+   backend_noise_.closure();
++  // Declare the frontend setting here too so ROS YAML overrides are visible
++  // to backend evidence. Missing configuration remains explicitly unknown.
++  if (!node_->has_parameter("frontend.registration_min_inliers"))
++    node_->declare_parameter<int>("frontend.registration_min_inliers", -1);
+ 
+   {
+     const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.translation_floor_m", gate_parameters_.translation_floor);
+@@ -1180,7 +1184,8 @@
+     logger_->start_timer();
+   }
+   try{
+-    auto gated = gate_inter_robot_closures(*input_graph, gate_parameters_);
++    const auto frontend_min_inliers = node_->get_parameter("frontend.registration_min_inliers").as_int();
++    auto gated = gate_inter_robot_closures(*input_graph, gate_parameters_, frontend_min_inliers);
+     pre_solve_complete = true;
+     graph = boost::make_shared<gtsam::NonlinearFactorGraph>(gated.graph);
+     joint_initial = boost::make_shared<gtsam::Values>(gated.reference);
+@@ -1218,7 +1223,8 @@
+         optimizer(*graph, *joint_initial, params);
+     result = optimizer.optimize();
+     closure_diagnostics_json_ = closure_diagnostics(*graph, optimizer.getWeights(),
+-                                                    gated.decisions, gated.pre_solve_ms, gated.trusted_diagnostics);
++                                                    gated.decisions, gated.pre_solve_ms, gated.trusted_diagnostics,
++                                                    gnc_configuration(*graph, optimizer, frontend_min_inliers));
+     optimization_succeeded_ = true;
+   }
+   catch (const std::exception &e)
+--- a/cslam/include/cslam/back_end/inter_robot_gate.h
++++ b/cslam/include/cslam/back_end/inter_robot_gate.h
+@@ -51,7 +51,8 @@
+ // Recomputed from measurements only on every changed graph. No optimizer-local
+ // admission history or per-robot optimized values can bias an election.
+ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& input,
+-                                           const GateParameters& params) {
++                                           const GateParameters& params,
++                                           int frontend_min_inliers = -1) {
+   using Between = gtsam::BetweenFactor<gtsam::Pose3>;
+   const auto start = std::chrono::steady_clock::now();
+   GateResult result;
+@@ -177,7 +178,8 @@
+   robust_params.setKnownInliers(known);
+   gtsam::GncOptimizer<decltype(robust_params)> pre_solver(trusted, seed, robust_params);
+   result.reference = pre_solver.optimize();
+-  result.trusted_diagnostics = closure_diagnostics(trusted, pre_solver.getWeights());
++  result.trusted_diagnostics = closure_diagnostics(trusted, pre_solver.getWeights(),
++      "[]", 0.0, "{}", gnc_configuration(trusted, pre_solver, frontend_min_inliers));
+   result.pre_solve_ms = std::chrono::duration<double,std::milli>(
+       std::chrono::steady_clock::now()-start).count();
+   auto path_length = [&](gtsam::Key from, gtsam::Key to) {
+@@ -241,7 +243,11 @@
+     if (i) log << ',';
+     log << '{'; diagnostic_keys(log,candidates[i].key1(),candidates[i].key2());
+     log << ",\"stamp_ns\":" << candidates[i].stamp_ns
+-        << ",\"decision\":\"" << decisions[i] << "\",\"translation_error_m\":" << diagnostic_number(translation[i])
++        << ",\"decision\":\"" << decisions[i] << "\",\"first_link\":"
++        << (decisions[i] == "first_link" ? "true" : "false")
++        << ",\"independently_verified\":"
++        << (decisions[i] == "admitted" || decisions[i] == "pcm_admitted" ? "true" : "false")
++        << ",\"translation_error_m\":" << diagnostic_number(translation[i])
+         << ",\"rotation_error_rad\":" << diagnostic_radians(rotation[i]) << ",\"graph_path_m\":" << diagnostic_number(paths[i])
+         << ",\"translation_bound_m\":" << diagnostic_number(tb[i]) << ",\"rotation_bound_rad\":" << diagnostic_radians(rb[i]) << '}';
+     if (decisions[i] == "admitted" || decisions[i] == "pcm_admitted") result.graph.push_back(candidates[i]);

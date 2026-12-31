@@ -3,7 +3,11 @@
 import math
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -28,11 +32,11 @@ _SCAN_TOPIC = "/botman_nav_scan"
 # nav.launch.py's RewrittenYaml always overwrites robot_radius / footprint /
 # inflation_radius. Omitting them here silently installs the Scout-sized
 # 0.422 m default, which is how this stack ended up reverse-only.
-_BUNKER_HALF_L = 1.023 / 2.0
-_BUNKER_HALF_W = 0.778 / 2.0
-# Tape measured 2026-09-03 and confirmed identical on both Bunkers.
-# Was 0.150, which understated the rear overhang by 10 mm.
-_LIDAR_X = 0.160
+_BUNKER_HALF_L = 0.680 / 2.0
+_BUNKER_HALF_W = 0.600 / 2.0
+# Lidar sits 0.120 m ahead of the Bunker Mini chassis center (front +0.230 m,
+# rear -0.470 m, matching Aslan's Bunker Mini and bunker.yaml).
+_LIDAR_X = 0.120
 _FRONT = _BUNKER_HALF_L - _LIDAR_X
 _REAR = -_BUNKER_HALF_L - _LIDAR_X
 _BUNKER_FOOTPRINT = (
@@ -54,10 +58,41 @@ _OBSTACLE_MAX_HEIGHT = 1.800 - _LIDAR_HEIGHT
 _SELF_FILTER_PADDING = 0.050
 
 
+def nav2_include(context):
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    package_share = FindPackageShare("swarmdeck_nav")
+    # Controller-only MPPI over MGG's terrain layer.
+    params_file = "botman_nav2_params_v2.yaml"
+    nav2 = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([package_share, "launch", "nav.launch.py"])
+        ),
+        launch_arguments={
+            "namespace": "botman_0",
+            "use_sim_time": use_sim_time,
+            "params_file": PathJoinSubstitution([package_share, "config", params_file]),
+            # Botman's drivers are not namespaced and publish the global TF
+            # graph. The Nav2 nodes remain namespaced to avoid name collisions.
+            "tf_topic": "/tf",
+            "tf_static_topic": "/tf_static",
+            "robot_base_frame": _BASE_FRAME,
+            "obstacle_scan_topic": _SCAN_TOPIC,
+            "obstacle_sensor_frame": _SCAN_FRAME,
+            "robot_radius": _BUNKER_RADIUS,
+            "inflation_radius": "0.55",
+            "footprint": _BUNKER_FOOTPRINT,
+            # Nav2 never writes the Bunker driver's /cmd_vel directly. The
+            # hardware adapter relays this final output only for an active goal.
+            "controller_cmd_vel_topic": "cmd_vel_nav_raw",
+            "output_cmd_vel_topic": "cmd_vel_nav",
+        }.items(),
+    )
+    return [nav2]
+
+
 def generate_launch_description() -> LaunchDescription:
     use_sim_time = LaunchConfiguration("use_sim_time")
     publish_odom_tf = LaunchConfiguration("publish_odom_tf")
-    package_share = FindPackageShare("swarmdeck_nav")
 
     odometry_tf = Node(
         package="swarmdeck_nav",
@@ -69,12 +104,9 @@ def generate_launch_description() -> LaunchDescription:
             {
                 "use_sim_time": use_sim_time,
                 "odom_topic": "/laser_odometry",
-                "parent_frame": "map",
+                "navigation_frame": "map",
                 "child_frame": _BASE_FRAME,
-                "planar": True,
-                # SuperOdometry arrives about 0.7 s behind wall time while the
-                # Ouster scan arrives about 0.1 s behind. Stamp the relayed TF
-                # on receipt so the scan-only costmaps can transform live data.
+                "planar": False,
                 "use_receive_time": True,
             }
         ],
@@ -134,35 +166,6 @@ def generate_launch_description() -> LaunchDescription:
         ],
     )
 
-    nav2 = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            PathJoinSubstitution([package_share, "launch", "nav.launch.py"])
-        ),
-        launch_arguments={
-            "namespace": "botman_0",
-            "use_sim_time": use_sim_time,
-            "params_file": PathJoinSubstitution(
-                [package_share, "config", "botman_nav2_params.yaml"]
-            ),
-            # Botman's drivers are not namespaced and publish the global TF
-            # graph. The Nav2 nodes remain namespaced to avoid name collisions.
-            "tf_topic": "/tf",
-            "tf_static_topic": "/tf_static",
-            "robot_base_frame": _BASE_FRAME,
-            "obstacle_scan_topic": _SCAN_TOPIC,
-            "obstacle_sensor_frame": _SCAN_FRAME,
-            "robot_radius": _BUNKER_RADIUS,
-            # Keep the physical Bunker footprint, but use the requested
-            # 0.50 m obstacle-inflation margin instead of the old 0.90 m.
-            "inflation_radius": "0.50",
-            "footprint": _BUNKER_FOOTPRINT,
-            # Nav2 never writes the Bunker driver's /cmd_vel directly. The
-            # hardware adapter relays this final output only for an active goal.
-            "controller_cmd_vel_topic": "cmd_vel_nav_raw",
-            "output_cmd_vel_topic": "cmd_vel_nav",
-        }.items(),
-    )
-
     return LaunchDescription(
         [
             DeclareLaunchArgument("use_sim_time", default_value="false"),
@@ -173,6 +176,6 @@ def generate_launch_description() -> LaunchDescription:
             odometry_tf,
             lidar_frame,
             obstacle_scan,
-            nav2,
+            OpaqueFunction(function=nav2_include),
         ]
     )

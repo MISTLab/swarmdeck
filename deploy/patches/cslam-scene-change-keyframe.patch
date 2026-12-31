@@ -1,0 +1,167 @@
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -59,6 +59,9 @@
+         self.nb_local_keyframes = 0
+         self.previous_keyframe = None
+         self.previous_odom = None
++        self.previous_scene_signature = None
++        self.previous_keyframe_stamp = None
++        self.scene_keyframes_since_motion = 0
+ 
+         if self.params["evaluation.enable_logs"]:
+             self.log_publisher = self.node.create_publisher(
+@@ -147,6 +150,65 @@
+         """
+         return (odom0.pose.pose.position.x - odom1.pose.pose.position.x)**2 + (odom0.pose.pose.position.y - odom1.pose.pose.position.y)**2 + (odom0.pose.pose.position.z - odom1.pose.pose.position.z)**2
+ 
++    @staticmethod
++    def odom_yaw(odom):
++        """Heading of an odometry message about the vertical axis, radians."""
++        q = odom.pose.pose.orientation
++        return float(np.arctan2(2.0 * (q.w * q.z + q.x * q.y),
++                                1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
++
++    @staticmethod
++    def scene_signature(points, bins, yaw=0.0, max_range_m=float("inf")):
++        """Minimum planar range per azimuth bin, inf where a bin is empty.
++
++        Returns beyond `max_range_m` are left out: what this rule is for is
++        the ground and the bodies right next to a parked robot, and a fleet
++        driving through a 30 m field of view would otherwise change a few
++        sectors every scan (a parked Spot took a keyframe every 5 s for two
++        hours and its map outgrew the planner's point budget, 2026-09-18).
++
++        Bins are laid out in the odometry frame: `yaw` is the robot's heading
++        in that frame and the sensor-frame azimuths are rotated by it before
++        binning, so turning in place under a 360 degree lidar leaves the
++        signature alone. Measured on a Bistro keyframe, a 5 degree yaw in the
++        sensor frame already moved four of 72 sectors by more than 0.5 m, and
++        a robot dithering in yaw took a keyframe every `min_period_s`.
++        """
++        signature = np.full(bins, np.inf)
++        if points is None or len(points) == 0:
++            return signature
++        # Not the floor: its nearest ring (0.8 m from a Scout's lidar, 1.25 m
++        # from a Bunker's) is every bin's minimum, so a neighbour standing
++        # behind it and driving off changed nothing (2026-10-19).
++        points = np.asarray(points, dtype=float)
++        points = points[points[:, 2] > -0.25]
++        if len(points) == 0:
++            return signature
++        xy = points[:, :2]
++        ranges = np.hypot(xy[:, 0], xy[:, 1])
++        finite = np.isfinite(ranges) & (ranges > 0.0) & (ranges <= max_range_m)
++        if not finite.any():
++            return signature
++        azimuth = np.arctan2(xy[finite, 1], xy[finite, 0]) + yaw
++        index = np.floor((azimuth + np.pi) / (2.0 * np.pi) * bins).astype(int) % bins
++        np.minimum.at(signature, index, ranges[finite])
++        return signature
++
++    @staticmethod
++    def scene_changed(previous, current, range_m, fraction):
++        """True when enough azimuth bins moved by more than range_m.
++
++        A bin that was empty and now has a return (or the reverse) counts as
++        changed: that is what a neighbour driving out of the way looks like
++        once its returns are masked or gone.
++        """
++        if previous is None or fraction <= 0.0 or range_m <= 0.0:
++            return False
++        both = np.isfinite(previous) & np.isfinite(current)
++        moved = np.abs(np.subtract(previous, current, where=both, out=np.zeros_like(current))) > range_m
++        appeared = np.isfinite(previous) != np.isfinite(current)
++        return float(np.count_nonzero(moved | appeared)) >= fraction * len(current)
++
+     def generate_new_keyframe(self, msg):
+         """Check if we should generate a new keyframe
+ 
+@@ -156,15 +211,57 @@
+         Returns:
+             bool: flag indicating if a new keyframe should be created.
+         """
++        stamp = msg[1].header.stamp.sec + msg[1].header.stamp.nanosec * 1e-9
++        fraction = self.params["frontend.keyframe_scene_change_fraction"]
++        signature = None
++        if fraction > 0.0:
++            try:
++                signature = self.scene_signature(
++                    icp_utils.ros_pointcloud_to_points(msg[0]),
++                    int(self.params["frontend.keyframe_scene_change_bins"]),
++                    self.odom_yaw(msg[1]),
++                    self.params["frontend.keyframe_scene_change_max_range_m"])
++            except Exception:
++                signature = None
+         if self.previous_odom is None:
+             self.previous_odom = msg[1]
++            self.previous_scene_signature = signature
++            self.previous_keyframe_stamp = stamp
+             return True 
+         dist = self.odom_distance_squared(self.previous_odom, msg[1])
+-        if dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
++        # Or where it stopped short of the next one: a robot halted at a bend
++        # less than the spacing past its last keyframe never mapped the view
++        # from there, and waited on a map without the way round (2026-10-19).
++        settled = (self.previous_keyframe_stamp is not None
++                   and stamp - self.previous_keyframe_stamp >= 3.0 and dist > 0.05**2)
++        if settled or dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
+             self.previous_odom = msg[1]
++            self.previous_scene_signature = signature
++            self.previous_keyframe_stamp = stamp
++            self.scene_keyframes_since_motion = 0
+             return True
+-        else:
+-            return False
++        # A stationary robot never earns a keyframe by distance, so it would
++        # keep planning on a view that a neighbour has since driven out of.
++        # Take one more keyframe when the scene itself changed, rate limited.
++        # A parked robot earns a bounded number of these until it moves
++        # again: every keyframe rebuilds the planner product, and a scene
++        # that keeps changing is other robots driving past, not new ground.
++        if (signature is not None
++                and self.previous_keyframe_stamp is not None
++                and self.scene_keyframes_since_motion <
++                int(self.params["frontend.keyframe_scene_change_max_stationary"])
++                and stamp - self.previous_keyframe_stamp >=
++                self.params["frontend.keyframe_scene_change_min_period_s"]
++                and self.scene_changed(
++                    self.previous_scene_signature, signature,
++                    self.params["frontend.keyframe_scene_change_range_m"],
++                    fraction)):
++            self.previous_odom = msg[1]
++            self.previous_scene_signature = signature
++            self.previous_keyframe_stamp = stamp
++            self.scene_keyframes_since_motion += 1
++            return True
++        return False
+ 
+     def process_new_sensor_data(self):
+         """ Process new sensor data
+@@ -221,6 +313,12 @@
+                         ('frontend.registration_min_inliers', 60),
+                         ('frontend.registration_min_overlap', 0.0),
+                         ('frontend.keyframe_generation_ratio_distance', 0.5),
++                        ('frontend.keyframe_scene_change_fraction', 0.0),
++                        ('frontend.keyframe_scene_change_range_m', 0.5),
++                        ('frontend.keyframe_scene_change_bins', 72),
++                        ('frontend.keyframe_scene_change_min_period_s', 5.0),
++                        ('frontend.keyframe_scene_change_max_range_m', 8.0),
++                        ('frontend.keyframe_scene_change_max_stationary', 3),
+                         ('frontend.pointcloud_odom_approx_time_sync_s', 0.1),
+                         ('robot_id', 0),           
+                         ('evaluation.enable_logs', False),  
+@@ -246,6 +344,14 @@
+         'frontend.registration_min_overlap').value
+     params['frontend.keyframe_generation_ratio_distance'] = node.get_parameter(
+         'frontend.keyframe_generation_ratio_distance').value
++    for name in ('keyframe_scene_change_fraction',
++                 'keyframe_scene_change_range_m',
++                 'keyframe_scene_change_bins',
++                 'keyframe_scene_change_min_period_s',
++                 'keyframe_scene_change_max_range_m',
++                 'keyframe_scene_change_max_stationary'):
++        params['frontend.' + name] = node.get_parameter(
++            'frontend.' + name).value
+     params['frontend.pointcloud_odom_approx_time_sync_s'] = node.get_parameter(
+         'frontend.pointcloud_odom_approx_time_sync_s').value
+     params['robot_id'] = node.get_parameter(

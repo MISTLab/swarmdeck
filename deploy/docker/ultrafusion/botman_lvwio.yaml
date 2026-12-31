@@ -1,0 +1,53 @@
+%YAML:1.0
+# Botman LWVIO deployment profile (Ouster OS0-64 + VectorNav VN-100 + OAK-D Pro RGB-D + Bunker /odom)
+reconstruction:
+  schema_version: 1
+  purpose: deployment
+  calibration_file: botman-calibration.yaml
+  accel_multiplier_to_mps2: 1.0
+  gyro_multiplier_to_radps: 1.0
+  lidar_to_imu_offset_ns: 0
+  imu_frame: vectornav
+  lidar_frame: os_lidar
+imu: 1
+use_lidar: 1
+wheel: 1
+use_image: 1
+depth: 1
+gnss_enable: 0
+estimate_td: 0
+imu_res: 9.8246
+cam0_calib: botman-oak-color.yaml
+common:
+  imu_topic: /vectornav/imu
+  lid_topic: /ouster/points
+  wheel_topic: /odom
+  image0_topic: /oak/rgb/image_raw/compressed
+  image1_topic: /oak/stereo/image_raw
+  accumulate_num: 1
+  point_stride: 4
+queues:
+  max_imu_gap_ns: 500000000
+  max_degraded_ns: 5000000000
+  imu_history_ns: 10000000000
+  max_pending_points: 200000
+  max_imu_samples: 10000
+mapping:
+  extrinsic_RIC: [ 0.99900282, -0.01723978,  0.04118431,
+                  -0.04095879,  0.01323654,  0.99907316,
+                  -0.01776893, -0.99976376,  0.01251722]
+  extrinsic_TIC: [-0.046792, 0.092148, 0.000071]
+  extrinsic_RIO: [ 0.04391730, -0.99891056,  0.01577839,
+                   0.99900375,  0.04403570,  0.00723641,
+                  -0.00792334,  0.01544486,  0.99984933]
+  extrinsic_TIO: [-0.056209, 0.005732, 0.284888]
+geometry:
+  max_residuals: 600
+solver:
+  window_states: 3
+  threads: 4
+max_num_iterations: 20
+max_solver_time: 0.20
+output_path: /tmp/uf_botman_lvwio
+map_pcd:
+  enable: false

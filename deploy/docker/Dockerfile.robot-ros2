@@ -1,5 +1,10 @@
 FROM ros:humble-ros-base
 
+# Hardware remains on Humble. Its signed snapshot is independent of Jazzy's
+# navigation qualification; no historical Docker cache is needed.
+COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
+RUN bash /tmp/use-ros-snapshot.sh
+
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       gir1.2-gstreamer-1.0 \
       gstreamer1.0-plugins-base \
@@ -12,19 +17,47 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       python3-numpy \
       python3-opencv \
       python3-pip \
+      python3-venv \
       python3-yaml \
+      python3-colcon-common-extensions \
+      git \
       ros-humble-geometry-msgs \
       ros-humble-nav-msgs \
       ros-humble-nav2-msgs \
       ros-humble-sensor-msgs \
       ros-humble-tf2-ros \
       ros-humble-realsense2-camera \
+      ros-humble-rosidl-default-generators \
     && pip3 install --no-cache-dir websockets==10.4 \
     && rm -rf /var/lib/apt/lists/*
 
+# Declared just before its use so a pin change does not invalidate the apt
+# layers above.
+# TEMPORARY pin (exploration v2 phase 1b, Task 7): the MGG lane branch
+# ev2-p1b, phase 1a's local planner and guidance plus phase 1b's drone
+# viewpoint selector and identified request wire (Tasks 4-6), so the image
+# has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
+# IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
+# replaces it with the merged ros2 SHA.
+ARG MGG_REV=c8a0ea8163e745a01964b87eea10dcbe534c5f7c
+COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
+RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
+ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
+    LD_LIBRARY_PATH="/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH}" \
+    PYTHONPATH="/opt/swarmdeck-mgg-msgs/local/lib/python3.10/dist-packages:/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages:${PYTHONPATH}"
+
 WORKDIR /app
 COPY adapters /app/adapters
-RUN pip3 install --no-cache-dir /app/adapters/protocol
+COPY autonomy /app/autonomy
+# Jammy's system pip leaks apt setuptools into PEP 517 build isolation. Build
+# with a temporary venv so the pyproject backend wins without replacing ROS's
+# system Python tooling, then install only the protocol wheel into the runtime.
+RUN python3 -m venv /tmp/protocol-build \
+    && /tmp/protocol-build/bin/pip wheel --no-cache-dir --no-deps \
+         --wheel-dir /tmp/protocol-build/wheels /app/adapters/protocol \
+    && pip3 install --no-cache-dir /tmp/protocol-build/wheels/swarmdeck_protocol-*.whl \
+    && python3 -I -c "import swarmdeck_protocol" \
+    && rm -rf /tmp/protocol-build
 ENV PYTHONPATH="/app/adapters/protocol:/app:/app/swarmdeck/adapters/protocol:/app/swarmdeck:${PYTHONPATH:-}"
 
 CMD ["python3", "/app/adapters/adapter_ros2/adapter_ros2.py", "--help"]

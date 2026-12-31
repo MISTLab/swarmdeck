@@ -6,37 +6,21 @@ make pointer handling, map selection, and reset controls harder to navigate.
 The functions intentionally receive the current viewport and layer toggles;
 they remain stateless apart from the trail history supplied by the component. */
 
+import { padExclusionRings } from '../map/padExclusions.ts';
+import { detectionPositionInFrame, resolveNetworkOverlayFrame } from '../map/overlayFrame.ts';
+import { displayedRoute, type MapRobot, type RoutePoint } from '../map/mapRobot.ts';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { detectionCatalog } from '$lib/stores/detection.svelte';
 import { review } from '$lib/stores/review.svelte';
 import { robotDisplayName } from '$lib/robotDisplayName';
-import type {
-  CostmapKind,
-  DetectionEntity,
-  DetectionProposal,
-  Footprint,
-  RobotState
-} from '$lib/types/protocol';
+import type { DetectionEntity, DetectionProposal, Footprint } from '$lib/types/protocol';
 
 export type ScreenPoint = { sx: number; sy: number };
 export type GridPoint = { gx: number; gy: number };
 export type Viewport = { scale: number; tx: number; ty: number; rotation?: number };
 export type ScreenOf = (gx: number, gy: number) => ScreenPoint;
 
-export interface MapRobot {
-  robot_id: string;
-  robot_type?: string;
-  pose: { x: number; y: number; yaw: number };
-  planned_path?: { x: number; y: number }[];
-  global_planned_path?: { x: number; y: number }[];
-  local_planned_path?: { x: number; y: number }[];
-  footprint_radius?: number;
-  footprint?: Footprint | null;
-  goal?: { x: number; y: number } | null;
-  nav_status?: RobotState['nav_status'];
-  mode?: RobotState['mode'];
-}
 
 // Keep the map useful while an older adapter is reconnecting and has not yet
 // sent the optional polygon in `hello`. These are the same base-frame polygons
@@ -166,6 +150,18 @@ function reviewVisible(robotIds: string[]): boolean {
   return true;
 }
 
+/** Place a reviewed entity or proposal in the frame of the displayed 2D raster. */
+export function reviewedObjectPosition(
+  object: DetectionEntity | DetectionProposal
+): { x: number; y: number } | null {
+  if (!reviewVisible(object.robot_ids)) return null;
+  return detectionPositionInFrame(
+    object,
+    mapStore.info?.transforms,
+    (id) => fleet.get(id)?.navigation_transform
+  );
+}
+
 export interface ReviewedObjectHit {
   id: string;
   kind: 'entity' | 'proposal';
@@ -197,8 +193,9 @@ export function hitTestReviewedObject(
     object: DetectionEntity | DetectionProposal,
     kind: ReviewedObjectHit['kind']
   ) => {
-    if (!reviewVisible(object.robot_ids)) return;
-    const grid = mapStore.worldToGrid(object.position.x, object.position.y);
+    const pos = reviewedObjectPosition(object);
+    if (!pos) return;
+    const grid = mapStore.worldToGrid(pos.x, pos.y);
     if (!grid) return;
     const screen = screenOf(grid.gx, grid.gy);
     const distance = Math.hypot(screen.sx - sx, screen.sy - sy);
@@ -231,8 +228,9 @@ export function drawReviewedObjects(ctx: CanvasRenderingContext2D, screenOf: Scr
 
   ctx.setLineDash([3, 3]);
   for (const proposal of proposals) {
-    if (!reviewVisible(proposal.robot_ids)) continue;
-    const g = mapStore.worldToGrid(proposal.position.x, proposal.position.y);
+    const pos = reviewedObjectPosition(proposal);
+    if (!pos) continue;
+    const g = mapStore.worldToGrid(pos.x, pos.y);
     if (!g) continue;
     const { sx, sy } = screenOf(g.gx, g.gy);
     const color = detectionCatalog.colorOf(proposal.class);
@@ -257,8 +255,9 @@ export function drawReviewedObjects(ctx: CanvasRenderingContext2D, screenOf: Scr
 
   ctx.setLineDash([]);
   for (const entity of entities) {
-    if (!reviewVisible(entity.robot_ids)) continue;
-    const g = mapStore.worldToGrid(entity.position.x, entity.position.y);
+    const pos = reviewedObjectPosition(entity);
+    if (!pos) continue;
+    const g = mapStore.worldToGrid(pos.x, pos.y);
     if (!g) continue;
     const { sx, sy } = screenOf(g.gx, g.gy);
     const color = detectionCatalog.colorOf(entity.class);
@@ -327,34 +326,22 @@ export function drawNetworkHeatmap(
 ) {
   if (!showNetwork || !mapStore.info) return;
 
-  if (mapStore.viewMode === 'local') {
-    const layer = mapStore.networkLayer;
-    if (!layer || layer.robotId !== mapStore.viewRobot) return;
+  const isLocal = mapStore.viewMode === 'local';
+  const layers = isLocal
+    ? (mapStore.networkLayer && mapStore.networkLayer.robotId === mapStore.viewRobot
+        ? [mapStore.networkLayer]
+        : [])
+    : mapStore.networkLayers.filter((layer) => fleet.isEnabled(layer.robotId));
 
-    const maxY = layer.info.origin.y + layer.info.height * layer.info.resolution;
-    const topLeft = mapStore.viewToGrid(layer.info.origin.x, maxY);
-    if (!topLeft) return;
-    const width =
-      (layer.info.width * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
-    const height =
-      (layer.info.height * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
-    const gx = topLeft.gx * view.scale;
-    const gy = topLeft.gy * view.scale;
+  for (const layer of layers) {
+    const { placed, transform: tf } = resolveNetworkOverlayFrame(
+      layer.robotId,
+      mapStore.info.transforms,
+      fleet.get(layer.robotId)?.navigation_transform,
+      isLocal
+    );
+    if (!placed) continue;
 
-    ctx.save();
-    ctx.translate(view.tx, view.ty);
-    if (view.rotation) ctx.rotate(view.rotation);
-    ctx.globalAlpha = 0.62;
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(layer.canvas, gx, gy, width, height);
-    ctx.restore();
-    return;
-  }
-
-  // Global map mode: render network heatmaps for all active robots
-  for (const layer of mapStore.networkLayers) {
-    if (!fleet.isEnabled(layer.robotId)) continue;
-    const tf = mapStore.status?.transforms[layer.robotId];
     const width =
       (layer.info.width * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
     const height =
@@ -392,64 +379,13 @@ export function drawNetworkHeatmap(
   }
 }
 
-/** Draw one robot's global or rolling local Nav2 costmap over the map. */
-export function drawCostmap(
-  ctx: CanvasRenderingContext2D,
-  view: Viewport,
-  showCostmap: boolean,
-  robotId: string | null,
-  kind: CostmapKind
-) {
-  if (!showCostmap || !mapStore.info || !robotId || !fleet.isEnabled(robotId)) return;
-  const layer = mapStore.costmapLayer(robotId, kind);
-  if (!layer) return;
-
-  const maxY = layer.info.origin.y + layer.info.height * layer.info.resolution;
-  const width =
-    (layer.info.width * layer.info.resolution / (mapStore.info.resolution || 1)) * view.scale;
-  const height =
-    (layer.info.height * layer.info.resolution / (mapStore.info.resolution || 1)) * view.scale;
-
-  ctx.save();
-  ctx.translate(view.tx, view.ty);
-  if (view.rotation) ctx.rotate(view.rotation);
-  ctx.globalAlpha = 0.68;
-  ctx.imageSmoothingEnabled = view.scale < 1;
-
-  // Global grids use the collaborative frame and need T_world_map for a
-  // robot-local costmap. Both local grid sources (raw SLAM and optimized
-  // robot:<id>) use the selected robot's map frame already.
-  const useRobotTransform = mapStore.viewMode === 'global';
-  const tf = useRobotTransform ? mapStore.status?.transforms[robotId] : undefined;
-  if (tf) {
-    const originGrid = mapStore.viewToGrid(tf.x, tf.y);
-    if (originGrid) {
-      ctx.translate(originGrid.gx * view.scale, originGrid.gy * view.scale);
-      if (tf.yaw) ctx.rotate(-tf.yaw);
-      const localGx = (layer.info.origin.x / mapStore.info.resolution) * view.scale;
-      const localGy = (-(maxY / mapStore.info.resolution)) * view.scale;
-      ctx.drawImage(layer.canvas, localGx, localGy, width, height);
-    }
-  } else {
-    const topLeft = mapStore.viewToGrid(layer.info.origin.x, maxY);
-    if (topLeft) {
-      ctx.drawImage(
-        layer.canvas,
-        topLeft.gx * view.scale,
-        topLeft.gy * view.scale,
-        width,
-        height
-      );
-    }
-  }
-  ctx.restore();
-}
 
 export interface RobotLayerOptions {
   info: MapInfo;
   view: Viewport;
   screenOf: ScreenOf;
-  trails: Map<string, { x: number; y: number }[]>;
+  /** Recorded history, already placed on the displayed raster by the caller. */
+  trailOf: (robotId: string) => readonly { x: number; y: number }[];
   showTrails: boolean;
   showPlans: boolean;
   showSensors: boolean;
@@ -494,24 +430,33 @@ export function drawRobots(
   robots: MapRobot[],
   options: RobotLayerOptions
 ) {
-  const { info, view, screenOf, trails, showTrails, showPlans, showSensors, showLabels } = options;
+  const { info, view, screenOf, trailOf, showTrails, showPlans, showSensors, showLabels } = options;
+  ctx.save();
+  ctx.strokeStyle = '#f59e0b';
+  ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]);
+  for (const ring of padExclusionRings(robots)) {
+    ctx.beginPath();
+    ring.forEach((point, i) => {
+      const grid = mapStore.worldToGrid(point.x, point.y);
+      if (!grid) return;
+      const screen = screenOf(grid.gx, grid.gy);
+      if (i === 0) ctx.moveTo(screen.sx, screen.sy);
+      else ctx.lineTo(screen.sx, screen.sy);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
   for (const robot of robots) {
     const color = fleet.colorOf(robot.robot_id);
     const g = mapStore.worldToGrid(robot.pose.x, robot.pose.y);
     if (!g) continue;
     const { sx, sy } = screenOf(g.gx, g.gy);
 
-    let trail = trails.get(robot.robot_id);
-    if (!trail) trails.set(robot.robot_id, (trail = []));
-    const last = trail[trail.length - 1];
-    const distFromLast = last ? Math.hypot(last.x - robot.pose.x, last.y - robot.pose.y) : 0;
-    if (distFromLast > 3.0) {
-      trail.length = 0;
-    }
-    if (!last || distFromLast > 0.08) {
-      trail.push({ x: robot.pose.x, y: robot.pose.y });
-      if (trail.length > 600) trail.shift();
-    }
+    const trail = trailOf(robot.robot_id);
     if (showTrails && trail.length > 1) {
       ctx.beginPath();
       let started = false;
@@ -540,26 +485,15 @@ export function drawRobots(
       }
     }
 
-    const isNavActive =
-      robot.nav_status === 'active' ||
-      robot.mode === 'nav' ||
-      Boolean(robot.goal);
-
-    const hasSplitPaths =
-      Boolean((robot.global_planned_path && robot.global_planned_path.length > 0) ||
-      (robot.local_planned_path && robot.local_planned_path.length > 0));
-    const globalPath = isNavActive && hasSplitPaths
-      ? (robot.global_planned_path && robot.global_planned_path.length > 0 ? robot.global_planned_path : robot.planned_path)
-      : isNavActive ? robot.planned_path : undefined;
-    const localPath = isNavActive && robot.local_planned_path && robot.local_planned_path.length > 0 ? robot.local_planned_path : undefined;
+    const route = displayedRoute(robot);
 
     const drawPath = (
-      path: { x: number; y: number }[] | undefined,
+      path: RoutePoint[] | null,
       dash: number[],
       alpha: number,
       lineWidth: number
     ) => {
-      if (!showPlans || !isNavActive || !path || path.length < 2) return false;
+      if (!showPlans || !path) return false;
       const visiblePath = path
         .map((point) => mapStore.worldToGrid(point.x, point.y))
         .filter((point): point is GridPoint => point !== null);
@@ -602,8 +536,8 @@ export function drawRobots(
 
     // Global planner route: thick and bright with halo. Local controller trajectory:
     // solid and vibrant on top.
-    const globalPathVisible = drawPath(globalPath, [8, 5], 0.9, 3.5);
-    const localPathVisible = drawPath(localPath, [], 1.0, 4.0);
+    const globalPathVisible = drawPath(route.global, [8, 5], 0.9, 3.5);
+    const localPathVisible = drawPath(route.local, [], 1.0, 4.0);
     const anyPathVisible = globalPathVisible || localPathVisible;
 
     if (showSensors) {
@@ -647,18 +581,18 @@ export function drawRobots(
       ctx.globalAlpha = 1;
     }
 
-    if (showPlans && isNavActive && robot.goal) {
-      const goal = mapStore.worldToGrid(robot.goal.x, robot.goal.y);
+    if (showPlans && route.goal) {
+      const goal = mapStore.worldToGrid(route.goal.x, route.goal.y);
       if (goal) {
         const s = screenOf(goal.gx, goal.gy);
         // Check if the planner's global route already reaches the goal.
         // If not (e.g. on robots running only local reactive avoidance like Scout,
         // or while the planner is still computing), draw the route guide line to the goal.
-        const lastPt = globalPath && globalPath.length > 0 ? globalPath[globalPath.length - 1] : null;
+        const lastPt = route.global ? route.global[route.global.length - 1] : null;
         const reachesGoal = Boolean(
           globalPathVisible &&
           lastPt &&
-          Math.hypot(lastPt.x - robot.goal.x, lastPt.y - robot.goal.y) < 1.0
+          Math.hypot(lastPt.x - route.goal.x, lastPt.y - route.goal.y) < 1.0
         );
 
         if (!reachesGoal) {

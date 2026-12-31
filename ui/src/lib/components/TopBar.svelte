@@ -3,6 +3,7 @@
     Brain,
     Bug,
     Circle,
+    Database,
     Globe,
     Maximize2,
     Minimize2,
@@ -17,16 +18,20 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { mapStore } from '$lib/stores/mapstore.svelte';
   import { session } from '$lib/stores/session.svelte';
+  import { participantMode } from '$lib/stores/station';
   import { cortexStore } from '$lib/stores/agent.svelte';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import { actions } from '$lib/api/connection';
+  import { replicaTactical } from '$lib/stores/replicaTactical.svelte';
 
   let {
     onsettings = () => {},
-    onswarmslam = () => {}
+    onswarmslam = () => {},
+    onreplicas = () => {}
   }: {
     onsettings?: () => void;
     onswarmslam?: () => void;
+    onreplicas?: () => void;
   } = $props();
 
   type FullscreenDocument = Document & {
@@ -81,10 +86,12 @@
     session.connection === 'live' ? 'ok' : session.connection === 'mock' ? 'warn' : 'danger'
   );
 
-  // Capability-gated, not build-gated: this same GUI drives adapter_ros2 on real
-  // hardware, where "teleport to spawn and forget the map" is not a thing that
-  // can happen. No robot advertising `reset` means no button at all.
-  const canReset = $derived(fleet.robots.some((r) => r.capabilities?.includes('reset')));
+  // Only the host supervisor enables reset; retain progress/failure feedback
+  // even when its availability drops during the restart.
+  const canReset = $derived(
+    session.resetSupervisorAvailable || session.resetting || session.lastReset?.ok === false
+  );
+  const resetError = $derived(session.lastReset?.ok === false ? session.lastReset.error : null);
 
   // Which map the canvas is showing. This used to be a single button that
   // cycled, labelled with the mode it was ALREADY in — so it read as a status
@@ -92,15 +99,25 @@
   // show both options and which one is active.
   const selected = $derived(fleet.selected[0] ?? null);
   const isLocal = $derived(mapStore.viewMode === 'local');
-  const members = $derived(mapStore.status?.global_members?.length ?? 0);
+  const legacyMembers = $derived(mapStore.status?.global_members?.length ?? 0);
+  const useLegacyMembers = $derived(
+    replicaTactical.preference === 'live' ||
+      (replicaTactical.preference === 'auto' && replicaTactical.activeMissionPresent === false)
+  );
+  const members = $derived(
+    useLegacyMembers
+      ? legacyMembers
+      : replicaTactical.mergedRobotIds?.length ?? null
+  );
+  const mergedLabel = $derived(`${members ?? '—'} merged`);
+  const mergedDescription = $derived(
+    members === null
+      ? 'Verified current shared map membership is unavailable.'
+      : `${members} robot${members === 1 ? '' : 's'} in the ${useLegacyMembers ? 'current merged map' : 'verified current onboard component'}. Online robots that have not been aligned are not counted.`
+  );
   const swarmGraphCount = $derived(
     Object.keys(mapStore.slamGraphs).filter((id) => fleet.isEnabled(id)).length
   );
-  // A robot the merge has not accepted has no place on the shared map, so its
-  // own map is the only honest thing to draw. Say so rather than letting the
-  // operator wonder why Global looks empty for it.
-  const inGlobal = $derived(!selected || (mapStore.status?.global_members ?? []).includes(selected));
-
   function showGlobal() {
     void mapStore.setViewPreference('global', selected);
   }
@@ -128,7 +145,9 @@
       return;
     }
     disarm();
-    actions.resetSim();
+    void actions.resetSim().catch((error) =>
+      console.warn('[swarmdeck] simulation reset failed', error)
+    );
   }
 </script>
 
@@ -168,12 +187,13 @@
         ? 'bg-accent text-white shadow-[0_2px_6px_-4px_rgb(47_99_199/0.8)]'
         : 'text-fg-dim hover:text-fg-muted'}"
       aria-pressed={!isLocal}
-      title="The merged fleet map"
+      aria-label={`Global map, ${mergedDescription}`}
+      title={mergedDescription}
       onclick={showGlobal}
     >
       <Globe class="h-3 w-3" />
       Global
-      <span class="tabular opacity-60">{members}/{fleet.count}</span>
+      <span class="tabular opacity-70">{mergedLabel}</span>
     </button>
     <button
       class="flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold
@@ -194,7 +214,7 @@
     </button>
   </div>
 
-  {#if session.recording}
+  {#if !participantMode && session.recording}
     <Badge tone="danger">
       <Circle class="h-2 w-2 fill-current" /> REC
     </Badge>
@@ -203,6 +223,7 @@
   <div class="flex-1"></div>
 
   <div class="flex shrink-0 items-center gap-2">
+    {#if !participantMode}
     {#if session.name}
       <span class="hidden text-[11px] text-fg-dim sm:inline">{session.name}</span>
     {/if}
@@ -224,6 +245,7 @@
         </span>
       {/if}
     </Button>
+    {/if}
     <Button
       variant="ghost"
       size="sm"
@@ -237,27 +259,41 @@
         <Maximize2 class="h-4 w-4" />
       {/if}
     </Button>
+    {#if !participantMode}
+    <Button
+      variant="ghost"
+      size="sm"
+      class="px-2"
+      title="Inspect onboard map replicas"
+      onclick={onreplicas}
+    >
+      <Database class="h-4 w-4" />
+      <span class="sr-only">Onboard map replicas</span>
+    </Button>
     <Button variant="ghost" size="sm" title="Settings" onclick={onsettings} class="px-2">
       <Settings2 class="h-4 w-4" />
     </Button>
+    {/if}
     <Button variant="outline" size="sm" onclick={() => fleet.selectAll()} class="hidden xl:inline-flex">
       {fleet.selected.length === fleet.count && fleet.count > 0 ? 'Deselect' : 'Select all'}
     </Button>
+    {#if !participantMode}
     {#if canReset}
       <Button
         variant={armed ? 'danger' : 'outline'}
         size="sm"
         class="hidden 2xl:inline-flex"
         disabled={session.resetting}
-        title="Return the simulation to its start state: robots back at their spawn poses, every map discarded"
+        title={resetError ?? 'Return the simulation to its start state: robots back at their spawn poses, every map discarded'}
         onclick={onReset}
       >
         <RotateCcw class="h-3.5 w-3.5 {session.resetting ? 'animate-spin' : ''}" />
-        {session.resetting ? 'Resetting…' : armed ? 'Discard maps?' : 'Reset sim'}
+        {session.resetting ? 'Resetting…' : armed ? 'Discard maps?' : resetError ? 'Reset failed' : 'Reset sim'}
       </Button>
     {/if}
     <Button variant="danger" size="sm" onclick={() => actions.stopAll()}>
       <Octagon class="h-3.5 w-3.5" /> Stop all
     </Button>
+    {/if}
   </div>
 </header>

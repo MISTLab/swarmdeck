@@ -13,16 +13,17 @@ Use [deployment verification](../../deploy/robots/README.md) after bring-up.
 
 ## Robot Contract & Data Flow
 
-Each robot can run its own local SLAM (LVI-SAM, SuperOdometry, LIO-SAM) or filtered odometry to produce a good local pose. To integrate with SwarmDeck, the robot only needs to publish:
+Each robot can run its own local SLAM (LVI-SAM, SuperOdometry, LIO-SAM) or filtered odometry to produce a good local pose. Check the selected profile for the streams it provides.
 
 1. **Odometry & Pose**: 5 Hz continuous pose stream (`robot_state` via `WS /adapter`).
-2. **3D Spatial Information**: Voxelized 3D keyframe packets (`POST /api/adapter/keyframe` @ ~0.5 Hz / distance trigger) for server-side pose-graph SLAM, plus optional registered 3D cloud (`POST /api/adapter/cloud`) for the WebGL viewer.
+2. **Mapping**: peer keyframes, corrected placements and mission-scoped replicas where supported.
 3. **Video Stream**: H.264 camera video stream ingested via RTSP (`:8554/<robot_id>`).
 4. **Operational Metadata**: Battery percentage, Wi-Fi link quality, object detections, nav status, and planned paths.
 
-The server's collaborative SLAM backend (`swarmdeck-slam`) optimizes trajectories across the fleet, renders the global occupancy map, and feeds it back to each robot's Nav2 planner via the navigation map downlink (`GET /api/map/nav/<robot_id>` $\rightarrow$ `/global_map`). The graph path can render shared occupancy from keyframes; onboard navigation
-may still require a local map. Profiles such as `hardware_asimov.yaml` select
-`static`, so inspect the selected configuration before assuming graph downlink.
+Verify peer capture, frame conventions and local navigation on the selected
+hardware profile. [Current stack](../operations/current-stack.md) describes
+the peer Swarm-SLAM, MOLA and MGG prerequisites. The browser's shared display
+frame does not replace onboard odometry.
 
 The operator/server address is `BACKEND_HOST` in `deploy/fleet.env`. Hardware
 profiles keep their documented ROS domains separate. Video uses RTSP ingest on
@@ -30,3 +31,8 @@ profiles keep their documented ROS domains separate. Video uses RTSP ingest on
 
 See [hardware bring-up](../operations/hardware-bringup.md) for the common
 procedure and the per-robot pages for prerequisites and safety exceptions.
+
+The Fleet footer also offers full deployment by robot profile when Cortex is
+running with `CORTEX_DEPLOY_ENABLED=true`. Deploy runs the same sync/build/restart/verify
+workflow as `make deploy ROBOT=aslan` and displays its status and log.
+See [Cortex deployment setup](../../agent/README.md#fleet-deployment-control).

@@ -1,83 +1,63 @@
-"""Bridge wiring in session.launch.py.
+"""Static contracts for the simulator's generated navigation includes."""
 
-Needs the `launch` packages, which the ROS-free server venv does not have, so these
-skip locally and run inside the Gazebo image.
-"""
-
-from __future__ import annotations
-
-import importlib.util
+import ast
 from pathlib import Path
 
-import pytest
-
-pytest.importorskip("launch_ros", reason="ROS 2 launch not on the path")
-
-LAUNCH_FILE = Path(__file__).resolve().parents[1] / "launch" / "session.launch.py"
+REPO = Path(__file__).resolve().parents[4]
+LAUNCH = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 
 
-def _load():
-    spec = importlib.util.spec_from_file_location("session_launch", LAUNCH_FILE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def test_session_launches_one_static_mount_writer_for_the_fleet():
+    source = LAUNCH.read_text()
+    assert "static_transform_publisher" not in source
+    assert source.count('with_name("static_mounts.py")') == 1
+    assert "json.dumps(mounts)" in source
+    assert 'f"{prefix}{i}": sensor_mount_transforms' in source
 
 
-bridge_args = _load().bridge_args
-
-TF_BRIDGE = "/robot_0/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V"
-SCAN_BRIDGE = "/robot_0/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan"
-
-
-def test_drive_plugin_tf_is_dropped_when_the_ekf_owns_it():
-    """Both publish odom -> base_link. Two publishers make the TF tree flicker
-    between a slip-corrupted estimate and a corrected one."""
-    assert TF_BRIDGE not in bridge_args("robot_0", lidar_rings=1, fuse_imu=True)
-
-
-def test_drive_plugin_tf_is_bridged_when_not_fusing():
-    """Without the EKF nothing else publishes odom -> base_link, and SLAM cannot
-    transform a scan without it."""
-    assert TF_BRIDGE in bridge_args("robot_0", lidar_rings=1, fuse_imu=False)
-
-
-def test_single_ring_bridges_gazebos_own_laserscan():
-    assert SCAN_BRIDGE in bridge_args("robot_0", lidar_rings=1)
-
-
-def test_multi_ring_leaves_scan_to_the_cloud_slicer():
-    """pointcloud_to_laserscan publishes <ns>/scan itself; bridging it too would
-    put two publishers on one topic and let SLAM alternate between them."""
-    assert SCAN_BRIDGE not in bridge_args("robot_0", lidar_rings=9)
+def test_static_mount_helper_resolves_through_an_existing_install_symlink(tmp_path):
+    installed_launch = (
+        tmp_path / "install/share/swarmdeck_bringup/launch/session.launch.py"
+    )
+    installed_launch.parent.mkdir(parents=True)
+    installed_launch.symlink_to(LAUNCH)
+    # An image built before this helper was added has only the old launch link.
+    assert not installed_launch.with_name("static_mounts.py").exists()
+    helper_path = next(
+        node
+        for node in ast.walk(ast.parse(LAUNCH.read_text()))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "with_name"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "static_mounts.py"
+    )
+    resolved = eval(
+        compile(ast.Expression(helper_path), str(LAUNCH), "eval"),
+        {"Path": Path, "__file__": str(installed_launch)},
+    )
+    assert resolved == LAUNCH.with_name("static_mounts.py")
+    assert resolved.is_file()
 
 
-@pytest.mark.parametrize("rings", [1, 9])
-@pytest.mark.parametrize("fuse", [True, False])
-def test_imu_and_odom_are_always_bridged(rings, fuse):
-    """The EKF needs both, whichever lidar and fusion mode is selected."""
-    args = bridge_args("robot_0", lidar_rings=rings, fuse_imu=fuse)
-    joined = "\n".join(args)
-    assert "/robot_0/imu@sensor_msgs/msg/Imu" in joined
-    assert "/robot_0/odom@nav_msgs/msg/Odometry" in joined
+def test_session_passes_each_simulated_robot_geometry_to_nav2():
+    source = LAUNCH.read_text()
+
+    assert '"robot_base_frame": f"{ns}/base_footprint"' in source
+    assert '"robot_radius": f"{robot.footprint_radius:.3f}"' in source
+    assert '"footprint": robot.footprint' in source
+    assert (
+        '"inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}"'
+        in source
+    )
 
 
-@pytest.mark.parametrize("rings", [1, 9])
-@pytest.mark.parametrize("fuse", [True, False])
-def test_the_whole_rgbd_camera_reaches_ros(rings, fuse):
-    """Colour alone makes a duck a box on a video frame and nothing on the map.
-
-    The names are Gazebo's: an `rgbd_camera` on base topic `<ns>/camera`
-    publishes `image`, `depth_image`, `camera_info` and `points`. They must
-    match robot.sdf.jinja exactly — a bridge for a topic Gazebo does not
-    publish is silent, and presents as a camera that never appears.
-    """
-    joined = "\n".join(bridge_args("robot_0", lidar_rings=rings, fuse_imu=fuse))
-    assert "/robot_0/camera/image@sensor_msgs/msg/Image" in joined
-    assert "/robot_0/camera/depth_image@sensor_msgs/msg/Image" in joined
-    assert "/robot_0/camera/camera_info@sensor_msgs/msg/CameraInfo" in joined
-
-
-def test_the_organised_cloud_stays_inside_gazebo():
-    """`<ns>/camera/points` is the depth image again at about 70 MB/s per robot,
-    and nothing downstream reads it. See adapter_sim._depth_map_position."""
-    assert "/robot_0/camera/points" not in "\n".join(bridge_args("robot_0"))
+def test_drones_get_no_nav2_and_mgg_planned_ones_a_path_follower():
+    source = LAUNCH.read_text()
+    skip = "        if robot.flight is not None:\n"
+    assert skip in source
+    flight = source[source.index(skip) : source.index('"/launch/nav.launch.py"')]
+    assert "            continue\n" in flight
+    assert '.get("planner") == "mgg"' in flight
+    assert "drone_path_follower.py" in flight

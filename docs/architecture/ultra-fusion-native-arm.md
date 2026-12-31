@@ -8,7 +8,7 @@ or real-time performance. The inspection below establishes the remaining binary 
 
 This is a bounded investigation, not the default odometry path or a committed
 rewrite objective. Current simulation uses Fast-LIVO2; see the
-[development objectives](roadmap.md) before extending this work.
+[development objectives](../plan.md) before extending this work.
 
 ## Release examined
 

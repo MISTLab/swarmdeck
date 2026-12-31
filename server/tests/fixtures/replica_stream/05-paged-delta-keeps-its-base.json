@@ -1,0 +1,104 @@
+{
+ "note": "Review case C1: A (slot 4) added at seq 3 and moved at 5, B (slot 5) added at 4, max_records 1. The pass keeps base 2, so A arrives in full (not transform-only) and the cursor pins head 5.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.2\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.2",
+   "max_records": 1
+  }
+ },
+ "response": {
+  "body": {
+   "complete": false,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.d2.5.1.4",
+   "epoch": "E1",
+   "head": 5,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0505050505050505050505050505050505050505050505050505050505050505",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 4,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
+     },
+     {
+      "revision": 2,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1616161616161616161616161616161616161616161616161616161616161616"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [],
+   "removed": [],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [
+    {
+     "bounds": [
+      [
+       6.0,
+       0.0,
+       0.0
+      ],
+      [
+       7.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         6.0,
+         0.0,
+         0.0
+        ],
+        [
+         7.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 1,
+     "observed_at_ns": 500,
+     "owner": "robot_0",
+     "placement": 0,
+     "resolution_m": 0.2,
+     "slot": 4,
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+    }
+   ],
+   "transforms": "BAAAAAAAgD8AAAAAAAAAADMzw0AAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAA==",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.d2.5.1.4\""
+  },
+  "status": 200
+ },
+ "step": "05-paged-delta-keeps-its-base"
+}

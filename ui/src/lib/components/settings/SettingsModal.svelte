@@ -24,6 +24,9 @@
       detection_single_name: value.detection_single_name ?? 'Target',
       detection_single_color: value.detection_single_color ?? '#fbbf24',
       detection_cross_class_merge: value.detection_cross_class_merge ?? true,
+      comms_perfect_debug: value.comms_perfect_debug ?? false,
+      comms_disconnect_explore_s: value.comms_disconnect_explore_s ?? 30,
+      comms_reconnect_wait_s: value.comms_reconnect_wait_s ?? 20,
       detection_class_floors: {
         ...catalogFloors(),
         ...(value.detection_class_floors ?? {})
@@ -217,6 +220,59 @@
         </p>
         <p class="mt-2 text-[10px] text-fg-dim">
           After you clear an alert, the same condition will not reappear until the suppress window ends.
+        </p>
+
+        <div class="my-4 border-t border-border"></div>
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <div class="text-[11px] font-semibold text-fg">Perfect communication (debug)</div>
+            <div class="mt-0.5 text-[10px] text-fg-dim">
+              OFF uses realistic multi-hop mesh links to the ground station. Turn ON to force unlimited perfect communication for debugging.
+            </div>
+          </div>
+          <button
+            class="h-7 min-w-12 rounded-[--radius-control] border px-2 text-[9px] font-semibold
+                   {draft.comms_perfect_debug ? 'border-accent bg-accent/8 text-accent' : 'border-border text-fg-dim'}"
+            onclick={() => (draft.comms_perfect_debug = !draft.comms_perfect_debug)}
+          >
+            {draft.comms_perfect_debug ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        <div class="mt-3 grid gap-3 sm:grid-cols-2">
+          <label class="space-y-1.5 text-[11px] font-medium text-fg-muted">
+            Explore while disconnected
+            <div class="flex items-center rounded-[--radius-control] border border-transparent bg-surface-2 px-2">
+              <input
+                type="number"
+                min="0"
+                max="3600"
+                bind:value={draft.comms_disconnect_explore_s}
+                class="h-11 min-w-0 flex-1 bg-transparent text-xs tabular text-fg outline-none {draft.comms_perfect_debug ? 'opacity-50' : ''}"
+              />
+              <span class="text-fg-dim">seconds</span>
+            </div>
+          </label>
+
+          <label class="space-y-1.5 text-[11px] font-medium text-fg-muted">
+            Wait for reconnection
+            <div class="flex items-center rounded-[--radius-control] border border-transparent bg-surface-2 px-2">
+              <input
+                type="number"
+                min="0"
+                max="3600"
+                bind:value={draft.comms_reconnect_wait_s}
+                class="h-11 min-w-0 flex-1 bg-transparent text-xs tabular text-fg outline-none {draft.comms_perfect_debug ? 'opacity-50' : ''}"
+              />
+              <span class="text-fg-dim">seconds</span>
+            </div>
+          </label>
+        </div>
+        <p class="mt-2 text-[10px] text-fg-dim">
+          When a robot loses its multi-hop link to the ground station while exploring, it continues for the first interval,
+          returns to its last connected point and waits for the second interval, and if still disconnected heads home
+          until reconnected — then transfers its buffered data and resumes exploring. An idle disconnected robot also waits
+          the reconnection interval before heading home until reconnected, then stays idle.
         </p>
 
         <div class="my-4 border-t border-border"></div>

@@ -1,4 +1,5 @@
 import type { Alert, Detection, SimReset } from '$lib/types/protocol';
+import { capDetections } from './detectionWindow';
 
 type ConnState = 'connecting' | 'live' | 'mock' | 'lost';
 
@@ -34,6 +35,7 @@ const state = $state({
   // rather than set optimistically on click, so every operator watching the same
   // fleet sees the reset, not just the one who pressed the button.
   resetting: false,
+  resetSupervisorAvailable: false,
   lastReset: null as SimReset | null
 });
 
@@ -64,6 +66,12 @@ export const session = {
   },
   get criticalCount() {
     return state.alerts.filter((a) => !a.acknowledged && a.level === 'critical').length;
+  },
+  get resetSupervisorAvailable() {
+    return state.resetSupervisorAvailable;
+  },
+  setResetSupervisorAvailable(available: boolean) {
+    state.resetSupervisorAvailable = available;
   },
   get resetting() {
     return state.resetting;
@@ -139,7 +147,7 @@ export const session = {
     const tracked: TrackedDetection = { ...d, received_at: Date.now() / 1000 };
     const i = state.detections.findIndex((x) => x.id === d.id);
     if (i >= 0) state.detections[i] = tracked;
-    else state.detections = [...state.detections, tracked];
+    else state.detections = capDetections([...state.detections, tracked]);
   },
 
   /**

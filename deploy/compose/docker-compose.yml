@@ -1,15 +1,12 @@
 # SwarmDeck Docker stack
 #
-# Full sim (ARGoS):    docker compose --profile argos up --build -d
-# Legacy sim (Gazebo): docker compose --profile gazebo up --build -d
-# Mock fleet only:     docker compose --profile mock up --build -d
 #
 # UI: http://localhost:5173   API: http://localhost:8080
 #
 # The ARGoS profile is three services around one volume:
 #
 #   argos        physics, Filament rendering and sensors. No ROS at all.
-#   sim          the ROS 2 Jazzy side: bridge, SLAM Toolbox, Nav2, adapter_sim.
+#   sim          the ROS 2 Jazzy bridge, odometry, controller and adapter.
 #   fast_livo2   the odometry front-end (Fast-LIVO2), in its own DDS domain.
 #
 # They talk over Unix sockets on `swarmdeck_runtime`, mounted at /run/swarmdeck
@@ -29,7 +26,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    # Allow isolated verification runs to use candidate-specific tags without
+    # retagging images consumed by another Compose project on the same daemon.
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     command:
       - python
       - -m
@@ -41,14 +40,19 @@ services:
       - --config
       # The SAME config the fleet runs. Hardcoding this meant the backend could
       # silently use different map resolution, extent, start poses and
-      # merge_mode from the simulation it was serving — `merge_mode: cslam` in a
       # scenario file simply never took effect, because the server was still
       # reading 4robot.yaml.
       - "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
     environment:
-      SWARMDECK_SLAM_URL: http://slam:8090
+      # Every replica upload, moving command and reset is fenced on the fleet
+      # mission; the host reset supervisor shares this directory.
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_SIM_RESET_DIR: /app/sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}
+      SWARMDECK_RECONSTRUCTION_DIR: /app/sessions/reconstruction
+    # Host ports and the reset directory follow SWARMDECK_SIM_SLOT, so several
+    # stacks can run side by side (deploy/simulation_launch.py sets them).
     ports:
-      - "8080:8080"
+      - "${SWARMDECK_SERVER_PORT:-8080}:8080"
     volumes:
       - ../../sessions:/app/sessions
       - ../../configs:/app/configs:ro
@@ -72,13 +76,15 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.agent
-    image: swarmdeck-agent:local
+    image: "${SWARMDECK_AGENT_IMAGE:-swarmdeck-agent:local}"
     ports:
       - "8085:8085"
     environment:
       SWARMDECK_SERVER_URL: http://server:8080
       SWARMDECK_RTSP_BASE_URL: rtsp://mediamtx:8554
       CORTEX_WORKSPACE: "${CORTEX_WORKSPACE:-/app}"
+      CORTEX_DEPLOY_ENABLED: "${CORTEX_DEPLOY_ENABLED:-false}"
+      BACKEND_HOST: "${BACKEND_HOST:-192.168.1.196}"
       CORTEX_PROVIDER: "${CORTEX_PROVIDER:-agy}"
       CORTEX_MODEL: "${CORTEX_MODEL:-}"
       CORTEX_REASONING_EFFORT: "${CORTEX_REASONING_EFFORT:-}"
@@ -150,78 +156,19 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  slam:
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.slam
-    image: swarmdeck-slam:local
-    command:
-      - python
-      - -m
-      - swarmdeck_slam
-      - --host
-      - "0.0.0.0"
-      - --port
-      - "8090"
-      - --server-url
-      - "http://server:8080"
-    environment:
-      SWARMDECK_SERVER_URL: http://server:8080
-      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
-      # Set to a path under /app/sessions to record every accepted keyframe for
-      # offline replay (slam/tools/replay.py). Empty disables capture, which is
-      # the normal state: a long run writes one file per keyframe.
-      SWARMDECK_SLAM_CAPTURE_DIR: "${SWARMDECK_SLAM_CAPTURE_DIR:-}"
-      # Hardware validation on the 2026-08-31 Botman/Aslan session showed that
-      # the odometry-free reconstructor split 85 keyframes into 27 fragments
-      # and published a non-planar Aslan frame.  The graph solver kept all 85
-      # keyframes in one component while moving either onboard trajectory by
-      # at most 2.1 cm.  Preserve the robot SLAM trajectories and optimize only
-      # their verified closure residuals by default.
-      SWARMDECK_SLAM_REGISTRATION_MODE: "${SWARMDECK_SLAM_REGISTRATION_MODE:-graph}"
-      SWARMDECK_SLAM_ANCHOR_ROBOT: "${SWARMDECK_SLAM_ANCHOR_ROBOT:-}"
-      # Draw occupancy at onboard odometry (the default, "odometry as
-      # suggestion") or at the solver's optimized poses. Empty keeps the
-      # default. Set to 0 to let accepted loop closures actually move occupied
-      # cells, which today they never do. Pair it with a capture and replay the
-      # same keyframes both ways rather than eyeballing two live runs.
-      SWARMDECK_SLAM_ODOMETRY_AS_POSE: "${SWARMDECK_SLAM_ODOMETRY_AS_POSE:-}"
-      # Opt-in replay for production captures.  A deployment can point both
-      # variables at one durable session directory and restart without losing
-      # the in-memory graph.  Empty capture remains the normal simulation
-      # default, so old datasets are never replayed accidentally.
-      SWARMDECK_SLAM_RESTORE_CAPTURE: "${SWARMDECK_SLAM_RESTORE_CAPTURE:-false}"
-      SWARMDECK_SLAM_QUEUE_CAP: "${SWARMDECK_SLAM_QUEUE_CAP:-2048}"
-    volumes:
-      # Datasets land beside the session recordings, on the host, so a capture
-      # survives the container it was made in.
-      - ../../sessions:/app/sessions
-      - ../../configs:/app/configs:ro
-    ports:
-      - "8090:8090"
-    depends_on:
-      server:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
-    restart: unless-stopped
 
   ui:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.ui
-    image: swarmdeck-ui:local
+    image: "${SWARMDECK_UI_IMAGE:-swarmdeck-ui:local}"
     depends_on:
       server:
         condition: service_healthy
       mediamtx:
         condition: service_started
     ports:
-      - "5173:80"
+      - "${SWARMDECK_UI_PORT:-5173}:80"
     restart: unless-stopped
 
   # Robots publish one H.264 RTSP stream each; MediaMTX fans those streams out
@@ -237,13 +184,13 @@ services:
       # Keep a TCP ICE fallback for networks that block UDP.
       MTX_WEBRTCLOCALTCPADDRESS: ":8189"
     ports:
-      - "8554:8554"   # RTSP ingest from robots
-      - "8000:8000/udp" # RTSP RTP UDP stream
-      - "8001:8001/udp" # RTSP RTCP UDP control
-      - "8889:8889"   # WHEP WebRTC egress to browser
-      - "8891:8889"   # diagnostic WHEP port for browser direct-test
-      - "8189:8189/udp" # WebRTC ICE media
-      - "8189:8189/tcp" # WebRTC ICE fallback
+      - "${SWARMDECK_RTSP_PORT:-8554}:8554"   # RTSP ingest from robots
+      - "${SWARMDECK_RTP_PORT:-8000}:8000/udp" # RTSP RTP UDP stream
+      - "${SWARMDECK_RTCP_PORT:-8001}:8001/udp" # RTSP RTCP UDP control
+      - "${SWARMDECK_WHEP_PORT:-8889}:8889"   # WHEP WebRTC egress to browser
+      - "${SWARMDECK_WHEP_TEST_PORT:-8891}:8889"   # diagnostic WHEP port for browser direct-test
+      - "${SWARMDECK_ICE_PORT:-8189}:8189/udp" # WebRTC ICE media
+      - "${SWARMDECK_ICE_PORT:-8189}:8189/tcp" # WebRTC ICE fallback
     restart: unless-stopped
 
   # --- ARGoS profile ------------------------------------------------------
@@ -257,8 +204,8 @@ services:
       args:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
-        ARGOS_REF: "${ARGOS_REF:-c236a40f}"
-    image: swarmdeck-argos:local
+        ARGOS_REF: "${ARGOS_REF:-2e39a386}"
+    image: "${SWARMDECK_ARGOS_IMAGE:-swarmdeck-argos:local}"
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other
       # containers and it dials them, but the entrypoint does the real waiting:
@@ -266,61 +213,86 @@ services:
       # when that experiment declares an <external_estimator>.
       #
       # Naming fast_livo2 here as well would drag it into every `up`, and the
-      # development path (`make up-sim SCENARIO=3robot ODOMETRY=drift`, odometry:=drift) has no
+      # development path (`make up-sim SCENARIO=3robot ODOMETRY=drift`) has no
       # estimator to wait for and no reason to pay for one.
       sim:
         condition: service_started
     environment:
+      SWARMDECK_RECORD_CONTROLLER_GOALS: "${SWARMDECK_RECORD_CONTROLLER_GOALS:-0}"
       RUNTIME_DIR: /run/swarmdeck
       # The portable default. `make up-sim RENDER=gpu` turns it off and hands the
       # container a real device; measured at 0.93x real time on lavapipe with
       # four robots, a 17-ring lidar and 320x240 RGB-D cameras.
       SWARMDECK_SOFTWARE_RENDER: "${SWARMDECK_SOFTWARE_RENDER:-true}"
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
     volumes:
       # Bistro assets (2.6 GB) live in the sibling argos3-examples checkout,
-      # which is the layout find_bistro_assets_dir() already looks for. They
+      # which is a layout scenario/worlds.py already looks for. They
       # are far too large to vendor. Mounted at the same path in both the
       # generator and the renderer, because the generated .argos embeds the
       # resolved path and ARGoS must be able to open it too.
       - ${SWARMDECK_BISTRO_DIR:-../../../argos3-examples/experiments/bistro_exploration/assets}:/app/argos3-examples/experiments/bistro_exploration/assets:ro
+      # SubT Finals assets (~60 MB of glTF) live in the sibling argos3 checkout,
+      # regenerated there by photorealism/environments/import_fuel_world.py.
+      # Same both-sides mount as Bistro, for the same reason.
+      - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
+      - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
+      - ${SWARMDECK_SUBT_URBAN_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/urban_circuit_practice_01}:/app/argos3-environments/urban_circuit_practice_01:ro
       - swarmdeck_runtime:/run/swarmdeck
     # A blown-out render or a diverged estimator is not fixed by restarting
     # into the same state, and a restart loop hides the log that says why.
     restart: "no"
 
-  # ROS 2 Jazzy: the bridge ARGoS dials, per-robot SLAM and Nav2, adapter_sim.
   sim:
     profiles: ["argos"]
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.sim
-    image: swarmdeck-sim:local
+    image: "${SWARMDECK_SIM_IMAGE:-swarmdeck-sim:local}"
+    # Peers/MGG join both this network and this private /dev/shm (see deploy/dds).
+    ipc: shareable
     depends_on:
       server:
         condition: service_healthy
-      slam:
-        condition: service_healthy
       mediamtx:
         condition: service_started
+      # Optional: `sim-up --detector` starts it and sets
+      # SWARMDECK_DETECTOR_URL. When it runs, the sim waits for it as before.
       duck_detector:
         condition: service_healthy
+        required: false
     environment:
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       # Which sensor channels ARGoS streams to the external estimator.
       # Ultra-Fusion (lwio) never read the camera; FAST-LIVO2 needs it, and
       # without it emits no pose at all while logging nothing.
       # Render cost scales with this; 640,480 gives a photometric estimator
       # something to track where 320,240 of a sparse scene does not.
       SWARMDECK_CAMERA_RESOLUTION: "${SWARMDECK_CAMERA_RESOLUTION:-320,240}"
+      # "rgb", or "none" for no camera, in trials that use neither video nor
+      # detections: the planners read the lidar (configs/README-simspeed.md).
+      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
+      SWARMDECK_CAMERA_HZ: "${SWARMDECK_CAMERA_HZ:-4}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
+      SWARMDECK_SIM_PLANNER_CLOUD: "${SWARMDECK_SIM_PLANNER_CLOUD:-0}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"
       SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
       SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
-      SWARMDECK_SIM_BACKEND: argos
       RUNTIME_DIR: /run/swarmdeck
       ADAPTER_DELAY: "${ADAPTER_DELAY:-60}"
-      SLAM_BACKEND: "${SLAM_BACKEND:-toolbox}"
-      GRID_3D: "${GRID_3D:-false}"
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      # MGG is the only planner; the adapter dispatches its routes to the
+      # Nav2 controller and plans in the continuous odometry frame.
+      SWARMDECK_MGG_ENABLED: "1"
+      SWARMDECK_PLANNING_BACKEND: mgg
+      SWARMDECK_PLANNING_FRAME_TEMPLATE: "{robot}/odom"
+      # Frontier reservations and peer keep-out discs are arbitrated in the
+      # surveyed deployment frame (plan.md invariant 19).
+      SWARMDECK_PEER_COORDINATION: "1"
+      SWARMDECK_COORDINATION_FRAME: deployment
       # Detection targets scattered through the world, classes assigned round
       # robin from adapters/perception/catalog.py.
       SWARMDECK_TARGETS: "${SWARMDECK_TARGETS:-10}"
@@ -328,14 +300,16 @@ services:
       # faster because it leaves the lockstep exchange, and correspondingly
       # less faithful. `make up-sim ODOMETRY=drift` selects it explicitly.
       SWARMDECK_ODOMETRY: "${SWARMDECK_ODOMETRY:-fast_livo2}"
-      # Bootstrap the maps by exploring, then stop and hand the fleet to the
-      # operator. Without this nothing drives, and goals issued against an empty
-      # map jam robots into walls where wheel slip destroys their odometry.
-      EXPLORE_SECONDS: "${EXPLORE_SECONDS:-600}"
+      # Seconds of fleet exploration to bootstrap at startup; 0 leaves the
+      # fleet parked until the operator starts Explore.
+      EXPLORE_SECONDS: "${EXPLORE_SECONDS:-0}"
       SWARMDECK_KEYFRAME_VOXEL_M: "${SWARMDECK_KEYFRAME_VOXEL_M:-0.05}"
       SWARMDECK_KEYFRAME_MAX_YAW_RATE_DEG: "${SWARMDECK_KEYFRAME_MAX_YAW_RATE_DEG:-8.0}"
-      ROS_DOMAIN_ID: "42"
-      SWARMDECK_DETECTOR_URL: http://duck_detector:8091
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      # Empty (the default) runs the adapters without a detector.
+      SWARMDECK_DETECTOR_URL: "${SWARMDECK_DETECTOR_URL:-}"
+      # CPU-only four-robot simulation needs a longer deadline than hardware.
+      SWARMDECK_DETECTOR_TIMEOUT_S: "${SWARMDECK_DETECTOR_TIMEOUT_S:-4.0}"
       SWARMDECK_DETECTION_PERIOD_S: "${SWARMDECK_DETECTION_PERIOD_S:-1.0}"
       VIDEO_BITRATE_KBPS: "${VIDEO_BITRATE_KBPS:-500}"
       VIDEO_FPS: "${VIDEO_FPS:-5}"
@@ -343,43 +317,36 @@ services:
       VIDEO_HEIGHT: "${VIDEO_HEIGHT:-240}"
     volumes:
       # Bistro assets (2.6 GB) live in the sibling argos3-examples checkout,
-      # which is the layout find_bistro_assets_dir() already looks for. They
+      # which is a layout scenario/worlds.py already looks for. They
       # are far too large to vendor. Mounted at the same path in both the
       # generator and the renderer, because the generated .argos embeds the
       # resolved path and ARGoS must be able to open it too.
       - ${SWARMDECK_BISTRO_DIR:-../../../argos3-examples/experiments/bistro_exploration/assets}:/app/argos3-examples/experiments/bistro_exploration/assets:ro
+      - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
+      - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
+      - ${SWARMDECK_SUBT_URBAN_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/urban_circuit_practice_01}:/app/argos3-environments/urban_circuit_practice_01:ro
       - ../../sessions:/app/sessions
       - ../../configs:/app/configs:ro
       - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
       - ../../adapters:/app/adapters:ro
+      - ../dds:/app/deploy/dds:ro
       - swarmdeck_runtime:/run/swarmdeck
     shm_size: "2gb"
     restart: unless-stopped
 
   # Fast-LIVO2: Direct LiDAR-Inertial-Visual Odometry, on ROS 2 (multi-arch AMD64 & ARM64).
-  #
-  # This is what makes the simulated fleet's drift real rather than modelled.
-  # ARGoS's own <odometry implementation="drift"> perturbs ground-truth motion
-  # with Gaussian noise: it cannot slip a wheel against an obstacle, lose a
-  # scan to geometric degeneracy, or fail to converge. Fast-LIVO2 can, because
-  # it is really estimating from the simulated sensors, which is the problem
-  # swarmdeck-slam exists to solve.
   fast_livo2:
     profiles: ["argos"]
     build:
       context: ./../docker/fast_livo2
       dockerfile: Dockerfile
-    image: swarmdeck-fast-livo2:local
+    image: "${SWARMDECK_FAST_LIVO2_IMAGE:-swarmdeck-fast-livo2:local}"
     environment:
-      # 1 fuses the camera (true LIVO). Only meaningful when the sim is also
-      # streaming it: see SWARMDECK_ESTIMATOR_CHANNELS on the sim service.
       IMG_EN: "${IMG_EN:-0}"
       RUNTIME_DIR: /run/swarmdeck
       SOCK: /run/swarmdeck/uf.sock
       RESULTS: /results
       FASTRTPS_DEFAULT_PROFILES_FILE: /tools/fastdds_large.xml
-      # Its own domain. The estimator's ROS traffic is internal to this
-      # container and must not land in the Jazzy graph on domain 42.
       ROS_DOMAIN_ID: "43"
     volumes:
       - ../../deploy/docker/fast_livo2:/tools:ro
@@ -388,98 +355,19 @@ services:
     command: ["bash", "-c", "exec bash /tools/run_fast_livo.sh"]
     restart: "no"
 
-  # --- legacy Gazebo profile ----------------------------------------------
-  #
-  # Kept runnable as an A/B control against the ARGoS stack, and only for
-  # that: it renders with `gpu_lidar` raytracing on the CPU at roughly 0.58x
-  # real time, and its odometry is an EKF over simulated wheels and gyro
-  # rather than a real front-end. `configs/4robot.yaml` now selects a 17-ring
-  # lidar for the ARGoS estimator, which is expensive here; use
-  # SWARMDECK_CONFIG=/app/configs/baseline_legacy.yaml for the cheap one.
-  gazebo:
-    profiles: ["gazebo"]
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.gazebo
-    # NOT swarmdeck-sim:local. That tag belongs to the `sim` service, which
-    # builds Dockerfile.sim and entrypoints into the ARGoS session; sharing it
-    # meant one `make build-sim` replaced the ARGoS container's image with this
-    # one, and `make up-sim` then started Gazebo without saying so.
-    image: swarmdeck-gazebo:local
-    depends_on:
-      server:
-        condition: service_healthy
-      slam:
-        condition: service_healthy
-      mediamtx:
-        condition: service_started
-      duck_detector:
-        condition: service_healthy
-    environment:
-      BACKEND_HOST: server
-      BACKEND_PORT: "8080"
-      # SWARMDECK_CONFIG=/app/configs/baseline_legacy.yaml reproduces the sensor
-      # the project shipped before the lidar profiles, as an A/B control.
-      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
-      SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
-      HEADLESS: "true"
-      ADAPTER_DELAY: "${ADAPTER_DELAY:-60}"
-      SLAM_BACKEND: "${SLAM_BACKEND:-toolbox}"
-      # Keep RTAB-Map's occupancy in 3D, so `cloud_map` carries real structure
-      # and the GUI's 3D view shows a building rather than a flat tracing of the
-      # 2D map. Off by default because it halves the real-time factor
-      # (0.54 -> 0.25 measured) and the 2D map is unaffected either way — but it
-      # belongs here rather than only in the entrypoint, because "why is the 3D
-      # view flat" is otherwise a question with no discoverable answer.
-      #   See docs/architecture/simulation.md#legacy-gazebo-backend for RTAB-Map.
-      GRID_3D: "${GRID_3D:-false}"
-      FUSE_IMU: "${FUSE_IMU:-true}"
-      # Bootstrap the maps by exploring, then stop and hand the fleet to the
-      # operator. Without this nothing drives, and goals issued against an empty
-      # map jam robots into walls where wheel slip destroys their odometry.
-      EXPLORE_SECONDS: "${EXPLORE_SECONDS:-600}"
-      # Coordinated performs one bounded common-observation leg, then allocates
-      # non-overlapping frontier goals jointly. `reactive` is the legacy A/B.
-      EXPLORE_STRATEGY: "${EXPLORE_STRATEGY:-coordinated}"
-      # Evaluation-only truth recorder. When omitted during a keyframe capture,
-      # the entrypoint writes ground_truth.csv beside those keyframes. Nothing
-      # in the adapter, planner, or SLAM service receives this path or topic.
-      SWARMDECK_SLAM_CAPTURE_DIR: "${SWARMDECK_SLAM_CAPTURE_DIR:-}"
-      SWARMDECK_GROUND_TRUTH_PATH: "${SWARMDECK_GROUND_TRUTH_PATH:-}"
-      # Keyframe production budget, per robot. Voxel matches the 0.05 m grid so
-      # the render is not coarser than the cells it fills; the yaw gate drops
-      # captures taken mid-turn, whose clouds are motion-skewed. Both are
-      # exposed here because the right values differ per platform and per link
-      # -- an OS1-128 at 0.05 m is a much larger cloud than the sim's 33 rings.
-      # Set the yaw gate to 0 to disable it (used when capturing a dataset that
-      # should stay ablatable offline).
-      SWARMDECK_KEYFRAME_VOXEL_M: "${SWARMDECK_KEYFRAME_VOXEL_M:-0.05}"
-      SWARMDECK_KEYFRAME_MAX_YAW_RATE_DEG: "${SWARMDECK_KEYFRAME_MAX_YAW_RATE_DEG:-8.0}"
-      ROS_DOMAIN_ID: "42"
-      LIBGL_ALWAYS_SOFTWARE: "1"
-      SWARMDECK_DETECTOR_URL: http://duck_detector:8091
-      SWARMDECK_DETECTION_PERIOD_S: "${SWARMDECK_DETECTION_PERIOD_S:-1.0}"
-      VIDEO_BITRATE_KBPS: "${VIDEO_BITRATE_KBPS:-500}"
-      VIDEO_FPS: "${VIDEO_FPS:-5}"
-      VIDEO_WIDTH: "${VIDEO_WIDTH:-320}"
-      VIDEO_HEIGHT: "${VIDEO_HEIGHT:-240}"
-    volumes:
-      - ../../sessions:/app/sessions
-      - ../../configs:/app/configs:ro
-    shm_size: "2gb"
-    restart: unless-stopped
-
   # Shared AI perception for every simulated robot. The adapter still owns
   # camera transport and protocol publication; this sidecar only maps pixels
   # to YOLOE boxes. Hardware compose files use the matching JetPack image.
+  # Off unless asked for (`sim-up --detector`, `make up-sim DETECTOR=1`): its
+  # own profile keeps `--profile argos` from starting it.
   duck_detector:
-    profiles: ["argos", "gazebo"]
+    profiles: ["detector"]
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.duck-detector
       args:
         ULTRALYTICS_IMAGE: "${ULTRALYTICS_IMAGE:-ultralytics/ultralytics:8.4.14-cpu}"
-    image: swarmdeck-duck-detector:cpu
+    image: "${SWARMDECK_DUCK_DETECTOR_IMAGE:-swarmdeck-duck-detector:cpu}"
     # Bounded, because nothing in torch bounds it. Measured unrestricted on a
     # 20-core host: 727% CPU for a best-effort perception sidecar, which
     # starved the estimator and the simulator sharing the machine and dropped
@@ -498,13 +386,13 @@ services:
       - duck_detector_models:/models
     restart: unless-stopped
 
-  # Synthetic fleet (no Gazebo / ROS)
+  # Synthetic fleet without ROS.
   mock:
     profiles: ["mock"]
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     depends_on:
       server:
         condition: service_healthy
@@ -520,8 +408,204 @@ services:
     healthcheck:
       disable: true
     restart: unless-stopped
+  # MGG and the peer/MOLA pipeline are part of every ARGoS deployment.
+  mgg:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.mgg
+    network_mode: service:sim
+    ipc: service:sim
+    environment:
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
+      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
+      SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
+      SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:-}"
+      SWARMDECK_SIM_RESET_DIR: /run/swarmdeck-reset
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_PLANNING_FRAME_TEMPLATE: "{robot}/odom"
+      SWARMDECK_MAPS_ROOT: /maps
+      # Inter-robot transforms for roadmap sharing: cslam or ground_truth
+      # (`sim-up --robot-poses`, deploy/mgg/robot_poses.py).
+      SWARMDECK_ROBOT_POSES: "${SWARMDECK_ROBOT_POSES:-cslam}"
+      SWARMDECK_SIM_PLANNER_DEPTH: "${SWARMDECK_SIM_PLANNER_DEPTH:-0}"
+      SWARMDECK_SIM_PLANNER_CLOUD: "${SWARMDECK_SIM_PLANNER_CLOUD:-0}"
+      # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
+      SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
+      SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"
+      # mgg (default) or omniplanner; deploy/mgg/robot.launch.py.
+      SWARMDECK_GROUND_PLANNER: "${SWARMDECK_GROUND_PLANNER:-mgg}"
+    volumes:
+      - ../../configs:/app/configs:ro
+      - ../mgg:/app/deploy/mgg:ro
+      - ../../swarmdeck_ros/src/swarmdeck_sim/scenario/worlds.py:/app/swarmdeck_ros/src/swarmdeck_sim/scenario/worlds.py:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
+      - ../../adapters/ego_route.py:/app/adapters/ego_route.py:ro
+      - ../dds:/app/deploy/dds:ro
+      - ../../sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}:/run/swarmdeck-reset
+      - peer_maps:/maps:ro
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && { [ ! -f /opt/omni_ws/install/setup.bash ] || source /opt/omni_ws/install/setup.bash; } && exec python3 /app/deploy/mgg/supervisor.py"]
+    depends_on:
+      sim:
+        condition: service_started
+  # EGO-Planner-Swarm and the setpoint bridge for each drone of the fleet
+  # (docs/operations/drone-scout.md). Started by sim-up only when the
+  # scenario has a drone.
+  drone:
+    profiles: ["argos"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.drone
+    image: "${SWARMDECK_DRONE_IMAGE:-swarmdeck-drone:local}"
+    network_mode: service:sim
+    ipc: service:sim
+    # A runaway EGO stops at this cgroup bound, killed by the container's
+    # own OOM killer (it is the largest process here by far), and the
+    # launch respawns it (deploy/drone/drone.launch.py). Run drone-r5:
+    # EGO reached 20.8 GB, the host's global OOM killer fired and the same
+    # pressure dropped the adapter's websocket. EGO runs at about 0.2 GB
+    # (docs/operations/drone-scout.md); no swap past the bound.
+    mem_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
+    memswap_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
+    environment:
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
+      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
+      SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
+      # Lead of the setpoint along EGO's commanded velocity: 1.0 s, measured
+      # with the scripted flight check (docs/operations/drone-scout.md).
+      SWARMDECK_DRONE_LEAD_S: "${SWARMDECK_DRONE_LEAD_S:-1.0}"
+      # Empty: the drone profile's cruise speed.
+      SWARMDECK_DRONE_SPEED_MPS: "${SWARMDECK_DRONE_SPEED_MPS:-}"
+    volumes:
+      - ../../configs:/app/configs:ro
+      - ../drone:/app/deploy/drone:ro
+      - ../dds:/app/deploy/dds:ro
+      - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
+      - ../../adapters/protocol:/app/adapters/protocol:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec ros2 launch /app/deploy/drone/drone.launch.py"]
+    depends_on:
+      sim:
+        condition: service_started
+    restart: unless-stopped
+
+  peer0: &peer0
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.cslam
+    image: "${SWARMDECK_CSLAM_IMAGE:-swarmdeck-cslam:planning}"
+    network_mode: service:sim
+    ipc: service:sim
+    environment: &peer-env
+      SWARMDECK_MESH: "${SWARMDECK_MESH:-0}"
+      SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+      SWARMDECK_PLANNING_PRODUCT_ROOT: "${SWARMDECK_PLANNING_PRODUCT_ROOT:-}"
+      PYTHONPATH: /app
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:?Set the ordered JSON fleet robot names}"
+      SWARMDECK_PEER_INDEX: "0"
+      SWARMDECK_USE_SIM_TIME: "true"
+      SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
+      SWARMDECK_CSLAM_KEYFRAME_SPACING_M: "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-1.5}"
+      SWARMDECK_COLOR_FRAME_CONVENTION: body
+      # Ground platforms only; BridgeDepthCapture force-disables the drone.
+      # Override this environment block on any peerN to disable it per robot.
+      SWARMDECK_DEPTH_ENABLED: "${SWARMDECK_DEPTH_ENABLED:-true}"
+      SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"
+      SWARMDECK_DEPTH_STRIDE: "${SWARMDECK_DEPTH_STRIDE:-8}"
+      SWARMDECK_DEPTH_MIN_M: "${SWARMDECK_DEPTH_MIN_M:-0.15}"
+      SWARMDECK_DEPTH_RANGE_M: "${SWARMDECK_DEPTH_RANGE_M:-3.5}"
+      SWARMDECK_DEPTH_HZ: "${SWARMDECK_DEPTH_HZ:-2.0}"
+      SWARMDECK_DEPTH_MAX_POSE_AGE_S: "${SWARMDECK_DEPTH_MAX_POSE_AGE_S:-0.1}"
+      SWARMDECK_SIM_RESET_DIR: /run/swarmdeck-reset
+      SWARMDECK_PEER_BODY_MASK: "${SWARMDECK_PEER_BODY_MASK:-false}"
+      SWARMDECK_PEER_PLATFORMS: "${SWARMDECK_PEER_PLATFORMS:-}"
+      SWARMDECK_INTER_ROBOT_CLOSURES: "${SWARMDECK_INTER_ROBOT_CLOSURES:-false}"
+      SWARMDECK_PLANNING_FRAME_TEMPLATE: "{robot}/odom"
+      SWARMDECK_SERVER_URL: http://server:8080
+      SWARMDECK_MISSION_GC_KEEP_RECENT: "${SWARMDECK_MISSION_GC_KEEP_RECENT:-3}"
+      SWARMDECK_MISSION_GC_DRY_RUN: "${SWARMDECK_MISSION_GC_DRY_RUN:-false}"
+    volumes:
+      - ../../autonomy:/app/autonomy:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer:/cslam_ws/src/swarmdeck_peer:ro
+      - ../dds:/app/deploy/dds:ro
+      - peer_maps:/maps
+      - ../../sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}:/run/swarmdeck-reset:ro
+    command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && source /cslam_ws/install/setup.bash && exec ros2 launch swarmdeck_peer peer.launch.py"]
+    depends_on:
+      sim:
+        condition: service_started
+    restart: unless-stopped
+  peer1:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "1"
+  peer2:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "2"
+  peer3:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "3"
+  peer4:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "4"
+  peer5:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "5"
+
+  mapping:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.mapping
+    image: "${SWARMDECK_MAPPING_IMAGE:-swarmdeck-mapping:mola-native}"
+    environment:
+      SWARMDECK_MAPS_ROOT: /maps
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
+      SWARMDECK_MOLA_IMPORTER: /mapping_ws/install/swarmdeck_mapping/bin/swarmdeck-mola-import
+      SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+      SWARMDECK_MOLA_TIMEOUT_S: "${SWARMDECK_MOLA_TIMEOUT_S:-30}"
+      SWARMDECK_MOLA_POLL_S: "${SWARMDECK_MOLA_POLL_S:-0.2}"
+      SWARMDECK_MOLA_RETRY_S: "${SWARMDECK_MOLA_RETRY_S:-5}"
+      # Archival <peer>/mola builds per robot at most this often (0: every change).
+      SWARMDECK_MOLA_ARCHIVE_INTERVAL_S: "${SWARMDECK_MOLA_ARCHIVE_INTERVAL_S:-45}"
+      SWARMDECK_MOLA_MAX_OUTPUT_BYTES: "${SWARMDECK_MOLA_MAX_OUTPUT_BYTES:-268435456}"
+      SWARMDECK_MOLA_KEEP_GENERATIONS: "${SWARMDECK_MOLA_KEEP_GENERATIONS:-2}"
+      SWARMDECK_MOLA_PARALLEL_PEERS: "${SWARMDECK_MOLA_PARALLEL_PEERS:-4}"
+    volumes:
+      - peer_maps:/maps
+    command:
+      - swarmdeck-mola-worker
+      - --maps-root
+      - /maps
+      - --timeout
+      - "${SWARMDECK_MOLA_TIMEOUT_S:-30}"
+      - --poll
+      - "${SWARMDECK_MOLA_POLL_S:-0.2}"
+      - --retry
+      - "${SWARMDECK_MOLA_RETRY_S:-5}"
+      - --max-output-bytes
+      - "${SWARMDECK_MOLA_MAX_OUTPUT_BYTES:-268435456}"
+      - --keep-generations
+      - "${SWARMDECK_MOLA_KEEP_GENERATIONS:-2}"
+      - --parallel-peers
+      - "${SWARMDECK_MOLA_PARALLEL_PEERS:-4}"
+    restart: unless-stopped
 
 volumes:
+  peer_maps:
+
   duck_detector_models:
   # Two Unix sockets, the generated world glTF and the generated
   # experiment, shared by argos, sim and fast_livo2. A named volume

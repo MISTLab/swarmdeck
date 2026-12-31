@@ -1,0 +1,127 @@
+{
+ "note": "Review case I4: robot_1 reset (placement 1 and its slots 2 and 5 go) and robot_0 tombstones three submaps. Removals are entries and count toward max_records 2: placement ops first.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.6\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.6",
+   "max_records": 2
+  }
+ },
+ "response": {
+  "body": {
+   "complete": false,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.d6.7.0.2",
+   "epoch": "E1",
+   "head": 7,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0707070707070707070707070707070707070707070707070707070707070707",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 6,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1010101010101010101010101010101010101010101010101010101010101010"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "T_world_navigation": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:e3f72116018400edba06bef2",
+     "index": 2,
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "solution_order": [
+      0,
+      -1
+     ]
+    }
+   ],
+   "removed": [],
+   "removed_placements": [
+    1
+   ],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [],
+   "transforms": "",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.d6.7.0.2\""
+  },
+  "status": 200
+ },
+ "step": "08-mass-retirement-page1"
+}

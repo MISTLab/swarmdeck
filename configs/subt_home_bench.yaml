@@ -1,0 +1,67 @@
+# tools/subt_home_bench.py: where Return Home is tested from, in the SubT
+# Finals world. A route is a way out of the hangar that a robot drove in the
+# fleet baseline (fleet6-base-r1, ground truth; world x, y): the bench sends
+# its poses one by one as Navigate goals (tools/sim_trial.py --drive-to), so
+# the robot arrives with the map and the trail of having driven there. A
+# location is the first `poses` poses of a route: Return Home is sent from
+# its last one.
+#
+# The world: the hangar (x -19..-10, z 0.2) opens east into a tunnel to the
+# junction at (20, 0); from there south along x = 22. At y = -20 a branch
+# east to x = 61. At y = -60: west, ramp A down to the -5 m level (foot at
+# x = -9); east, a tunnel at z 0.1 to x = 126, then ramp B down to the -5 m
+# level from x = 150 on, a rubble lane under 1 m wide at x = 186..188, a
+# connector north at x = 215..223 to the tunnel at y = -40, the mound at
+# (301, -40), and a branch south at x = 341.
+routes:
+  ramp_a:
+    scenario: 1robot_subt_home_bunker
+    poses: [
+      [-6.3, -0.4], [3.2, -0.3], [12.6, -0.2], [16.5, -1.3], [20.2, -4.8], [21.2, -8.8],
+      [21.4, -14.1], [23.2, -19.9], [22.6, -24.0], [22.6, -33.4], [21.8, -38.5], [21.8, -46.4],
+      [21.8, -54.3], [20.8, -59.4], [19.6, -61.0], [10.5, -60.7], [7.7, -61.8], [5.9, -61.0],
+      [5.0, -59.8], [2.9, -59.4], [-1.2, -59.8], [-4.0, -58.9], [-9.5, -59.3],
+    ]
+  branch:
+    scenario: 1robot_subt_home_scout
+    poses: [
+      [-9.5, 0.2], [-6.4, -0.2], [4.9, 1.1], [13.3, 0.8], [16.8, -1.5], [20.2, -5.3],
+      [22.7, -14.3], [22.0, -16.2], [22.3, -17.9], [24.1, -19.0], [30.3, -19.6], [36.5, -20.3],
+      [45.4, -20.5], [54.3, -20.7], [58.0, -22.5],
+    ]
+  east:
+    scenario: 1robot_subt_home_scout
+    poses: [
+      [-9.5, 0.2], [2.4, -0.5], [14.4, -1.1], [17.3, -2.1], [20.3, -5.1], [22.3, -10.0],
+      [21.9, -20.5], [22.8, -27.8], [22.7, -34.2], [21.8, -37.1], [21.0, -45.3], [21.2, -55.8],
+      [23.0, -58.3], [27.9, -59.8], [35.2, -60.2], [43.4, -59.2], [51.3, -59.3], [59.2, -59.3],
+      [62.3, -58.5], [65.1, -59.7], [71.8, -60.2], [78.5, -60.6], [83.6, -59.7], [94.0, -59.9],
+      [104.5, -60.1], [110.8, -58.9], [118.1, -58.9], [121.4, -60.9], [129.8, -60.9], [132.7, -60.1],
+      [140.2, -61.1], [148.1, -60.5], [156.1, -60.0], [160.1, -60.6], [167.5, -60.6], [174.9, -60.5],
+      [182.8, -58.9], [186.0, -59.6], [189.7, -61.3], [195.8, -60.5], [205.2, -60.3], [214.6, -60.0],
+      [215.7, -59.9], [220.1, -55.5], [221.5, -50.5], [222.9, -41.4], [224.2, -40.4], [236.2, -40.7],
+      [248.1, -41.0], [254.4, -40.6], [261.4, -38.6], [271.3, -39.0], [281.2, -39.5], [285.2, -40.4],
+      [293.5, -40.1], [301.9, -39.8], [304.9, -39.0], [309.4, -41.4], [312.4, -40.6], [321.8, -41.0],
+      [328.0, -40.8], [334.3, -40.6], [339.5, -39.8], [340.8, -41.3], [341.1, -45.6], [342.3, -47.0],
+      [342.5, -52.2], [341.0, -57.3],
+    ]
+
+locations:
+  # Upper level, the cross tunnel south of the first junction.
+  stem: {route: ramp_a, poses: 10}
+  # Upper level, the end of the branch east at y = -20.
+  branch: {route: branch, poses: 15}
+  # On ramp A, half-way down (z -1.4).
+  ramp_a_mid: {route: ramp_a, poses: 19}
+  # Lower level, the foot of ramp A (z -4.8).
+  ramp_a_foot: {route: ramp_a, poses: 23}
+  # On ramp B, a third of the way down (z -1.7).
+  ramp_b_mid: {route: east, poses: 31}
+  # Lower level, the tunnel between ramp B and the rubble lane.
+  lower: {route: east, poses: 36}
+  # Lower level, past the rubble lane: home leads back through it.
+  rubble_east: {route: east, poses: 41}
+  # The tunnel beyond the mound (x > 300).
+  mound_east: {route: east, poses: 62}
+  # The end of the branch south at x = 341, 450 m of trail from the hangar.
+  far_branch: {route: east, poses: 68}

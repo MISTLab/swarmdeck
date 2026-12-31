@@ -1,0 +1,189 @@
+{
+ "expected_client_state": {
+  "cursor": "O1.2",
+  "epoch": "O1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_1",
+    "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27"
+   }
+  },
+  "slots": {
+   "0": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "5555555555555555555555555555555555555555555555555555555555555555"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_1/4567e185-fc17-53d7-be64-b80ef8805f27/submap/0"
+   }
+  }
+ },
+ "note": "robot_1 accepts [3, 0]. An owner scope's frame is the robot's run and graph epoch, so this is a delta: the header and a placement upsert.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"O1.1\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "query": {
+   "component_id": "component:042148c143b699cb9cc57443",
+   "cursor": "O1.1",
+   "max_records": 8,
+   "robot_id": "robot_1"
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "component:042148c143b699cb9cc57443",
+   "cursor": "O1.2",
+   "epoch": "O1",
+   "head": 2,
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|4567e185-fc17-53d7-be64-b80ef8805f27|0",
+    "snapshot_id": "3434343434343434343434343434343434343434343434343434343434343434",
+    "solution_order": [
+     3,
+     0
+    ],
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_1": [
+      3,
+      0
+     ]
+    },
+    "sources": [
+     {
+      "revision": 2,
+      "robot_id": "robot_1",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4444444444444444444444444444444444444444444444444444444444444444"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "T_world_navigation": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "index": 0,
+     "robot_id": "robot_1",
+     "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27",
+     "solution_order": [
+      3,
+      0
+     ]
+    }
+   ],
+   "removed": [],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": "robot_1",
+   "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+   "submaps": [],
+   "transforms": "",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"O1.2\""
+  },
+  "status": 200
+ },
+ "step": "16-owner-scope-order-known"
+}

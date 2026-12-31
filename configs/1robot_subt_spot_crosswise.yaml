@@ -1,0 +1,56 @@
+# One Bunker in the SubT Finals world, driven to where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
+# The passage of 1robot_subt_spot_uncertified.yaml (1.5 to 2 m between its
+# walls, running south from the tunnel bend at (61.5, -32) to (62.5, -48)),
+# with the robot's map turned a quarter: it spawns facing east, so the
+# passage runs along its odometry y axis, as it did for robot_1 of
+# fleet6-base-r1, which stood here 17.7 minutes beside the east wall with
+# every edge out of its pose and its way back refused (MGG swept driven
+# ground with a map-aligned box, laid across the passage; 2026-11-14). The
+# uncertified spot spawns facing south and never showed it.
+# Start: as the uncertified spot, 6.3 m north of the stall at the tunnel
+# bend, on level floor 2.5 m from the walls, facing east. The bench drives
+# the robot to "hazard" (robot_1's stall x, y, yaw) with a Navigate goal and
+# sends Explore when it arrives. "beyond" is the passage's south end.
+name: 1robot_subt_spot_crosswise
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 61.5, y: -29.5, z: 0.15, yaw: 0.0}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 61.75, y: -36.53, yaw: -1.5708}
+  beyond: {x: 62.0, y: -47.5}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

@@ -14,63 +14,54 @@ robot_type: agilex_bunker
 ros_distro: humble
 network_iface: auto
 
-# Bunker is 1.023 x 0.778 m, and `base_frame` is at the lidar origin, so this
-# radius must be measured from the LIDAR rather than the chassis centre. The sensor is
-# mounted at the front, 0.15 m ahead of centre, which puts the far (rear) corners
-# 0.767 m away; round up so the UI never draws a footprint smaller than the
-# physical tracked chassis.
-#
-# This was 0.65 until 2026-08-21 -- the 0.643 m radius about the chassis *centre*,
-# which is the wrong origin here and left 0.117 m of real chassis outside the
-# circle. The registered-cloud map path reuses this radius to reject lidar returns
-# from the chassis itself; under-sized, rear-deck self-hits survive the filter and
-# ScanGridAccumulator quite correctly marks them permanently occupied, so the
-# moving robot paints a trail of itself into the map.
-footprint_radius: 0.77
+# Botman is an AgileX Bunker Mini (0.674 x 0.596 x 0.288 m), padded outward to
+# 0.700 x 0.620 m for deck cables. `base_frame` is a physical-forward frame at
+# the lidar origin, mounted 0.120 m ahead of chassis center (matching Aslan's
+# Bunker Mini envelope), so the far rear corners are hypot(0.470, 0.310) =
+# 0.563 m away. The registered-cloud map path reuses this radius to reject
+# chassis self-returns.
+footprint_radius: 0.55
 # Exact chassis rectangle in physical-forward `base_frame`, x forward / y left.
 # Keep this identical to swarmdeck_nav's Nav2 launch footprint so the map and
 # collision checker show the same four corners.
 footprint:
-  - [0.362, 0.389]
-  - [0.362, -0.389]
-  - [-0.662, -0.389]
-  - [-0.662, 0.389]
+  - [0.220, 0.300]
+  - [0.220, -0.300]
+  - [-0.460, -0.300]
+  - [-0.460, 0.300]
 
 # /laser_odometry labels its child os_lidar, but live comparison against
 # /registered_scan proves its pose uses axes rotated pi from raw os_lidar.
 # The bridge therefore publishes map -> botman_base_link and Nav2 supplies the
 # explicit botman_base_link -> os_lidar rotation. The Bunker driver's unrelated
 # odom -> base_link tree remains disconnected.
-map_frame: map
+navigation_frame: map
 base_frame: botman_base_link
+# Physical Ouster OS0-64 height above the floor (matching Aslan & botman.launch.py).
+# With UltraFusion, botman_base_link sits at the os_lidar origin (0.630 m above
+# the floor), identical to aslan_base_link.
 lidar_height_m: 0.630
+# Botman's lidar is an Ouster OS0-64, like Aslan's: 64 beams over a 90 degree
+# vertical field of view. MGG's gain model uses this fan (hardware.launch.py).
+lidar:
+  model: ouster_os0_64
+  vertical_fov_deg: 90.0
 
 # /registered_scan is already transformed into `map`. SuperOdometry starts the
 # map at the lidar pose (about 0.630 m above the floor). The Bunker's nominal
 # collision height is 0.400 m, so the requested physical obstacle band is
 # 0.150..1.800 m above the floor. With floor_z present, the adapter converts
 # these physical heights into registered-map Z limits.
-map_cloud_height_band:
-  floor_z: -0.630
-  min_z: 0.150
-  max_z: 1.800
 retain_free_space: true
 
 topics:
   # SuperOdometry's confirmed live map-frame pose. The launch advertises
   # /state_estimation too, but that topic has no publisher on Botman.
   odom: /laser_odometry
-  map: ""                 # SuperOdometry publishes no OccupancyGrid
-  map_cloud: /registered_scan
-  # Nav2's planner_server publishes its global route in the robot namespace.
+  # MGG route in the robot navigation frame.
   plan: /botman_0/plan
-  # DWB's selected local trajectory; the adapter displays this over the global
-  # route because it is the path the controller is currently following.
+  # DWB's selected local trajectory, preferred for the dashboard route.
   local_plan: /botman_0/local_plan
-  # Nav2 costmaps are visualization-only snapshots; the adapter never republishes
-  # them to the planner or merges them into SwarmDeck's occupancy map.
-  global_costmap: /botman_0/global_costmap/costmap
-  local_costmap: /botman_0/local_costmap/costmap
   cmd_vel: /cmd_vel       # bunker_messenger.hpp's absolute subscription
   # The base driver exposes battery_voltage in BunkerStatus, mapped to percentage (23.0V empty -> 29.2V full).
   battery: /bunker_status
@@ -108,40 +99,60 @@ topics:
   nav_cmd_vel: /botman_0/cmd_vel_nav
 
 actions:
-  navigate_to_pose: /botman_0/navigate_to_pose
+  # Nav2 controller_server on the robot: MGG routes are executed here.
+  follow_path: /botman_0/follow_path
 
 perception:
   depth_max_age_s: 1.0
 
-# Under merge_mode: graph, the server performs trajectory-based pose-graph SLAM
-# from 3D keyframe uploads rather than synchronous 2D grid image registration.
-# Keyframes stream at ~0.5 Hz (keyframe_period_s: 2.0 or motion triggers);
-# cloud uploads serve the optional WebGL 3D viewer.
 rates:
   state_hz: 5.0
-  map_period_s: 4.0
-  cloud_period_s: 4.0
   camera_period_s: 0.2
-  keyframe_period_s: 2.0
 
 drive_timeout_s: 0.45
+# Botman's 8S LiFePO4 pack rests at ~26.1 V under idle load when 100% charged
+# (29.2 V is only the active charger cutoff, which capped the UI at ~50%).
 battery_voltage_min: 23.0
-battery_voltage_max: 29.2
+battery_voltage_max: 26.1
+
+local_motion_fence:
+  qualified: true
+  max_speed_mps: 1.5
+  deceleration_mps2: 0.9
+  latency_s: 0.15
+
+# Objective planning via onboard MGG for navigate and return-home goals.
+planning:
+  backend: mgg
+  goal_tolerance_m: 0.15
+  planar_tolerance_m: 0.10
+  max_inclination_rad: 0.5236
 
 # Onboard MGG selects goals; the existing navigation backend executes them.
 # Nominal body envelope and local site bounds: adjust before a new deployment.
 exploration:
   enabled: true
+  peer_coordination: true
   planner:
     cloud_topic: /ouster/points
     body_height_m: 0.4
+    allow_unknown_lattice_body: true
+    use_depth_in_local_planner: false
+    cloud_stride: 8
+    cloud_min_period_s: 0.25
+    ground_recheck_s: 0.05
+    local_map_resolution_m: 0.15
+    local_map_window_size_m: [12.0, 12.0, 4.0]
+    local_lattice_resolution_m: 0.35
+    max_step_height_m: 0.22
+    local_max_step_height_m: 0.17
+    path_clearance_margin_m: 0.25
+    max_footprint_tilt_deg: 22.0
+    max_footprint_step_m: 0.16
+    max_footprint_cell_rise_m: 0.18
+    min_observed_ground_fraction: 0.50
+    size_extension_m: 0.01
+    departure_reverse_allowed: true
+    max_cross_slope_deg: 25.0
     bounds_min: [-60.0, -60.0, -3.0]
     bounds_max: [60.0, 60.0, 3.0]
-
-# Match delayed registered scans to raw RGB pixels using lens distortion + TF.
-# This OAK driver leaves RGB CameraInfo.frame_id empty; pin its optical frame.
-map_color:
-  enabled: true
-  camera_frame: oak_rgb_camera_optical_frame
-  max_age_s: 0.05
-  history_s: 2.0

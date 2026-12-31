@@ -4,8 +4,7 @@ import { QUALITY, type Quality } from './terrainData';
 import { VoxelTerrain } from './voxelTerrain';
 import { Robot3DManager } from './robot3d';
 import { Map3DLayers } from './map3dLayers';
-import type { MapRobot } from '../map2d/mapLayers';
-import type { MapInfo } from '$lib/types/protocol';
+import type { MapRobot } from '../map/mapRobot';
 
 export class Map3DScene {
   public canvas: HTMLCanvasElement;
@@ -29,7 +28,6 @@ export class Map3DScene {
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private ambientLight: THREE.AmbientLight;
-  private cameraFillLight: THREE.PointLight;
   private groundPlane: THREE.Plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 
   private isDisposed = false;
@@ -52,10 +50,9 @@ export class Map3DScene {
     this.scene = new THREE.Scene();
     // Clean, high-contrast tactical slate background (not pitch black)
     this.scene.background = new THREE.Color(0x1e242d);
-    this.scene.fog = new THREE.FogExp2(0x1e242d, 0.003);
 
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 500);
+    this.camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 5000);
     // Crucial: Set camera UP to Z axis so Z is UP everywhere without axis rotation bugs!
     this.camera.up.set(0, 0, 1);
 
@@ -83,10 +80,6 @@ export class Map3DScene {
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.bias = -0.0005;
     this.scene.add(this.sunLight);
-
-    // 4. Camera fill light for front-facing facets
-    this.cameraFillLight = new THREE.PointLight(0xf1f5f9, 1.2, 150);
-    this.scene.add(this.cameraFillLight);
 
     // Submodules
     this.gaussians = new GaussianLayer();
@@ -119,12 +112,25 @@ export class Map3DScene {
     );
 
     this.camera.lookAt(this.target);
-    const far = Math.max(500, this.distance * 4);
+    const b =
+      this.gaussians?.group?.visible && this.gaussians.count
+        ? {
+            minX: this.gaussians.bounds.min.x,
+            maxX: this.gaussians.bounds.max.x,
+            minY: this.gaussians.bounds.min.y,
+            maxY: this.gaussians.bounds.max.y,
+            minZ: this.gaussians.bounds.min.z,
+            maxZ: this.gaussians.bounds.max.z
+          }
+        : this.terrain?.bounds;
+    const mapExtent = b
+      ? Math.hypot(b.maxX - b.minX, b.maxY - b.minY, b.maxZ - b.minZ)
+      : 0;
+    const far = Math.max(5000, this.distance * 8, this.distance + mapExtent * 2);
     if (this.camera.far !== far) {
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
     }
-    this.cameraFillLight.position.copy(this.camera.position);
 
     // Update sunlight focal point to target
     this.sunLight.target.position.copy(this.target);
@@ -167,6 +173,12 @@ export class Map3DScene {
       return hit;
     }
     return null;
+  }
+
+  /** The displayed terrain surface under the pointer (a drone's goal is set above it), or null. */
+  public raycastSurface(ndc: THREE.Vector2): THREE.Vector3 | null {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    return this.terrain.surfaceHit(this.raycaster);
   }
 
   /**
@@ -246,7 +258,11 @@ export class Map3DScene {
     if (!targets.length) return;
     const avgX = targets.reduce((sum, r) => sum + r.pose.x, 0) / targets.length;
     const avgY = targets.reduce((sum, r) => sum + r.pose.y, 0) / targets.length;
-    this.target.set(avgX, avgY, 0.4);
+    const zTargets = targets.filter((r) => r.pose.z !== undefined && Number.isFinite(r.pose.z));
+    const avgZ = zTargets.length
+      ? zTargets.reduce((sum, r) => sum + r.pose.z!, 0) / zTargets.length
+      : 0.4;
+    this.target.set(avgX, avgY, avgZ);
     this.updateCamera();
   }
 

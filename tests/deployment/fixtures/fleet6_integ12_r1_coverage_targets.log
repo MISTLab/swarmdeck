@@ -1,0 +1,10 @@
+2026-11-21T07:09:48.426640151Z [mggplanner_node-1] [INFO] [1795244988.426176885] [robot_1.mgg.mggplanner_node]: coverage target (12.7, -17.5): another robot's frontier
+2026-11-21T07:10:20.094758180Z [mggplanner_node-1] [INFO] [1795245020.094271921] [robot_1.mgg.mggplanner_node]: coverage target (12.7, -17.5) ended: arrived
+2026-11-21T07:10:40.096422948Z [mggplanner_node-1] [INFO] [1795245040.096122638] [robot_0.mgg.mggplanner_node]: coverage target (24.9, -81.9): frontier
+2026-11-21T07:12:20.097925555Z [mggplanner_node-1] [INFO] [1795245140.093972887] [robot_2.mgg.mggplanner_node]: coverage target (61.9, -38.7): frontier outside the band
+2026-11-21T07:13:03.433443310Z [mggplanner_node-1] [INFO] [1795245183.430448904] [robot_2.mgg.mggplanner_node]: coverage target (63.7, -28.9) ended: stalled near it, given up
+2026-11-21T07:13:20.097620100Z [mggplanner_node-1] [INFO] [1795245200.097360764] [robot_2.mgg.mggplanner_node]: coverage target (62.5, -24.3) ended: stalled on the way, released
+2026-11-21T07:13:20.098908272Z [mggplanner_node-1] [INFO] [1795245200.098607981] [robot_2.mgg.mggplanner_node]: coverage target (42.5, -21.3): frontier outside the band, another robot nearer
+2026-11-21T07:13:53.434795436Z [mggplanner_node-1] [INFO] [1795245233.431816612] [robot_2.mgg.mggplanner_node]: coverage target (59.5, -53.5): another robot's frontier, another robot nearer
+2026-11-21T07:16:46.763750179Z [mggplanner_node-1] [INFO] [1795245406.760634110] [robot_1.mgg.mggplanner_node]: coverage target (80.3, -49.9) ended: no longer a frontier
+2026-11-21T07:22:28.443919370Z [mggplanner_node-1] [INFO] [1795245748.442525925] [robot_3.mgg.mggplanner_node]: coverage target (44.7, -51.1) ended: another robot's, released

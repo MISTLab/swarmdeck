@@ -18,11 +18,9 @@ from adapters.runtime import (
     deep_merge,
     detections_message,
     hello_message,
-    map_cloud_height_limits,
     next_backoff,
-    project_occupied_cloud,
-    stamp_seconds,
     websocket_connect_kwargs,
+    stamp_seconds,
     yaw_of,
 )
 
@@ -56,37 +54,6 @@ def test_stamp_seconds_accepts_both_ros_timestamp_shapes():
     assert stamp_seconds(ros1) == 2.5
     assert stamp_seconds(ros2) == 2.5
     assert stamp_seconds(types.SimpleNamespace(stamp=None)) is None
-
-
-def test_map_cloud_height_limits_can_be_expressed_above_a_floor():
-    assert map_cloud_height_limits(
-        {
-            "floor_z": -0.5,
-            "min_z": 0.15,
-            "max_z": 0.65,
-        }
-    ) == pytest.approx((-0.35, 0.15))
-
-
-def test_map_cloud_height_limits_preserves_legacy_map_frame_profiles():
-    assert map_cloud_height_limits({"min_z": -0.3, "max_z": 0.5}) == pytest.approx(
-        (-0.3, 0.5)
-    )
-
-
-def test_project_occupied_cloud_keeps_unknown_cells_unknown():
-    result = project_occupied_cloud(
-        np.array([[1.0, 2.0], [1.1, 2.1], [math.nan, 4.0]]),
-        resolution=0.5,
-        padding_m=0.5,
-    )
-    assert result is not None
-    resolution, width, height, origin_x, origin_y, cells = result
-    assert resolution == pytest.approx(0.5)
-    assert (width, height) == (3, 3)
-    assert (origin_x, origin_y) == pytest.approx((0.5, 1.5))
-    assert int((cells == 100).sum()) == 1
-    assert int((cells == -1).sum()) == 8
 
 
 def test_cloud_xyz_honours_field_offsets_and_drops_nonfinite_rows():
@@ -187,6 +154,12 @@ def test_shared_telemetry_envelope_includes_split_paths():
     assert state["planned_path"] == [{"x": 1.0, "y": 2.0}]
 
 
+def test_shared_telemetry_reports_navigation_action_readiness():
+    bridge = _ProtocolBridge("adapter_sim/0.1.0")
+    bridge.navigation_ready = lambda: True
+    assert bridge.state()["navigation_ready"] is True
+
+
 def test_transport_defaults_are_the_hardware_keepalive():
     assert websocket_connect_kwargs(TRANSPORT_DEFAULTS) == {
         "ping_interval": 2.0,
@@ -218,3 +191,10 @@ def test_exploration_state_outranks_its_navigation_goal():
     bridge.exploration.active = False
     bridge.mode = "estop"
     assert bridge.state()["mode"] == "estop"
+
+
+def test_hello_advertises_pad_support_only_after_terrain_construction():
+    bridge = _ProtocolBridge("adapter_ros2/0.1.0")
+    assert "pad_exclusions" not in bridge.hello()["capabilities"]
+    bridge._pad_exclusions_ready = True
+    assert "pad_exclusions" in bridge.hello()["capabilities"]

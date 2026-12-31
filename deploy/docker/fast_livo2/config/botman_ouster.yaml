@@ -13,7 +13,12 @@
       lid_topic: "/ouster/points"
       imu_topic: "/vectornav/imu"
       img_topic: "/oak/rgb/image_raw/compressed"
-      img_en: 1
+      # LiDAR-inertial only. Replaying one recorded botman bag on the Orin
+      # (2026-09-30), LIO took 40 % of a core and 194 MB with its pose out
+      # 12 ms after the scan; LIVO took 74 %, 602 MB and 39 ms, and drifted
+      # 9 cm parked where LIO drifted 3 cm. The visual path is also where every
+      # memory leak below lived. 1 turns the camera back on.
+      img_en: 0
       lidar_en: 1
       ros_driver_bug_fix: false
       # Bound the input queues. Upstream leaves all three unbounded and
@@ -26,6 +31,12 @@
       max_img_buffer: 30       # ~2 s at 15 Hz, 0 = unbounded (upstream)
       max_lidar_buffer: 20     # ~2 s at 10 Hz
       max_imu_buffer: 4000     # ~10 s at 400 Hz
+      # Drop a lidar scan that does not start and end after the previous one
+      # (include/stamp_gate.h, patches/0003) instead of queuing it: the state
+      # and its published stamp take the scan's time. After a clock step
+      # backwards the estimator waits for time to pass its last scan; restart
+      # the service rather than waiting.
+      reject_nonprogressing_lidar: true
 
     # Camera model. Upstream read this through vk::camera_loader off the ROS 1
     # parameter server; the port builds vk::PinholeCamera from these directly.
@@ -103,6 +114,8 @@
       exposure_time_init: 0.0
 
     preprocess:
+      # 10 Hz Ouster: reject malformed multi-second offsets; do not re-stamp.
+      max_ouster_point_time_s: 0.12
       point_filter_num: 1
       filter_size_surf: 0.1
       lidar_type: 3      # OUST64. Selects oust64_handler in preprocess.cpp.
@@ -171,9 +184,18 @@
 
     uav:
       imu_rate_odom: false
-      gravity_align_en: false
+      # Rotate the world at initialisation so its z is against gravity (the
+      # VN-100's mean specific force). Without it the world is the IMU's
+      # first frame, and botman's odometry roll and pitch would be relative
+      # to wherever it happened to stand; ouster_deskew levels every capture
+      # with them (docs/robots/botman.md, "Level captures").
+      gravity_align_en: true
 
     publish:
+      # Stamp /aft_mapped_to_init with the scan time the pose belongs to, not
+      # the moment it was published (patches/0002): ouster_deskew places each
+      # capture, and brackets its deskew, by that stamp.
+      odom_stamp_state_time: true
       dense_map_en: true
       # Upstream republishes the whole path every frame; unbounded over a long run.
       path_max_poses: 2000     # 0 restores upstream unbounded behaviour

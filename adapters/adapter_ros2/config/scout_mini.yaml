@@ -29,17 +29,13 @@ footprint:
 # (/lvi_sam/lidar/mapping/odometry) is already loop-closure-corrected, so odom_lidar is
 # the closest thing this robot has to a fixed/global frame — use it where the protocol
 # expects "map". Do not default this back to map/base_link; that pair does not exist here.
-map_frame: odom_lidar
+navigation_frame: odom_lidar
 base_frame: base_link_filtered
 lidar_height_m: 0.575
 
 # LVI-SAM's registered map origin is approximately 0.575 m above the floor
 # (measured on tars). Keep returns from 0.150..1.800 m above the floor. The adapter converts these
 # physical heights through floor_z before filtering the registered cloud.
-map_cloud_height_band:
-  floor_z: -0.575
-  min_z: 0.150
-  max_z: 1.800
 retain_free_space: true
 
 topics:
@@ -48,10 +44,9 @@ topics:
   # scout_base_node's raw `odom` wheel odometry.
   odom: /odometry/filtered
   # No OccupancyGrid publisher exists in rover_agx.launch. LVI-SAM produces a 3D point
-  # cloud map, not a 2D grid; voxblox/octomap nodes exist elsewhere in mist_ws but are
+  # cloud map, not a 2D grid; legacy mapping nodes exist elsewhere in mist_ws but are
   # not wired into this launch file. Left empty per protocol rule 4 (never advertise a
   # capability that times out) until something actually publishes nav_msgs/OccupancyGrid.
-  map: ""
   plan: ""
   # scout_messenger.cpp subscribes "/cmd_vel" with a leading slash, so it is the global
   # topic regardless of any namespace scout_base.launch wraps the node in.
@@ -68,21 +63,16 @@ topics:
   # would describe topics that do not exist.
   camera_depth: ""
   camera_info: ""
-  # This profile has no Nav2 costmap publisher.
-  global_costmap: ""
-  local_costmap: ""
 
 actions:
   # No move_base or Nav2 action server exists in this stack. tars drives via gbplanner +
   # local_planner + RosBuzz — waypoint/behavior-driven autonomy, not an actionlib
-  # navigate_to_pose goal. Left at the protocol default; it will not resolve against this
+  # goal action goal. Left at the protocol default; it will not resolve against this
   # robot as configured, and wiring real navigation needs a translation layer, not a
   # topic-name fix.
-  navigate_to_pose: navigate_to_pose
 
 rates:
   state_hz: 5.0
-  map_period_s: 2.0
   camera_period_s: 0.2
 
 drive_timeout_s: 0.45   # SwarmDeck protocol default — scout_base_node's own cmd_vel watchdog behavior (if any) was not inspected

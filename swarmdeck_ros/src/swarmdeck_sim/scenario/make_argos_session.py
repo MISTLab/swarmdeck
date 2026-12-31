@@ -3,13 +3,13 @@
 
     python3 make_argos_session.py --config configs/4robot.yaml -o session.argos
 
-Everything physical in the output comes from `spawn_fleet.py`, which the Gazebo
-backend, `session.launch.py` and `adapters/adapter_sim/adapter_sim.py` all read
-too. That is deliberate: chassis footprints and sensor mounts appear in Nav2's
-costmap parameters, in the SLAM static transforms, in the adapter's `hello`, and
-now in this XML, and a second table of them would drift silently. A lidar
-mounted 0.25 m lower than SLAM believes tilts and offsets every scan, and no
-part of the stack reports an error.
+Everything physical in the output comes from `spawn_fleet.py`, which
+`session.launch.py` and `adapter_sim` all read too. That is deliberate:
+chassis footprints and sensor mounts appear in Nav2, the adapter protocol,
+and this XML, and a second table would drift silently.
+
+The procedural geometry is shared with the ARGoS mesh builder in
+`indoor_geometry.py`.
 
 Two things in the output are worth understanding before editing it.
 
@@ -39,11 +39,14 @@ measure nothing.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+from typing import Any
 import math
 import os
 import re
 import sys
 from pathlib import Path
+from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 import yaml
@@ -53,48 +56,19 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
 sys.path.insert(0, str(HERE))
 
-from generate_world import place_targets  # noqa: E402
+from indoor_geometry import place_targets  # noqa: E402
 from make_argos_world import collision_path, target_classes  # noqa: E402
+from mesh_config import mesh_config  # noqa: E402
 from spawn_fleet import (  # noqa: E402
+    MAX_FLEET_ROBOTS,
     lidar_spec,
     odometry_spec,
     odometry_types,
+    robot_lidar_spec,
     robot_spec,
     robot_types,
 )
-
-# Bistro scene constants
-BISTRO_ARENA_SIZE = "200,210,70"
-BISTRO_ARENA_CENTER = "24,-4,25"
-
-# Night lighting for Bistro (Amazon Lumberyard Bistro scene)
-BISTRO_SKY_LUX = 8.0
-BISTRO_SUN_LUX = 0.0
-BISTRO_SKY_COLOR = "0.045,0.055,0.085"
-BISTRO_APERTURE = 2.0
-BISTRO_SHUTTER = 0.02
-BISTRO_ISO = 400.0
-
-# Shared deployment on a clear street patch; z clears the local cobblestones.
-BISTRO_DEFAULT_START_POSES = {
-    f"robot_{i}": {"x": x, "y": y, "z": 0.15, "yaw": -math.pi / 2}
-    for i, (x, y) in enumerate(((-12, 4), (-12, 6), (-14, 4), (-14, 6)))
-}
-
-# Safe street / sidewalk coordinates for detection targets in Bistro
-BISTRO_TARGET_PLACEMENTS = [
-    (-8.0, 5.0, -1.5),
-    (-7.0, -10.0, -1.5),
-    (-5.0, -13.0, 0.0),
-    (5.0, -15.0, 0.0),
-    (25.0, -20.0, -0.3),
-    (35.0, -24.0, 0.0),
-    (18.0, -17.0, 3.14),
-    (8.0, -14.0, 3.14),
-    (-2.0, -14.0, 3.14),
-    (-8.5, -3.0, 1.57),
-]
-
+from worlds import MESH_WORLDS, MeshWorld, world_name  # noqa: E402
 
 # Small detection props are visible sensor targets, not infinite-mass barriers.
 NONBLOCKING_TARGET_CLASSES = frozenset(
@@ -102,46 +76,56 @@ NONBLOCKING_TARGET_CLASSES = frozenset(
 )
 
 
-def find_bistro_assets_dir(custom_path: Path | str | None = None) -> Path:
-    candidates: list[Path] = []
-    if custom_path:
-        candidates.append(Path(custom_path))
-    for env_var in ("SWARMDECK_BISTRO_DIR", "BISTRO_ASSETS_DIR", "BISTRO_DIR"):
-        val = os.environ.get(env_var)
-        if val:
-            candidates.append(Path(val))
-    candidates.extend(
-        [
-            REPO.parent
-            / "argos3-examples"
-            / "experiments"
-            / "bistro_exploration"
-            / "assets",
-            REPO / "argos" / "assets" / "bistro",
-            Path("/app/argos3-examples/experiments/bistro_exploration/assets"),
-            Path("/argos3-examples/experiments/bistro_exploration/assets"),
-        ]
-    )
-    for c in candidates:
-        if c.is_dir() and (c / "bistro_exterior.glb").exists():
-            return c.resolve()
-        if c.is_dir() and (c / "assets" / "bistro_exterior.glb").exists():
-            return (c / "assets").resolve()
-    searched = "\n  - ".join(str(p) for p in candidates)
-    raise FileNotFoundError(
-        f"Cannot find Bistro assets (bistro_exterior.glb). Searched:\n  - {searched}\n"
-        f"Set SWARMDECK_BISTRO_DIR or pass --bistro-dir."
-    )
+def world_lights(path: Path) -> list[str]:
+    """The <point>/<spot> lamps of a world's light file, one XML line each.
+
+    Bistro ships a bare list of <point> elements under a comment that holds
+    "--" (a command line), which no XML parser accepts; the Fuel importer
+    writes a <lights> root with a comment per lamp. Comments are dropped
+    before parsing, so the output carries the lamps and only the lamps.
+    """
+    text = re.sub(r"<!--.*?-->", "", path.read_text(), flags=re.DOTALL)
+    root = ElementTree.fromstring(f"<lights>{text}</lights>")
+    return [
+        ElementTree.tostring(lamp, encoding="unicode").strip()
+        for lamp in root.iter()
+        if lamp.tag in ("point", "spot")
+    ]
 
 
-def _sanitize_xml_comments(xml_text: str) -> str:
-    """XML 1.0 disallows '--' inside comments."""
+def robot_floodlights(
+    robot_ids: list[str],
+    types: list[str],
+    cfg: bool | dict[str, Any],
+    indent: str = "        ",
+) -> list[str]:
+    """Mounts a forward-facing floodlight on each robot entity for camera navigation.
 
-    def fix_comment(match: re.Match) -> str:
-        content = match.group(1).replace("--", "- -")
-        return f"<!--{content}-->"
-
-    return re.sub(r"<!--(.*?)-->", fix_comment, xml_text, flags=re.DOTALL)
+    ARGoS's photorealism plugin attaches any <spot> with an `entity` attribute to that
+    robot's origin anchor, tracking its pose every tick in the body frame (+x forward).
+    A wide beam (inner 35 deg, outer 55 deg) covers the camera's 60 deg FOV, with a
+    slight downward pitch (-0.05 z component) to illuminate the floor ahead as well as
+    walls and ceiling in dark tunnels.
+    """
+    params = cfg if isinstance(cfg, dict) else {}
+    intensity = params.get("intensity", 4000)
+    falloff = params.get("falloff", 25)
+    inner = params.get("inner_angle", 35)
+    outer = params.get("outer_angle", 55)
+    color = params.get("color", "1.0,0.95,0.85")
+    direction = params.get("direction", "1,0,-0.05")
+    lines: list[str] = []
+    for rid, profile in zip(robot_ids, types):
+        spec = robot_spec(profile)
+        camera_z = spec.base_height + spec.camera_z
+        pos = _vec(spec.camera_x, 0.0, camera_z)
+        lines.append(
+            f"{indent}<spot entity={_attr(rid)} position={_attr(pos)} "
+            f'direction={_attr(direction)} intensity="{intensity:g}" '
+            f'falloff="{falloff:g}" inner_angle="{inner:g}" '
+            f'outer_angle="{outer:g}" color={_attr(color)} />'
+        )
+    return lines
 
 
 # Ultra-Fusion's tooling is built around 100 Hz. `make_profile.py` derives the
@@ -153,8 +137,9 @@ def _sanitize_xml_comments(xml_text: str) -> str:
 TICKS_PER_SECOND = 100
 
 # Sensor rates, as divisors of the tick rate.
-LIDAR_HZ = 10.0  # what a VLP-16 actually spins at
-CAMERA_HZ = 5.0  # matches the adapter's JPEG preview budget
+CAMERA_HZ = float(
+    os.environ.get("SWARMDECK_CAMERA_HZ", "5.0")
+)  # matches the adapter's JPEG preview budget
 EXCHANGE_HZ = 10.0  # how often ROS sees an observation, and the /clock rate
 
 # The photorealistic camera's resolution is the single biggest render-cost dial
@@ -167,6 +152,12 @@ CAMERA_RESOLUTION = tuple(
     int(v) for v in os.environ.get("SWARMDECK_CAMERA_RESOLUTION", "320,240").split(",")
 )
 CAMERA_FOV_DEG = 60.0
+# What the camera renders: "rgb,depth" (the default), "rgb", or "none" for no
+# camera at all. Nothing that plans reads the camera (the planners take the
+# lidar): RGB is the dashboard video and the detector's input, depth places a
+# detection or a camera click. A trial that uses neither can drop them.
+# SWARMDECK_CAMERA_MODALITIES=none
+CAMERA_MODALITIES = os.environ.get("SWARMDECK_CAMERA_MODALITIES", "rgb,depth")
 
 # Ultra-Fusion's lidar-inertial modes register on the vertical structure of the
 # cloud. A planar scan has none, so a fleet configured with one produces an
@@ -198,8 +189,35 @@ def _fmt(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".") or "0"
 
 
+def _exact(value: float) -> str:
+    """Round-trip precision, for scalars a 4-decimal _fmt could zero or move."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
+
+
 def _vec(*values: float) -> str:
     return ",".join(_fmt(v) for v in values)
+
+
+# simulation.odometry_drift_percent -> the drift sensor's orientation_drift
+# (radians of heading noise per metre moved in a tick, drawn every tick). The
+# heading then wanders as a random walk of variance orientation_drift^2 * d
+# per metre, d the metres moved in a tick, and on a straight drive of length
+# L the position error has standard deviation
+# orientation_drift * sqrt(d / 3) * L^1.5. The key states that error as a
+# percentage of L at L = 400 m for a robot moving 0.7 m/s (d = 0.007 m), the
+# ground robots' speed while moving in the fleet runs. Measured on the
+# installed sensor (deploy/patches/argos/odometry_replay.cpp) in
+# docs/operations/known-issues.md.
+ODOMETRY_DRIFT_REFERENCE_M = 400.0
+ODOMETRY_DRIFT_REFERENCE_STEP_M = 0.7 / TICKS_PER_SECOND
+
+
+def odometry_orientation_drift(percent: float) -> float:
+    """The sensor's ``orientation_drift`` for ``simulation.odometry_drift_percent``."""
+    return (percent / 100.0) * math.sqrt(
+        3.0 / (ODOMETRY_DRIFT_REFERENCE_STEP_M * ODOMETRY_DRIFT_REFERENCE_M)
+    )
 
 
 def _divider(hz: float) -> int:
@@ -207,7 +225,15 @@ def _divider(hz: float) -> int:
 
 
 def controller_block(
-    rid: str, profile: str, spec, lidar, odometry: Any = True, indent: str = "    "
+    rid: str,
+    profile: str,
+    spec,
+    lidar,
+    odometry: Any = True,
+    indent: str = "    ",
+    *,
+    parked_lidar_divider: int = 0,
+    odometry_drift_percent: float = 0.0,
 ) -> list[str]:
     """One robot's controller, with its sensors mounted from `RobotSpec`.
 
@@ -234,15 +260,47 @@ def controller_block(
         )
     else:
         odometry_attrs = f'implementation="{spec_obj.implementation}"'
+        if spec_obj.implementation == "drift" and odometry_drift_percent > 0:
+            # Without the attribute the sensor dead-reckons the true motion.
+            drift = odometry_orientation_drift(odometry_drift_percent)
+            odometry_attrs += f' orientation_drift="{drift:.6g}"'
     lidar_z = spec.base_height + spec.lidar_z
     camera_z = spec.base_height + spec.camera_z
     vfov_deg = math.degrees(lidar.vfov)
     h_res = 360.0 / lidar.h_samples
+    # Four 90-degree faces must cover the extreme elevations at their
+    # corners too, where the forward projection is reduced by cos(45°).
+    # Keep one pixel of margin for the serialized angle and edge sampling.
+    face_width = 512
+    face_height = max(
+        192, math.ceil(face_width * math.sqrt(2.0) * math.tan(lidar.vfov)) + 1
+    )
+    if spec.flight is not None:
+        # The drone flies through its flight system (a PX4-offboard-shaped
+        # actuator) and has no wheels to encode.
+        drive_actuators = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+        drive_sensors = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+    else:
+        drive_actuators = [
+            f'{indent}    <differential_steering implementation="default" />',
+        ]
+        drive_sensors = [
+            # The encoder noise is what makes wheel odometry worth fusing
+            # rather than trusting. The medium dead-reckons Ultra-Fusion's
+            # wheel channel from the covered distances this reports.
+            f'{indent}    <differential_steering implementation="default"',
+            f'{indent}                           vel_noise_range="-0.2:0.2"',
+            f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        ]
     lines = [
         f'{indent}<swarmdeck_robot_controller id={_attr(rid + "_ctrl")}',
         f"{indent}    library={_attr(LIBRARY)}>",
         f"{indent}  <actuators>",
-        f'{indent}    <differential_steering implementation="default" />',
+        *drive_actuators,
         f"{indent}  </actuators>",
         f"{indent}  <sensors>",
         f'{indent}    <positioning implementation="default" />',
@@ -253,29 +311,40 @@ def controller_block(
         f"{indent}                          rings={_attr(lidar.rings)}",
         f"{indent}                          vertical_fov={_attr(_vec(-vfov_deg, vfov_deg))}",
         f'{indent}                          horizontal_resolution={_attr(f"{h_res:.4f}")}',
+        f'{indent}                          faces="4"',
+        f"{indent}                          face_resolution={_attr(_vec(face_width, face_height))}",
         f"{indent}                          max_range={_attr(_fmt(lidar.range_max))}",
         # A real time-of-flight unit is specified around +/-3 cm. Zero noise
         # hands the scan matcher an accuracy it will never have on hardware.
         f'{indent}                          range_noise_std_dev="0.03"',
-        f"{indent}                          framerate_divider={_attr(_divider(LIDAR_HZ))} />",
-        f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
-        f'{indent}                           anchor="origin"',
-        f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
-        f'{indent}                           orientation="0,0,0"',
-        f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
-        f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
-        f'{indent}                           near="0.05" far="40"',
-        f'{indent}                           modalities="rgb,depth"',
-        f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+        *(
+            [
+                f"{indent}                          parked_framerate_divider={_attr(parked_lidar_divider)}",
+                f"{indent}                          parked_after_ticks={_attr(TICKS_PER_SECOND)}",
+            ]
+            if parked_lidar_divider
+            else []
+        ),
+        f"{indent}                          framerate_divider={_attr(_divider(lidar.rate))} />",
+        *(
+            [
+                f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
+                f'{indent}                           anchor="origin"',
+                f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
+                f'{indent}                           orientation="0,0,0"',
+                f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
+                f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
+                f'{indent}                           near="0.05" far="40"',
+                f"{indent}                           modalities={_attr(CAMERA_MODALITIES)}",
+                f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+            ]
+            if CAMERA_MODALITIES != "none"
+            else []
+        ),
         f'{indent}    <imu implementation="default"',
         f'{indent}         gyro_noise_std_dev="0.002" accel_noise_std_dev="0.02"',
         f'{indent}         gyro_bias_walk_std_dev="0.0002" accel_bias_walk_std_dev="0.002" />',
-        # The encoder noise is what makes wheel odometry worth fusing rather
-        # than trusting. The medium dead-reckons Ultra-Fusion's wheel channel
-        # from the covered distances this reports.
-        f'{indent}    <differential_steering implementation="default"',
-        f'{indent}                           vel_noise_range="-0.2:0.2"',
-        f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        *drive_sensors,
         # The pose the whole ROS stack navigates on. See the module docstring.
         f"{indent}    <odometry {odometry_attrs} />",
         f"{indent}  </sensors>",
@@ -287,11 +356,48 @@ def controller_block(
     return lines
 
 
+# Scattered targets (MeshWorld.scatter_targets): how far from the fleet's start
+# they have to be along the floor, and how far apart from each other.
+SCATTER_MIN_DISTANCE_M = 25.0
+SCATTER_SPACING_M = 15.0
+
+
+def scattered_targets(
+    surface, start: dict, seed: int, count: int
+) -> tuple[list[tuple[float, float, float]], list[float]]:
+    """(x, y, yaw) and floor height of `count` targets over the reachable floor.
+
+    Seeded, so a scenario keeps its layout; the first is in the far end of
+    the network, and none is within SCATTER_MIN_DISTANCE_M of the start.
+    """
+    import random
+
+    from walkable import reachable_floor, scatter
+
+    floor = reachable_floor(
+        surface.triangles,
+        (float(start["x"]), float(start["y"]), float(start.get("z", 0.0))),
+    )
+    rng = random.Random(seed)
+    picks = scatter(
+        floor,
+        count,
+        rng,
+        min_distance=SCATTER_MIN_DISTANCE_M,
+        spacing=SCATTER_SPACING_M,
+    )
+    placements = [
+        (float(floor.x[n]), float(floor.y[n]), rng.uniform(-math.pi, math.pi))
+        for n in picks
+    ]
+    return placements, [float(floor.z[n]) for n in picks]
+
+
 def generate_argos_xml(
     config_path: Path,
     robot_count: int | None = None,
     world_gltf: str = "indoor.gltf",
-    bistro_dir: Path | str | None = None,
+    world_dir: Path | str | None = None,
     props_dir: str = "props",
     socket_path: str = f"{RUNTIME_DIR}/argos.sock",
     uf_socket_path: str = f"{RUNTIME_DIR}/uf.sock",
@@ -305,24 +411,35 @@ def generate_argos_xml(
     cfg = yaml.safe_load(config_path.read_text())
     fleet_cfg = cfg.get("fleet", {}) or {}
     count = int(fleet_cfg.get("robot_count", 4)) if robot_count is None else robot_count
-    count = max(1, min(count, 5))
+    count = max(1, min(count, MAX_FLEET_ROBOTS))
     prefix = fleet_cfg.get("robot_prefix", "robot_")
     seed = int(cfg.get("seed", 20260801))
     starts = (cfg.get("map", {}) or {}).get("start_poses", {}) or {}
 
     world_cfg = cfg.get("world") or cfg.get("environment") or "procedural"
-    if isinstance(world_cfg, dict):
-        world_type = str(
-            world_cfg.get("name") or world_cfg.get("type", "procedural")
-        ).lower()
-        if not bistro_dir and (world_cfg.get("dir") or world_cfg.get("assets_dir")):
-            bistro_dir = world_cfg.get("dir") or world_cfg.get("assets_dir")
-    else:
-        world_type = str(world_cfg).lower()
+    if isinstance(world_cfg, dict) and not world_dir:
+        world_dir = world_cfg.get("dir") or world_cfg.get("assets_dir")
+    # A prebuilt world is selected by the config, or by --world naming it
+    # (session.launch.py passes the name through rather than a glTF path).
+    world: MeshWorld | None = MESH_WORLDS.get(world_gltf) or MESH_WORLDS.get(
+        world_name(cfg)
+    )
 
-    is_bistro = (world_type == "bistro") or (world_gltf == "bistro")
-
+    if CAMERA_MODALITIES not in ("rgb,depth", "rgb", "none"):
+        raise ValueError(
+            'SWARMDECK_CAMERA_MODALITIES must be "rgb,depth", "rgb" or "none", '
+            f"not {CAMERA_MODALITIES!r}"
+        )
     lidar = lidar_spec(fleet_cfg)
+    if (
+        not math.isfinite(lidar.rate)
+        or not 0 < lidar.rate <= TICKS_PER_SECOND
+        or not math.isclose(_divider(lidar.rate) * lidar.rate, TICKS_PER_SECOND)
+    ):
+        raise ValueError(
+            "fleet.lidar.rate must be finite, positive, and divide the "
+            "100 Hz physics tick rate exactly"
+        )
     if lidar.rings < MIN_LIDAR_RINGS:
         raise ValueError(
             f"the ARGoS backend fuses odometry with Fast-LIVO2, which is "
@@ -332,6 +449,48 @@ def generate_argos_xml(
             f"every robot stands still with no odometry at all. Set "
             f"fleet.lidar.profile to vlp16 or generic_32."
         )
+
+    simulation = cfg.get("simulation", {})
+    if not isinstance(simulation, Mapping):
+        raise ValueError("simulation must be a mapping")
+    unknown = set(simulation) - {
+        "realtime_factor",
+        "parked_lidar_rate",
+        "mesh",
+        "odometry_drift_percent",
+    }
+    if unknown:
+        raise ValueError(f"unknown simulation keys: {sorted(map(str, unknown))}")
+    realtime_factor = simulation.get("realtime_factor", 1)
+    if (
+        isinstance(realtime_factor, bool)
+        or not isinstance(realtime_factor, (int, float))
+        or not math.isfinite(realtime_factor)
+        or realtime_factor < 0
+    ):
+        raise ValueError("simulation.realtime_factor must be finite and nonnegative")
+    odometry_drift_percent = simulation.get("odometry_drift_percent", 0)
+    if (
+        isinstance(odometry_drift_percent, bool)
+        or not isinstance(odometry_drift_percent, (int, float))
+        or not 0 <= odometry_drift_percent <= 5
+    ):
+        raise ValueError("simulation.odometry_drift_percent must be between 0 and 5")
+    parked_rate = simulation.get("parked_lidar_rate")
+    parked_divider = 0
+    if parked_rate is not None:
+        if (
+            isinstance(parked_rate, bool)
+            or not isinstance(parked_rate, (int, float))
+            or not math.isfinite(parked_rate)
+            or not 1 <= parked_rate <= lidar.rate
+            or not math.isclose(_divider(parked_rate) * parked_rate, TICKS_PER_SECOND)
+        ):
+            raise ValueError(
+                "simulation.parked_lidar_rate must be at least 1 Hz, no faster than "
+                "fleet.lidar.rate, and divide the 100 Hz physics tick rate exactly"
+            )
+        parked_divider = _divider(parked_rate)
 
     types = robot_types(fleet_cfg, count, prefix)
     robot_ids = [f"{prefix}{i}" for i in range(count)]
@@ -346,9 +505,17 @@ def generate_argos_xml(
         fleet_cfg, count, prefix, default_override=default_odom
     )
     odom_specs = [odometry_spec(o) for o in odom_types_list]
+    floodlight_setting = fleet_cfg.get("floodlight")
+    if floodlight_setting is None:
+        floodlight_setting = fleet_cfg.get("floodlights")
+    if floodlight_setting is None:
+        floodlight_setting = fleet_cfg.get("light")
+    if floodlight_setting is None and world is not None:
+        floodlight_setting = getattr(world, "robot_floodlights", False)
 
     system_threads = 0 if threads is None else threads
 
+    patrols = world.patrols if world is not None else ()
     lines: list[str] = [
         '<?xml version="1.0" ?>',
         "<!-- GENERATED by swarmdeck_sim/scenario/make_argos_session.py.",
@@ -366,7 +533,34 @@ def generate_argos_xml(
     ]
 
     for rid, profile, odom_s in zip(robot_ids, types, odom_specs):
-        lines.extend(controller_block(rid, profile, robot_spec(profile), lidar, odom_s))
+        spec = robot_spec(profile)
+        if spec.flight is not None and odom_s.name != "drift":
+            # The drone has no wheels for fast_livo2, ekf or native, and the
+            # drone scout design runs it on the simulator's drift odometry only.
+            raise ValueError(
+                f"{rid} is a {profile}, which flies on drift odometry only, not "
+                f"{odom_s.name}. Set fleet.odometry_types.{rid}: drift in the "
+                "session config."
+            )
+        robot_lidar = robot_lidar_spec(fleet_cfg, spec)
+        if robot_lidar.rings < MIN_LIDAR_RINGS or not math.isclose(
+            _divider(robot_lidar.rate) * robot_lidar.rate, TICKS_PER_SECOND
+        ):
+            raise ValueError(
+                f"{rid}'s lidar must have at least {MIN_LIDAR_RINGS} rings and "
+                "a rate that divides the 100 Hz tick"
+            )
+        lines.extend(
+            controller_block(
+                rid,
+                profile,
+                spec,
+                robot_lidar,
+                odom_s,
+                parked_lidar_divider=parked_divider,
+                odometry_drift_percent=odometry_drift_percent,
+            )
+        )
 
     lines.extend(
         [
@@ -380,37 +574,52 @@ def generate_argos_xml(
             f"      socket={_attr(socket_path)}",
             f'      robots={_attr(",".join(robot_ids))}',
             f"      exchange_period={_attr(_divider(EXCHANGE_HZ))}",
-            '      realtime_factor="1"',
-            '      connect_timeout="180" />',
+            f"      realtime_factor={_attr(realtime_factor)}",
+            '      connect_timeout="180">',
+            *(
+                f'    <patrol entity="obstacle_{i}" end="{_vec(*patrol.end)}" '
+                f'speed="{_fmt(patrol.speed_mps)}" />'
+                for i, patrol in enumerate(patrols)
+            ),
+            "  </loop_functions>",
             "",
         ]
     )
 
     # Props need a +90-degree roll; Jolt must not also convert Y-up internally.
     # Set y_up=false on every mesh below to preserve identical world transforms.
-    if is_bistro:
-        b_dir = find_bistro_assets_dir(bistro_dir)
-        bistro_glb_path = (b_dir / "bistro_exterior.glb").resolve()
-        if world_gltf and world_gltf not in ("indoor.gltf", "bistro"):
-            bistro_glb_path = Path(world_gltf)
-        lamps_inc_path = b_dir / "bistro_lamps.inc"
-        ibl_path = b_dir / "san_giuseppe_ibl.ktx"
-        lamps_xml = (
-            _sanitize_xml_comments(lamps_inc_path.read_text().rstrip())
-            if lamps_inc_path.exists()
-            else ""
-        )
-
+    surface = None
+    if world is not None:
+        assets = world.assets_dir(world_dir)
+        visual_glb = (assets / world.visual_glb).resolve()
+        collision_glb = (assets / world.collision_glb).resolve()
+        world_pose = f'position={_attr(_vec(0.0, 0.0, world.z_offset))} orientation="0,0,90" scale="1.0"'
         lines.extend(
             [
-                f'  <arena size="{BISTRO_ARENA_SIZE}" center="{BISTRO_ARENA_CENTER}">',
+                f'  <arena size="{world.arena_size}" center="{world.arena_center}">',
                 "",
-                "    <!-- Collision geometry: Jolt physics mesh directly from the glTF model. -->",
-                f'    <mesh id="world_mesh" y_up="false" file={_attr(str(bistro_glb_path))}',
-                '          position="0,0,-0.3" orientation="0,0,90" scale="1.0" />',
+                f"    <!-- {world.title}: collision geometry straight from the glTF,",
+                "         at the SAME transform as the photorealism <prop> below. -->",
+                f'    <mesh id="world_mesh" y_up="false" file={_attr(str(collision_glb))}',
+                f"          {world_pose} />",
             ]
         )
-        placements = BISTRO_TARGET_PLACEMENTS[:targets] if targets > 0 else []
+        placements = list(world.target_placements[:targets]) if targets > 0 else []
+        if world.scatter_targets and targets > 0:
+            from mesh_surface import MeshSurface
+
+            surface = MeshSurface(
+                collision_glb,
+                material_prefix=world.ground_material_prefix,
+                z_offset=world.z_offset,
+                below=world.ground_below_z,
+            )
+            placements, target_floor = scattered_targets(
+                surface,
+                starts.get(robot_ids[0]) or world.default_start_poses[robot_ids[0]],
+                seed,
+                targets,
+            )
     else:
         # 26 m of building plus clearance; nothing in the world reaches 6 m.
         lines.extend(
@@ -433,19 +642,35 @@ def generate_argos_xml(
         placements = place_targets(seed, targets)
 
     classes = target_classes(len(placements))
-    target_z = [0.0] * len(placements)
-    if is_bistro and placements:
-        from mesh_surface import BistroSurface
+    trial = (cfg.get("map") or {}).get("ideas") or {}
+    if world is None and "objects" in trial:
+        from make_argos_world import PROPS
 
-        surface = BistroSurface(bistro_glb_path)
+        objects = trial["objects"]
+        classes = [item["model"] for item in objects]
+        if any(name not in PROPS for name in classes):
+            raise ValueError("Unknown target model")
+        placements = [(item["x"], item["y"], item["yaw"]) for item in objects]
+    target_z = [0.0] * len(placements)
+    if world is not None and placements:
+        from mesh_surface import MeshSurface
+
+        if surface is None:
+            surface = MeshSurface(
+                collision_glb,
+                material_prefix=world.ground_material_prefix,
+                z_offset=world.z_offset,
+                below=world.ground_below_z,
+            )
+        floors = target_floor if world.scatter_targets else [None] * len(placements)
         # Default relative prop paths refer to generated runtime copies. Use
         # their checked-in originals when generating outside that directory.
         models = Path(props_dir)
         if props_dir == "props" and not models.is_dir():
             models = REPO / "argos/assets/props"
         target_z = [
-            surface.place(models / f"{name}.glb", x, y, yaw)
-            for (x, y, yaw), name in zip(placements, classes)
+            surface.place(models / f"{name}.glb", x, y, yaw, near_z=floor)
+            for (x, y, yaw), name, floor in zip(placements, classes, floors)
         ]
     if placements:
         lines.append("")
@@ -467,12 +692,23 @@ def generate_argos_xml(
                 f'orientation={_attr(orientation)} scale="1.0" />'
             )
 
+    # ARGoS boxes supply both the Jolt collider and the moving sensor visual.
+    for i, patrol in enumerate(patrols):
+        lines.extend(
+            [
+                f'    <box id="obstacle_{i}" size="0.7,0.7,1.25" movable="true" mass="80">',
+                f'      <body position="{_vec(*patrol.start)}" orientation="0,0,0" />',
+                "    </box>",
+            ]
+        )
+
     lines.append("")
+    spawn_positions: dict[str, dict] = {}
     for i, (rid, profile) in enumerate(zip(robot_ids, types)):
         entity = profile
         pose = starts.get(rid)
-        if pose is None and is_bistro:
-            pose = BISTRO_DEFAULT_START_POSES.get(rid)
+        if pose is None and world is not None:
+            pose = world.default_start_poses.get(rid)
         if pose is None:
             x = (i - count / 2.0) * 3.0
             y = 0.0
@@ -481,14 +717,28 @@ def generate_argos_xml(
             x = float(pose.get("x", (i - count / 2.0) * 3.0))
             y = float(pose.get("y", 0.0))
             yaw_deg = math.degrees(float(pose.get("yaw", 0.0)))
-        # Bistro has uneven mesh ground. Honour explicit spawn clearance.
-        z = float((pose or {}).get("z", 0.15 if is_bistro else 0.02))
+        # Mesh worlds have uneven ground. Honour explicit spawn clearance.
+        z = float((pose or {}).get("z", 0.15 if world is not None else 0.02))
+        spawn_positions[rid] = {"x": x, "y": y, "z": z}
+        flight = robot_spec(profile).flight
         lines.extend(
             [
                 f"    <{entity} id={_attr(rid)}>",
                 f"      <body position={_attr(_vec(x, y, z))} "
                 f"orientation={_attr(_vec(yaw_deg, 0.0, 0.0))} />",
                 f'      <controller config={_attr(rid + "_ctrl")} />',
+                *(
+                    # Motors off until the adapter arms it: a landed drone
+                    # rests on the ground and draws no battery.
+                    [
+                        f"      <flight_system max_xy_velocity="
+                        f"{_attr(_fmt(flight.sim_velocity_limit_mps))} "
+                        f"max_tilt={_attr(_fmt(flight.sim_max_tilt_rad))} "
+                        'armed="false" />'
+                    ]
+                    if flight is not None
+                    else []
+                ),
                 f"    </{entity}>",
             ]
         )
@@ -499,12 +749,29 @@ def generate_argos_xml(
             "",
             "  <physics_engines>",
             '    <jolt id="jolt" iterations="10" threads="1">',
-            *([] if is_bistro else ['      <floor height="0" />']),
+            *([] if world is not None else ['      <floor height="0" />']),
             '      <gravity g="9.81" />',
             "    </jolt>",
             "  </physics_engines>",
             "",
             "  <media>",
+        ]
+    )
+
+    mesh = mesh_config(cfg, spawn_positions)
+    lines.extend(
+        [
+            "    <!-- The robot mesh (design spec 9.1): routes between every pair of robots",
+            "         and the base station, recomputed every tick. No `library`:",
+            "         ARGoS ignores it on media; the controllers and the loop",
+            "         function above load the module that registers it. -->",
+            f'    <mesh_medium id="mesh" robots={_attr(",".join(robot_ids))}',
+            f"                 range_m={_attr(_exact(mesh['range_m']))}"
+            f" unlimited={_attr(str(mesh['unlimited']).lower())}"
+            f" cap_bandwidth={_attr(str(mesh['cap_bandwidth']).lower())}",
+            f"                 base_id={_attr(mesh['base_station']['id'])}"
+            f" base_position={_attr(_vec(*mesh['base_station']['position']))} />",
+            "",
         ]
     )
 
@@ -542,37 +809,39 @@ def generate_argos_xml(
             ]
         )
 
-    if is_bistro:
+    if world is not None:
         lines.extend(
             [
                 f'    <photorealism id="pr" backend="vulkan" asset_path={_attr(str(REPO / "argos/assets/robots"))} draw_floor="false">',
             ]
         )
-        if ibl_path.exists():
+        ibl_path = assets / world.ibl_file if world.ibl_file else None
+        if ibl_path is not None and ibl_path.exists():
             lines.append(
-                f'      <environment ibl={_attr(str(ibl_path))} intensity="{BISTRO_SKY_LUX:g}" />'
+                f'      <environment ibl={_attr(str(ibl_path))} intensity="{world.sky_lux:g}" />'
             )
         lines.extend(
             [
-                f'      <skybox color="{BISTRO_SKY_COLOR}" />',
-                f'      <sun direction="0.85,0.35,-0.22" intensity="{BISTRO_SUN_LUX:g}" cast_shadows="false" />',
-                f'      <exposure aperture="{BISTRO_APERTURE:g}" shutter_speed="{BISTRO_SHUTTER:g}" sensitivity="{BISTRO_ISO:g}" />',
+                f'      <skybox color="{world.sky_color}" />',
+                f'      <sun direction="{world.sun_direction}" intensity="{world.sun_lux:g}" cast_shadows="false" />',
+                f'      <exposure aperture="{world.aperture:g}" shutter_speed="{world.shutter:g}" sensitivity="{world.iso:g}" />',
                 "      <lights>",
             ]
         )
-        if lamps_xml:
-            for lamp_line in lamps_xml.splitlines():
-                lines.append(
-                    f"        {lamp_line}"
-                    if lamp_line.startswith("<")
-                    else f"      {lamp_line}"
+        lights_path = assets / world.lights_file if world.lights_file else None
+        if lights_path is not None and lights_path.exists():
+            lines.extend(f"        {lamp}" for lamp in world_lights(lights_path))
+        if floodlight_setting:
+            lines.extend(
+                robot_floodlights(
+                    robot_ids, types, floodlight_setting, indent="        "
                 )
+            )
         lines.extend(
             [
                 "      </lights>",
                 "      <scenery>",
-                f'        <prop model={_attr(str(bistro_glb_path))} position="0,0,-0.3"',
-                '              orientation="0,0,90" scale="1.0" />',
+                f"        <prop model={_attr(str(visual_glb))} {world_pose} />",
             ]
         )
         for (x, y, yaw), name, z in zip(placements, classes, target_z):
@@ -624,6 +893,16 @@ def generate_argos_xml(
                 '        <point position="3,-7,2.2" intensity="6000" falloff="9" color="1.0,0.96,0.90" />',
                 '        <point position="9,-7,2.2" intensity="6000" falloff="9" color="0.95,0.97,1.0" />',
                 '        <point position="0,0,2.3" intensity="8000" falloff="14" color="1.0,0.98,0.95" />',
+            ]
+        )
+        if floodlight_setting:
+            lines.extend(
+                robot_floodlights(
+                    robot_ids, types, floodlight_setting, indent="        "
+                )
+            )
+        lines.extend(
+            [
                 "      </lights>",
                 "      <scenery>",
                 f'        <prop model={_attr(world_gltf)} position="0,0,0"',
@@ -651,14 +930,15 @@ def generate_argos_xml(
         )
 
     if not headless:
-        if is_bistro:
+        if world is not None:
             lines.extend(
                 [
                     "",
                     "  <visualization>",
                     '    <filament medium="pr" resolution="1280,720" speed="1"',
-                    '              near="0.3" far="400"',
-                    '              position="-7.25,-12.75,3.0" look_at="-9.5,0.5,1.2" />',
+                    f'              near="0.3" far="{world.viewer_far}"'
+                    + (' flashlight="true"' if world.viewer_flashlight else ""),
+                    f'              position="{world.viewer_position}" look_at="{world.viewer_look_at}" />',
                     "  </visualization>",
                 ]
             )
@@ -686,14 +966,15 @@ def main() -> int:
     ap.add_argument(
         "--world",
         default="indoor.gltf",
-        help="Path to the generated world glTF, or world name, as ARGoS will "
-        "resolve it (relative paths are relative to the "
-        "working directory argos3 runs in)",
+        help="Path to the generated world glTF as ARGoS will resolve it "
+        "(relative paths are relative to the working directory argos3 runs "
+        f"in), or the name of a prebuilt world: {', '.join(MESH_WORLDS)}",
     )
     ap.add_argument(
-        "--bistro-dir",
+        "--world-dir",
         default=None,
-        help="Directory holding Bistro assets (bistro_exterior.glb, etc.)",
+        help="Directory holding the prebuilt world's assets (overrides the "
+        "per-world environment variable and the default locations)",
     )
     ap.add_argument(
         "--props-dir",
@@ -738,7 +1019,7 @@ def main() -> int:
         config_path=cfg_path,
         robot_count=args.robots,
         world_gltf=args.world,
-        bistro_dir=args.bistro_dir,
+        world_dir=args.world_dir,
         props_dir=args.props_dir,
         socket_path=args.socket,
         uf_socket_path=args.uf_socket,

@@ -5,12 +5,11 @@
 robot_type: generic
 footprint_radius: 0.35
 
-map_frame: map
+navigation_frame: odom
 base_frame: base_link
 
 topics:
   odom: odom
-  map: map
   plan: ""
   cmd_vel: cmd_vel
   battery: ""
@@ -29,15 +28,26 @@ topics:
 
 actions:
   # actionlib namespace for move_base's SimpleActionServer — the ROS 1
-  # convention, the way `navigate_to_pose` is the ROS 2/Nav2 one.
-  navigate_to_pose: move_base
+  # convention, the way `vendor goal` is the ROS 2/Nav2 one.
 
 perception:
   depth_max_age_s: 1.0
 
 rates:
   state_hz: 5.0
-  map_period_s: 2.0
   camera_period_s: 0.2
 
 drive_timeout_s: 0.45
+
+# Attitude guard (adapters/tilt_guard.py), from navigation_frame -> base_frame.
+# Past tilt_limit_deg the route fails recoverably (bounded replans); past
+# tilt_terminal_deg it stops exploration/objectives for the operator. The rise
+# rule below remains a no-progress failure. Values must be finite [0, 90] deg.
+# limit=0 disables the guard; terminal=0 disables only the terminal rule.
+# A nonzero terminal must be >= a nonzero limit. Bad limits warn and use 25;
+# bad/inverted terminals warn and use max(30, validated limit).
+tilt_limit_deg: 25.0
+tilt_terminal_deg: 30.0
+tilt_rise_deg: 10.0
+tilt_rise_window_s: 3.0
+tilt_rise_min_progress_m: 0.1

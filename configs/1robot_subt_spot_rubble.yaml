@@ -1,0 +1,56 @@
+# One Bunker in the SubT Finals world, driven to where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
+# The rubble pocket at the east end of the tunnel at y = -40: a 2-3 m
+# wide dead end running south-east from x = 196 to (203, -47), strewn with
+# rubble. Combined-r3 stood here for 449 s after tips (level, z -4.80,
+# facing west, yaw 171 deg); combined-r2 436 s 2 m north of it. The only
+# way out is back north-west; "beyond" is the tunnel 7.7 m out.
+# Start: 7 m west of the pocket in the tunnel, facing east, on level floor
+# 2 m from the walls (ground-truth floor + 0.15 m). The bench drives the
+# robot to "hazard" (the stalled robot's x, y, yaw) with a Navigate goal
+# and sends Explore when it arrives, so the spot is measured with a built
+# local map. (Spawning on the stall pose measured a cold start; spawning
+# before it without the drive-in, the robot explored away and never
+# reached it.)
+name: 1robot_subt_spot_rubble
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 191.5, y: -39.5, z: -4.85, yaw: 0.0}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 198.07, y: -43.54, yaw: 2.9845}
+  beyond: {x: 191.5, y: -39.5}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

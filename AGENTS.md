@@ -1,7 +1,7 @@
 # Working in SwarmDeck
 
 SwarmDeck supervises heterogeneous robots through a ROS-free FastAPI server,
-a Svelte 5/Vite UI, robot adapters, and a separate collaborative SLAM service.
+a Svelte 5/Vite UI, robot adapters, peer Swarm-SLAM, MOLA and MGG.
 `agent/` is the optional **Cortex application**, not coding-agent configuration.
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup/testing and the
 [architecture guide](docs/architecture/overview.md) for service ownership.
@@ -20,11 +20,11 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup/testing and the
 
 ## Boundaries to preserve
 
-- Keep ROS imports inside adapters/ROS packages. Server and SLAM communicate
-  over HTTP; do not import the SLAM implementation into the server.
-- Keep SLAM in `slam/.venv` with Python 3.12 and NumPy < 2. Shared
-  `adapters/protocol/` code declares Python 3.8+ support and crosses NumPy 1/2
-  environments; avoid syntax or dependencies that break those consumers.
+- Keep ROS imports inside adapters/ROS packages. The server presents replicas.
+  Peer Swarm-SLAM provides corrections. MOLA builds occupancy products and MGG
+  plans in robot odometry. See [the plan](docs/plan.md) for ownership.
+- Shared `adapters/protocol/` code declares Python 3.8+ support and crosses
+  NumPy 1/2 environments. Avoid syntax or dependencies that break those consumers.
 - Implement new robot behavior through capabilities and adapter profiles.
   Physical adapters must never advertise the simulation-only `reset` capability.
 - Preserve capture timestamps, historical poses, and explicit local/world frame
@@ -47,9 +47,9 @@ Run from the repository root unless noted. Prefer the affected tests first.
 | Server/adapters/scenarios | `make test-server` |
 | Focused Python regression | `server/.venv/bin/python -m pytest path/to/test.py -q` |
 | UI | `make test-ui ui-build` |
-| SLAM | `make test-slam` (after `make install-slam`) |
+| Peer SLAM and MOLA | Follow [current stack checks](docs/operations/current-stack.md) |
 | Cortex | `make test-agent` (after `make install-agent`) |
-| All four suites | `make test` (requires all environments) |
+| All three suites | `make test` (requires all environments) |
 | Real ROS launch checks | `make docker-test-launch` |
 
 Add a regression test for changed behavior, including malformed inputs or

@@ -6,13 +6,12 @@ coding-agent constraints and the table of documentation to update with code.
 
 ## Setup and checks
 
-Run commands from your checkout's root. Python 3.10+ and Node.js 22.12+ are
-required; SLAM needs Python 3.12 and `uv`.
+Run commands from your checkout's root. Use Python 3.12 and Node.js 22.12+ for the full test suite.
 
 ```bash
 make install                      # server/.venv + npm ci in ui/
 make demo                         # local server, mock adapter, and UI
-make install-agent install-slam    # separate optional-service environments
+make install-agent                 # separate Cortex environment
 ```
 
 | Change | Validation |
@@ -20,16 +19,15 @@ make install-agent install-slam    # separate optional-service environments
 | Server, shared protocol, adapters, scenario logic | `make test-server` |
 | Focused Python behavior | `server/.venv/bin/python -m pytest path/to/test.py -q` |
 | UI | `make test-ui ui-build` |
-| Collaborative SLAM | `make test-slam` |
+| Peer mapping and MGG | [Current stack](docs/operations/current-stack.md) and `make docker-test-launch` |
 | Cortex/provider or fleet-tool contract | `make test-agent` |
-| All four suites | `make test` after installing all environments |
+| All three suites | `make test` after installing all environments |
 | Python formatting | `uvx black --check --diff path/to/changed.py` |
 | ROS launch descriptions in the simulation image | `make docker-test-launch` |
 
 `make test-server` uses the root `pytest.ini`: server, adapter, simulation, and
 bring-up tests. ROS-dependent launch checks skip when ROS is unavailable.
-Bistro scene checks use real mesh heights and lamps from separately distributed
-assets; they skip when those assets are absent. Set `SWARMDECK_BISTRO_DIR` as
+Bistro and SubT checks use separately distributed meshes. These cases skip when those assets are absent. Set `SWARMDECK_BISTRO_DIR` as
 explained in [simulation setup](docs/architecture/simulation.md), then run:
 
 ```bash
@@ -43,8 +41,7 @@ in `tests/perception/`. Read each check's prerequisites before running it.
 
 Keep ROS shell variables out of non-ROS Python commands. Make targets unset
 `PYTHONPATH`, `AMENT_PREFIX_PATH`, and `CMAKE_PREFIX_PATH`; do the same for direct
-Python commands if your shell has sourced ROS. Do not combine server and SLAM
-dependencies into one environment. To change UI dependencies, use npm and commit
+Python commands if your shell has sourced ROS. To change UI dependencies, use npm and commit
 both `ui/package.json` and `ui/package-lock.json`; normal setup uses `npm ci`.
 
 ## Simulation and cleanup

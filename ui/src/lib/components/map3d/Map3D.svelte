@@ -12,23 +12,41 @@
    * - Ceiling cutoff slider to remove roofs and inspect interior rooms
    * - 3D global & local routes, movement trails, sensor arcs, and footprints
    * - 3D holographic waypoint beacons and detection crystals
-   * - 3D tactical terrain grid, costmap, and network heatmaps
+   * - 3D tactical terrain grid and network heatmaps
    */
   import { onMount, untrack } from 'svelte';
-  import { CloudSnapshotCache } from './cloudSnapshot';
   import * as THREE from 'three';
   import { Box, Check, Compass, Crosshair, Eye, Layers, Sliders, Sparkles, X } from 'lucide-svelte';
   import { fleet } from '$lib/stores/fleet.svelte';
   import { mapStore } from '$lib/stores/mapstore.svelte';
+  import { mapRobots } from '$lib/stores/mapRobots.svelte';
+  import { replicaTactical } from '$lib/stores/replicaTactical.svelte';
+  import { settings } from '$lib/stores/settings.svelte';
   import { navigation } from '$lib/stores/navigation.svelte';
   import { review } from '$lib/stores/review.svelte';
   import { detectionCatalog } from '$lib/stores/detection.svelte';
+  import { trails as trailStore } from '$lib/stores/trails.svelte';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
-  import { QUALITY, type Quality, type TerrainData } from './terrainData';
-  import { cloudToWorld } from './mapFrames';
+  import { QUALITY, type Quality } from './terrainData';
+  import {
+    replicaSelectionKey,
+    type ReplicaTacticalSelection
+  } from './replicaTactical';
+  import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
+  import { CeilingCut } from './ceilingCut';
+  import { postLiveReplicaGoal } from './liveReplicaFrame';
+  import { droneGoalRefusal, mapClickGoal } from '../fleet/flightStatus';
+  import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
+  import { replicaNetworkTransforms } from './mapFrames';
+  import { detectionPositionInFrame } from '../map/overlayFrame';
   import { Map3DScene } from './Map3DScene';
-  import type { MapRobot } from '../map2d/mapLayers';
+  import { GaussianFetch } from './gaussianFetch';
+  import { RenderLoop } from './renderLoop';
+  import { SceneInteraction, type InteractionScene, type NDC } from './sceneInteraction';
+  import { sceneDrawInputs } from './sceneInputs';
+  import { isDeploymentComposite } from '../replicas/replicaCatalogue';
+  import type { MapRobot } from '../map/mapRobot';
   import type { Map3DRenderMode, Map3DColorMode } from './types';
 
   let {
@@ -40,11 +58,11 @@
     showSensors = false,
     showPlans = true,
     showNetwork = false,
-    showCostmap = false,
-    costmapKind = 'global',
+    initialYaw,
     trails = new Map<string, { x: number; y: number }[]>(),
     onCameraInteraction,
-    onCursorChange
+    onCursorChange,
+    onYawChange
   }: {
     active?: boolean;
     follow?: boolean;
@@ -54,25 +72,36 @@
     showSensors?: boolean;
     showPlans?: boolean;
     showNetwork?: boolean;
-    showCostmap?: boolean;
-    costmapKind?: 'global' | 'local';
+    initialYaw?: number;
     trails?: Map<string, { x: number; y: number }[]>;
     onCameraInteraction?: () => void;
     onCursorChange?: (coords: { x: number; y: number } | null) => void;
+    onYawChange?: (yaw: number) => void;
   } = $props();
 
   let canvas = $state<HTMLCanvasElement | null>(null);
   let scene: Map3DScene | null = null;
+  const tacticalReplica = $derived(replicaTactical.selection);
+  const liveTactical = $derived(
+    Boolean(tacticalReplica && replicaTactical.preference === 'auto')
+  );
+  // The server-composed deployment composite is labelled as such: it places
+  // each robot's own component by its surveyed start pose and is not a
+  // verified merge.
+  const compositeTactical = $derived(
+    Boolean(tacticalReplica && isDeploymentComposite(tacticalReplica.componentId))
+  );
 
   // Cloud & Terrain State
   let points = $state(0);
   let voxels = $state(0);
   let robotsOnCloud = $state<string[]>([]);
+  let replicaCloud = $state<StreamCloud | null>(null);
   let error = $state<string | null>(null);
 
   // Render & Color Modes
   let renderMode = $state<Map3DRenderMode>('voxels');
-  let quality = $state<Quality>('low');
+  let quality = $state<Quality>('balanced');
   let hasRgb = $state(false);
   let gaussianCount = $state(0);
   let gaussianStatus = $state('No reconstruction loaded');
@@ -85,72 +114,101 @@
   let ceilingMin = $state(0.0);
   let ceilingCutoff = $state(2.3); // Initial cutoff: open interior view
 
-  // Interaction State
+  // Interaction State: the gestures themselves live in sceneInteraction.ts.
   let dragging = $state(false);
-  let isPanning = false;
-  let pointerOrigin: { x: number; y: number } | null = null;
-  let pointerDownPos: { x: number; y: number } | null = null;
-  let dragged = false;
   let cursor3D = $state<{ x: number; y: number; z: number } | null>(null);
   let detectionScreenPos = $state<{ sx: number; sy: number } | null>(null);
+  // Membership and live telemetry belong to the map, not this dimension.
+  $effect(() => {
+    const selection = tacticalReplica;
+    mapRobots.setCloud(active, selection ? replicaSelectionKey(selection) : '',
+      replicaCloud?.view.solution_order_known === true && replicaCloud.view.selected &&
+      replicaCloud.view.session_id === selection?.sessionId &&
+      replicaCloud.view.component_id === selection?.componentId
+        ? { frameId: replicaCloud.view.selected.frame_id, solutionOrder: replicaCloud.view.solution_order }
+        : null);
+  });
 
   function robotsOnMap(): MapRobot[] {
-    if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
-      if (!fleet.isEnabled(mapStore.viewRobot)) return [];
-      const robot = fleet.get(mapStore.viewRobot);
-      return robot ? [robot] : [];
+    const ids = mapRobots.ids;
+    if (tacticalReplica) {
+      // Registered by the live frame, drawn from each robot's own robot_state.
+      const liveReplica = mapRobots.live;
+      if (!liveReplica) return [];
+      const now = performance.now();
+      return liveReplica.frame.robots.filter((robot) => ids.includes(robot.robot_id)).flatMap((robot) => {
+        const sample = mapRobots.telemetry(robot.robot_id);
+        const transform = liveTelemetryTransform(liveReplica.frame, robot, sample, now);
+        return sample.state && transform ? [liveTelemetryMapRobot(sample.state, transform)] : [];
+      });
     }
-    const members = mapStore.status?.global_members;
-    if (members && members.length > 0) {
-      return fleet.robots.filter(
-        (robot) => members.includes(robot.robot_id) && fleet.isEnabled(robot.robot_id)
-      );
-    }
-    return fleet.robots.filter((robot) => fleet.isEnabled(robot.robot_id));
+    return fleet.robots.filter((robot) => ids.includes(robot.robot_id));
   }
 
   // Public camera control methods for ViewControls toolbar
   export function centreFleet() {
     if (!scene) return;
     scene.centreRobots(robotsOnMap());
-    scene.render();
+    requestRender();
   }
 
   export function centreSelected() {
     if (!scene) return;
     scene.centreRobots(robotsOnMap(), new Set(fleet.selected));
-    scene.render();
+    requestRender();
   }
 
   export function zoomBy(factor: number) {
     if (!scene) return;
     scene.zoomBy(factor);
-    scene.render();
+    requestRender();
   }
 
   export function rotateBy(angleDelta: number) {
     if (!scene) return;
     scene.rotateBy(angleDelta);
-    scene.render();
+    requestRender();
   }
 
   export function resetRotation() {
     if (!scene) return;
     scene.resetRotation();
-    scene.render();
+    requestRender();
+  }
+
+  let lastReportedYaw: number | null = null;
+  function notifyYaw() {
+    if (!scene) return;
+    if (lastReportedYaw === null || Math.abs(scene.yaw - lastReportedYaw) > 1e-4) {
+      lastReportedYaw = scene.yaw;
+      onYawChange?.(scene.yaw);
+    }
+  }
+
+  export function getYaw(): number | null {
+    return scene ? scene.yaw : null;
+  }
+
+  export function setYaw(yaw: number) {
+    if (!scene || !Number.isFinite(yaw)) return;
+    scene.yaw = yaw;
+    scene.updateCamera();
+    notifyYaw();
+    requestRender();
   }
 
   export function fitCloud() {
     if (!scene) return;
     scene.fitMap();
-    scene.render();
+    requestRender();
   }
 
   export function setCeiling(height: number) {
+    ceilingCut.setManual();
     ceilingCutoff = height;
     if (scene) {
       scene.setCeiling(height);
-      scene.render();
+      requestRender();
     }
   }
 
@@ -158,7 +216,7 @@
     if (!scene) return;
     scene.yaw = -0.785; // 45 deg
     scene.pitch = 0.96; // 55 deg
-    scene.render();
+    requestRender();
   }
 
   export function cutCeilingQuick() {
@@ -174,8 +232,14 @@
     if (scene) {
       scene.terrain.setRenderMode(mode);
       scene.gaussians.group.visible = mode === 'gaussians';
-      if (mode === 'gaussians') void fetchGaussians();
-      scene.render();
+      scene.terrain.setGaussianProxy(mode === 'gaussians' && gaussianCount === 0);
+      if (mode === 'gaussians') {
+        gaussianStatus = gaussianCount
+          ? `${gaussianCount.toLocaleString()} Gaussian splats`
+          : 'Point-cloud proxy · checking for Gaussian reconstruction';
+        void fetchGaussians();
+      }
+      requestRender();
     }
   }
 
@@ -183,7 +247,7 @@
     colorMode = mode;
     if (scene) {
       scene.terrain.setColorMode(mode);
-      scene.render();
+      requestRender();
     }
   }
 
@@ -191,165 +255,99 @@
     pointSize = size;
     if (scene) {
       scene.terrain.setPointSize(size);
-      scene.render();
+      requestRender();
     }
   }
 
   let worker: Worker | null = null;
-  let pending: AbortController | null = null;
-  let generation = 0;
-  let mounted = $state(false);
   let lastScope: string | null = null;
-  let lastCloudRevision = '';
-  let cloudEtag = '';
-  const cloudCache = new CloudSnapshotCache();
-  let gaussianEtag = '';
-  let firstCloud = true;
-
-  function scope() {
-    return mapStore.viewMode === 'local' && mapStore.viewRobot
-      ? `?robot_id=${encodeURIComponent(mapStore.viewRobot)}`
-      : '';
-  }
-
-  function cloudScope() {
-    const selection = scope();
-    return `${selection}${selection ? '&' : '?'}source=${mapStore.mapSource}`;
-  }
-
-  async function fetchCloud() {
-    if (!scene || !worker || !active || document.hidden || pending) return;
-    const controller = new AbortController();
-    pending = controller;
-    const timeout = window.setTimeout(() => controller.abort(), 20000);
-    const id = ++generation;
-    const currentScope = cloudScope();
-    const revision = lastCloudRevision;
-    try {
-      const { response, raw } = await cloudCache.fetch(
-        `/api/map/cloud${currentScope}`, cloudEtag, controller.signal
-      );
-      if (response.status === 304) return;
-      if (!response.ok) throw new Error(`Cloud unavailable (${response.status})`);
-      const total = Number(response.headers.get('X-Cloud-Points') ?? 0);
-      const scale = Number(response.headers.get('X-Cloud-Scale') ?? 0.01);
-      const format = response.headers.get('X-Cloud-Format') ?? 'xyz16';
-      const rgbPresent = response.headers.get('X-Cloud-RGB') === '1';
-      if (
-        !Number.isInteger(total) ||
-        total < 0 ||
-        total > 2000000 ||
-        !Number.isFinite(scale) ||
-        scale <= 0
-      )
-        throw new Error('Invalid cloud metadata');
-      const names = (response.headers.get('X-Cloud-Robots') ?? '').split(',').filter(Boolean);
-      if (!raw) return;
-      if (id !== generation || !scene) return;
-      const xyzBytes = format === 'xyz32' ? 12 : 6;
-      if (raw.byteLength !== total * (xyzBytes + 1 + (rgbPresent ? 3 : 0)))
-        throw new Error('Invalid cloud payload');
-      const xyz = new DataView(raw.buffer, raw.byteOffset, total * xyzBytes);
-      const owners = raw.subarray(total * xyzBytes, total * (xyzBytes + 1));
-      const rgb = rgbPresent ? raw.subarray(total * (xyzBytes + 1)) : undefined;
-      const keep = names.map((id) => fleet.isEnabled(id));
-      let kept = 0;
-      for (let i = 0; i < total; i++) if (keep[owners[i]]) kept++;
-      const positions = new Float32Array(kept * 3),
-        keptOwners = new Uint8Array(kept);
-      const keptRgb = rgb ? new Uint8Array(kept * 3) : undefined;
-      for (let i = 0, j = 0; i < total; i++) {
-        if (!keep[owners[i]]) continue;
-        for (let k = 0; k < 3; k++)
-          positions[j * 3 + k] =
-            format === 'xyz32'
-              ? xyz.getFloat32(i * 12 + k * 4, true)
-              : xyz.getInt16(i * 6 + k * 2, true) * scale;
-        keptOwners[j] = owners[i];
-        if (keptRgb && rgb) keptRgb.set(rgb.subarray(i * 3, i * 3 + 3), j * 3);
-        j++;
-      }
-      if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
-        cloudToWorld(positions, response.headers.get('X-Cloud-Frame'),
-          mapStore.status?.transforms[mapStore.viewRobot]);
-      }
-      const data = await new Promise<TerrainData>((resolve, reject) => {
-        worker!.onmessage = (
-          e: MessageEvent<{ id: number; data: TerrainData; error?: string }>
-        ) => {
-          if (e.data.id === id)
-            e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.data);
-        };
-        worker!.onerror = () => reject(new Error('Map preparation failed'));
-        controller.signal.addEventListener(
-          'abort',
-          () => reject(new DOMException('Aborted', 'AbortError')),
-          { once: true }
-        );
-        worker!.postMessage({ id, positions, owners: keptOwners, rgb: keptRgb, quality }, [
-          positions.buffer,
-          keptOwners.buffer,
-          ...(keptRgb ? [keptRgb.buffer] : [])
-        ]);
-      });
-      if (id !== generation || !scene || currentScope !== cloudScope()) return;
-      cloudEtag = revision === lastCloudRevision ? response.headers.get('ETag') ?? '' : '';
-      hasRgb = rgbPresent;
-      if (!hasRgb && colorMode === 'camera') setColorMode('elevation');
-      const bounds = scene.terrain.build(
-        data,
-        names.map((id) => fleet.colorOf(id))
-      );
-      scene.layers.invalidate();
-      points = scene.terrain.pointCount;
-      voxels = scene.terrain.voxelCount;
-      robotsOnCloud = names.filter((_, i) => keep[i]);
-      ceilingMin = bounds.minZ;
-      ceilingMax = Math.max(bounds.maxZ, bounds.minZ + 0.1);
-      if (firstCloud && points) {
-        ceilingCutoff = Math.min(ceilingMax + 0.2, ceilingMin + 2.3);
-        scene.setCeiling(ceilingCutoff);
-        scene.fitMap();
-        firstCloud = false;
-      }
-      error = null;
-    } catch (e) {
-      if (!controller.signal.aborted && id === generation)
-        error = e instanceof Error ? e.message : String(e);
-      controller.abort(); // Stop sibling chunk downloads after a failed snapshot.
-    } finally {
-      window.clearTimeout(timeout);
-      if (pending === controller) pending = null;
+  let mounted = $state(false);
+  let streamLoad: ReplicaStreamLoad | null = null;
+  let streamProgress = $state('');
+  let fitPending = true;
+  const ceilingCut = new CeilingCut();
+  const seenMapEpochs = new Map<string, string>();
+  $effect(() => {
+    for (const [robotId, epoch] of Object.entries(mapStore.robotMapEpochs)) {
+      if (seenMapEpochs.get(robotId) === epoch) continue;
+      seenMapEpochs.set(robotId, epoch);
+      streamLoad?.removeOwner(robotId);
+      scene?.gaussians.clear();
+      gaussianFetch.forget();
+      requestRender();
     }
+  });
+
+  function gaussianScope() {
+    if (!tacticalReplica) return '';
+    return `?session_id=${encodeURIComponent(tacticalReplica.sessionId)}`
+      + `&component_id=${encodeURIComponent(tacticalReplica.componentId)}`;
   }
 
-  let gaussianPending: AbortController | null = null;
+  function sourceScope() {
+    if (!tacticalReplica && replicaTactical.autoStatus === 'waiting-global') {
+      return 'blocked:global-waiting-for-component';
+    }
+    return tacticalReplica ? `replica:${replicaSelectionKey(tacticalReplica)}` : 'replica:none';
+  }
+
+  const waitingForGlobalComponent = $derived(
+    !tacticalReplica &&
+    replicaTactical.preference === 'auto' &&
+    replicaTactical.autoStatus === 'waiting-global' &&
+    mapStore.viewMode === 'global'
+  );
+
+  function replicaPublicationLabel(view: StreamCloud['view']) {
+    if (isDeploymentComposite(view.component_id)) return 'deployment composite';
+    return view.scope === 'fleet' ? 'fleet snapshot' : `replica r${view.revision}`;
+  }
+
+  function replicaPublicationTitle(view: StreamCloud['view']) {
+    if (isDeploymentComposite(view.component_id) && view.snapshot_id) {
+      return `Composite of ${view.sources?.length ?? 0} robot components placed by surveyed start poses; not a verified merge (${view.snapshot_id.slice(0, 12)})`;
+    }
+    return view.scope === 'fleet' && view.snapshot_id
+      ? `Aggregate snapshot ${view.snapshot_id.slice(0, 12)}`
+      : undefined;
+  }
+
+  function startStream() {
+    if (!scene || !streamLoad || !active || document.hidden || !tacticalReplica || waitingForGlobalComponent) return;
+    streamLoad.start(tacticalReplica);
+  }
+
+  const gaussianFetch = new GaussianFetch({ scope: gaussianScope, hasScene: () => scene !== null });
+
+  function showGaussianFailure(message: string) {
+    const cached = gaussianCount > 0;
+    scene?.terrain.setGaussianProxy(renderMode === 'gaussians' && !cached);
+    requestRender();
+    gaussianStatus = `${cached ? `${gaussianCount.toLocaleString()} cached Gaussian splats` : 'Point-cloud proxy'} · ${message}`;
+  }
+
   async function fetchGaussians() {
-    if (!scene || !active || document.hidden || gaussianPending) return;
-    const currentScope = scope(),
-      controller = new AbortController();
-    gaussianPending = controller;
+    if (!scene || !active || document.hidden || gaussianFetch.busy) return;
+    const result = await gaussianFetch.fetch();
+    if (!result || result.kind === 'unchanged') return;
+    if (result.kind === 'failed') {
+      showGaussianFailure(result.message);
+      return;
+    }
+    if (!scene) return;
+    if (result.kind === 'missing') {
+      scene.gaussians.clear();
+      gaussianCount = 0;
+      gaussianBuffer = null;
+      scene.terrain.setGaussianProxy(renderMode === 'gaussians');
+      gaussianStatus = 'Point-cloud proxy · no Gaussian reconstruction available';
+      requestRender();
+      return;
+    }
     try {
-      const response = await fetch(`/api/map/gaussians${currentScope}`, {
-        signal: controller.signal,
-        headers: gaussianEtag ? { 'If-None-Match': gaussianEtag } : {}
-      });
-      if (response.status === 304) return;
-      if (response.status === 404) {
-        scene.gaussians.clear();
-        gaussianCount = 0;
-        gaussianBuffer = null;
-        gaussianEtag = '';
-        gaussianStatus = 'No reconstruction available for this map';
-        return;
-      }
-      if (!response.ok) throw new Error(`Reconstruction unavailable (${response.status})`);
-      if (Number(response.headers.get('Content-Length')) > 112000016)
-        throw new Error('Reconstruction exceeds download limit');
-      const buffer = await response.arrayBuffer();
-      if (!scene || currentScope !== scope() || controller.signal.aborted) return;
       const firstModel = scene.gaussians.count === 0;
-      scene.gaussians.load(buffer, QUALITY[quality].splats);
+      scene.gaussians.load(result.buffer, QUALITY[quality].splats);
+      scene.terrain.setGaussianProxy(false);
       if (!points && firstModel && scene.gaussians.count) {
         ceilingMin = scene.gaussians.bounds.min.z;
         ceilingMax = Math.max(ceilingMin + 0.1, scene.gaussians.bounds.max.z);
@@ -357,14 +355,13 @@
         scene.setCeiling(ceilingCutoff);
         scene.fitMap();
       }
-      gaussianBuffer = buffer;
-      gaussianEtag = response.headers.get('ETag') ?? '';
+      gaussianBuffer = result.buffer;
+      gaussianFetch.accept(result.etag);
       gaussianCount = scene.gaussians.count;
-      gaussianStatus = `${gaussianCount.toLocaleString()} Gaussians`;
+      gaussianStatus = `${gaussianCount.toLocaleString()} Gaussian splats`;
+      requestRender();
     } catch (e) {
-      if (!controller.signal.aborted) gaussianStatus = String(e);
-    } finally {
-      if (gaussianPending === controller) gaussianPending = null;
+      showGaussianFailure(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -376,116 +373,130 @@
       if (gaussianBuffer) {
         scene.gaussians.load(gaussianBuffer, QUALITY[value].splats);
         gaussianCount = scene.gaussians.count;
-        gaussianStatus = `${gaussianCount.toLocaleString()} Gaussians`;
+        gaussianStatus = `${gaussianCount.toLocaleString()} Gaussian splats`;
       }
     }
-    pending?.abort();
-    pending = null;
-    cloudEtag = '';
-    void fetchCloud();
+    streamLoad?.setQuality(value);
   }
 
   $effect(() => {
-    const currentScope = scope();
-    const enabled = fleet.robots
-      .map((r) => `${r.robot_id}:${fleet.isEnabled(r.robot_id)}`)
-      .join(',');
+    const currentScope = sourceScope();
     if (!mounted || !active) return;
-    const localTransform = mapStore.viewRobot
-      ? mapStore.status?.transforms[mapStore.viewRobot]
-      : null;
-    const key = `${cloudScope()}|${enabled}|${currentScope ? JSON.stringify(localTransform) : ''}`;
-    if (key === lastCloudRevision) return;
-    lastCloudRevision = key;
-    if (currentScope !== lastScope) {
-      lastScope = currentScope;
-      generation++;
-      pending?.abort();
-      pending = null;
-      cloudEtag = '';
-      firstCloud = true;
-      gaussianPending?.abort();
-      gaussianPending = null;
-      gaussianEtag = '';
-      gaussianBuffer = null;
-      scene?.terrain.clear();
-      scene?.gaussians.clear();
-      points = 0;
-      voxels = 0;
-      gaussianCount = 0;
-      void fetchCloud();
-      if (renderMode === 'gaussians') void fetchGaussians();
-    } else {
-      // Registration and fleet visibility updates replace terrain in place.
-      // They are not a new map: retain the camera, clipping height and scene
-      // while the next cloud is prepared. Do not abort an in-flight build.
-      cloudEtag = '';
-      void fetchCloud();
-    }
+    if (currentScope === lastScope) return;
+    lastScope = currentScope;
+    streamLoad?.forget();
+    fitPending = true;
+    ceilingCut.reset();
+    replicaCloud = null;
+    gaussianFetch.abort();
+    gaussianFetch.forget();
+    gaussianBuffer = null;
+    scene?.gaussians.clear();
+    points = 0;
+    voxels = 0;
+    gaussianCount = 0;
+    startStream();
+    if (renderMode === 'gaussians') void fetchGaussians();
   });
 
   // Pointer & RTS Mouse Interaction
-  function getNDC(e: PointerEvent): THREE.Vector2 {
-    if (!canvas) return new THREE.Vector2(0, 0);
+  function getNDC(e: PointerEvent): NDC {
+    if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     const y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-    return new THREE.Vector2(x, y);
+    return { x, y };
   }
+
+  const ndcVector = (ndc: NDC) => new THREE.Vector2(ndc.x, ndc.y);
+
+  /** Map3DScene as pointer handling sees it. */
+  function interactionScene(): InteractionScene | null {
+    const current = scene;
+    if (!current) return null;
+    return {
+      get yaw() { return current.yaw; },
+      set yaw(value) { current.yaw = value; },
+      get pitch() { return current.pitch; },
+      set pitch(value) { current.pitch = value; },
+      panBy: (dx, dy) => current.panBy(dx, dy),
+      groundAt: (ndc) => current.raycastGround(ndcVector(ndc)),
+      surfaceAt: (ndc) => current.raycastSurface(ndcVector(ndc)),
+      robotAt: (ndc) => current.raycastRobot(ndcVector(ndc)),
+      detectionAt: (ndc) => current.layers.raycastDetection(ndcVector(ndc), current.camera),
+      reticle: current.layers.cursorReticle
+    };
+  }
+
+  const interaction = new SceneInteraction<ReplicaTacticalSelection>({
+    scene: interactionScene,
+    requestRender: () => requestRender(),
+    cameraMoved: () => onCameraInteraction?.(),
+    setDragging: (value) => (dragging = value),
+    setCursor: (point, planar) => {
+      cursor3D = point ? { x: point.x, y: point.y, z: point.z } : null;
+      onCursorChange?.(planar);
+    },
+    goalMode: () => navigation.goalMode,
+    replicaShown: () => Boolean(tacticalReplica),
+    liveReplica: () =>
+      tacticalReplica && liveTactical
+        ? {
+            selection: tacticalReplica,
+            solutionOrder: replicaCloud?.view.solution_order,
+            solutionOrderKnown: replicaCloud?.view.solution_order_known === true
+          }
+        : null,
+    drawnRobotIds: () => robotsOnMap().map((robot) => robot.robot_id),
+    selected: () => fleet.selected,
+    canNavigate: (id) => fleet.can(id, 'navigate'),
+    beginGoal: () => navigation.beginGoal(),
+    sendGoal: (live, id, ground, surface, intent) => {
+      const robot = fleet.get(id);
+      const refusal = droneGoalRefusal(robot);
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(`${robotDisplayName(id)}: ${refusal}`));
+      }
+      // A drone flies above the displayed surface the click hit; when clicking
+      // unknown space with exploreIfUnknown enabled, fly level at the drone's
+      // current altitude (matching 2D map clicks).
+      const drawn = robotsOnMap().find((entry) => entry.robot_id === id);
+      const fallbackZ = navigation.exploreIfUnknown ? (drawn?.pose?.z ?? robot?.pose?.z) : undefined;
+      const goal = mapClickGoal(ground, surface, robot, fallbackZ);
+      if (!goal) return Promise.reject(new Error(`${robotDisplayName(id)}: no mapped surface under the click`));
+      // As armed when the click started, not as armed now.
+      const exploreHere = intent.exploreHereRobot === id;
+      return postLiveReplicaGoal(
+        live.selection,
+        id,
+        live.solutionOrder ?? null,
+        goal,
+        undefined,
+        navigation.exploreIfUnknown,
+        exploreHere
+      );
+    },
+    goalFailed: (message) => (error = message),
+    cancelGoalMode: (intent) => (intent ? navigation.endGoal(intent) : navigation.cancelGoalMode()),
+    finishGoal: (goal, intent) => navigation.endGoal(intent, goal),
+    selectRobot: (id, additive) => {
+      fleet.select(id, additive);
+      actions.selectRobots(fleet.selected);
+    },
+    selectDetection: (id) => review.select(id),
+    detectionSelected: () => review.selected
+  });
 
   function onPointerDown(e: PointerEvent) {
     if (!canvas) return;
     canvas.setPointerCapture(e.pointerId);
-    pointerDownPos = { x: e.clientX, y: e.clientY };
-    pointerOrigin = pointerDownPos;
-    dragged = false;
-    dragging = true;
-    isPanning = e.button === 2 || e.button === 1 || e.shiftKey;
+    interaction.pointerDown({ x: e.clientX, y: e.clientY }, e.button, e.shiftKey);
   }
 
   function onPointerMove(e: PointerEvent) {
     if (!scene || !canvas) return;
-    const ndc = getNDC(e);
-
-    if (dragging && pointerDownPos) {
-      const dx = e.clientX - pointerDownPos.x;
-      const dy = e.clientY - pointerDownPos.y;
-      if (
-        pointerOrigin &&
-        Math.hypot(e.clientX - pointerOrigin.x, e.clientY - pointerOrigin.y) > 5
-      ) {
-        dragged = true;
-        onCameraInteraction?.();
-      }
-
-      if (isPanning) {
-        scene.panBy(-dx * 0.8, -dy * 0.8);
-      } else {
-        scene.yaw -= dx * 0.007;
-        scene.pitch = Math.max(0.12, Math.min(1.48, scene.pitch + dy * 0.007));
-      }
-      pointerDownPos = { x: e.clientX, y: e.clientY };
-      scene.render();
-    } else {
-      // Hover raycasting
-      const groundHit = scene.raycastGround(ndc);
-      if (groundHit) {
-        cursor3D = { x: groundHit.x, y: groundHit.y, z: groundHit.z };
-        onCursorChange?.({ x: groundHit.x, y: groundHit.y });
-
-        // Update 3D goal cursor reticle position
-        if (navigation.goalMode) {
-          scene.layers.cursorReticle.visible = true;
-          scene.layers.cursorReticle.position.set(groundHit.x, groundHit.y, groundHit.z + 0.015);
-        } else {
-          scene.layers.cursorReticle.visible = false;
-        }
-      } else {
-        cursor3D = null;
-        scene.layers.cursorReticle.visible = false;
-        onCursorChange?.(null);
-      }
-    }
+    interaction.pointerMove({ x: e.clientX, y: e.clientY }, getNDC(e));
   }
 
   function onPointerUp(e: PointerEvent) {
@@ -493,59 +504,7 @@
     try {
       canvas.releasePointerCapture(e.pointerId);
     } catch {}
-    dragging = false;
-
-    if (!dragged && e.button === 0 && e.type !== 'pointercancel') {
-      handleClick(e);
-    }
-    pointerDownPos = null;
-    dragged = false;
-  }
-
-  async function handleClick(e: PointerEvent) {
-    if (!scene || !canvas) return;
-    const ndc = getNDC(e);
-
-    // 1. Goal Navigation Targeting (left click on ground)
-    if (navigation.goalMode && e.button === 0) {
-      const hit = scene.raycastGround(ndc);
-      if (hit) {
-        const eligible = fleet.selected.filter((id) => fleet.can(id, 'navigate'));
-        for (const id of eligible) {
-          actions.setGoal(id, { x: hit.x, y: hit.y });
-        }
-        if (eligible.length > 0) {
-          navigation.finishGoal({ x: hit.x, y: hit.y });
-        } else {
-          navigation.cancelGoalMode();
-        }
-        scene.layers.cursorReticle.visible = false;
-        scene.render();
-        return;
-      }
-    }
-
-    // 2. Robot Selection (raycast robot meshes)
-    const clickedRobotId = scene.raycastRobot(ndc);
-    if (clickedRobotId) {
-      fleet.select(clickedRobotId, e.shiftKey);
-      actions.selectRobots(fleet.selected);
-      scene.render();
-      return;
-    }
-
-    // 3. Object Detection Picking
-    const detHit = scene.layers.raycastDetection(ndc, scene.camera);
-    if (detHit) {
-      review.select(detHit);
-      scene.render();
-      return;
-    }
-
-    // Clicking empty space deselects detection
-    if (review.selected) {
-      review.select(null);
-    }
+    void interaction.pointerUp(e.button, e.type === 'pointercancel', () => getNDC(e), e.shiftKey);
   }
 
   function onWheel(e: WheelEvent) {
@@ -553,38 +512,57 @@
     if (!scene) return;
     onCameraInteraction?.();
     scene.zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
-    scene.render();
+    requestRender();
   }
 
   function onContextMenu(e: MouseEvent) {
     e.preventDefault(); // Prevent browser right-click menu
   }
 
-  // Animation & Rendering Loop
-  let rafId = 0;
-  let lastFrame = 0;
-  let lastLayers = 0;
-  function tick(timestamp: number) {
-    rafId = 0;
-    if (!scene || !active || document.hidden) return;
-    rafId = requestAnimationFrame(tick);
-    if (timestamp - lastFrame < 1000 / QUALITY[quality].fps) return;
-    lastFrame = timestamp;
+  // Animation & Rendering Loop: render on demand, see renderLoop.ts.
+  const renderLoop = new RenderLoop({
+    canStart: () => mounted && active && !document.hidden,
+    frameInputs: () =>
+      scene && active
+        ? {
+            hidden: document.hidden,
+            // A robot held through a gap in its source frame needs frames to keep
+            // coming, or its grace period never expires and it is drawn for ever.
+            decorating: scene.robotManager.animating || scene.robotManager.retaining,
+            fps: QUALITY[quality].fps
+          }
+        : null,
+    draw: drawFrame
+  });
+
+  /** Draw on the next animation frame, starting the loop if it had stopped. */
+  function requestRender(moving = false) {
+    renderLoop.request(moving);
+  }
+
+  function drawFrame(timestamp: number, updateLayers: boolean) {
+    if (!scene) return;
     const time = timestamp * 0.001;
 
-    // Center on fleet if follow mode is active
-    if (follow) {
-      scene.centreRobots(robotsOnMap());
+    // Center on the currently displayed robots. Live component telemetry is
+    // already in the selected component frame, so it is safe to follow it.
+    if (follow && (!tacticalReplica || liveTactical)) {
+      const followRobots = robotsOnMap();
+      if (followRobots.length > 0) scene.centreRobots(followRobots);
     }
 
     const robots = robotsOnMap();
     const getGroundZ = (x: number, y: number) => (scene ? scene.terrain.getGroundZ(x, y) : 0.0);
+    const sampleGroundZ = (x: number, y: number) => scene?.terrain.sampleGroundZ(x, y);
 
     scene.robotManager.update(robots, {
       showSensors,
       showLabels,
       time,
-      getGroundZ,
+      getGroundZ: sampleGroundZ,
+      sourceIdentity: tacticalReplica
+        ? `${tacticalReplica.scope}\u0000${tacticalReplica.scope === 'robot' ? tacticalReplica.robotId : ''}\u0000${tacticalReplica.sessionId}\u0000${tacticalReplica.componentId}\u0000${replicaCloud?.frameKey ?? ''}`
+        : `live\u0000${mapStore.viewMode}\u0000${mapStore.viewRobot ?? 'world'}`,
       markerScale: (position, selected) => {
         const metresPerPixel = 2 * scene!.camera.position.distanceTo(position)
           * Math.tan(THREE.MathUtils.degToRad(scene!.camera.fov) / 2)
@@ -593,18 +571,27 @@
       }
     });
 
-    if (timestamp - lastLayers >= 200) {
-      lastLayers = timestamp;
+    const replicaTransforms = tacticalReplica
+      ? replicaNetworkTransforms(
+          mapRobots.live?.frame,
+          tacticalReplica.componentId,
+          fleet.robots,
+          (robotId) => mapRobots.telemetry(robotId),
+          performance.now()
+        )
+      : undefined;
+
+    if (updateLayers) {
       scene.layers.update({
         robots,
         trails,
         showGrid,
-        showTrails,
-        showPlans,
-        showSensors,
-        showCostmap,
-        showNetwork,
-        costmapKind,
+        showTrails: showTrails && !tacticalReplica,
+        showPlans: showPlans && (!tacticalReplica || liveTactical),
+        showSensors: showSensors && (!tacticalReplica || liveTactical),
+        showNetwork: showNetwork && (!tacticalReplica || liveTactical),
+        networkTransforms: replicaTransforms,
+        detectionTransforms: replicaTransforms,
         time,
         getGroundZ
       });
@@ -613,9 +600,16 @@
     const activeDetId = review.selected ?? review.focused;
     if (activeDetId) {
       const activeObj = review.proposalOf(activeDetId) ?? review.entityOf(activeDetId);
-      if (activeObj) {
-        const gz = getGroundZ(activeObj.position.x, activeObj.position.y);
-        const v = new THREE.Vector3(activeObj.position.x, activeObj.position.y, gz + 0.4);
+      const activePos = activeObj
+        ? detectionPositionInFrame(
+            activeObj,
+            replicaTransforms,
+            (id) => fleet.get(id)?.navigation_transform
+          )
+        : null;
+      if (activeObj && activePos) {
+        const gz = getGroundZ(activePos.x, activePos.y);
+        const v = new THREE.Vector3(activePos.x, activePos.y, gz + 0.4);
         const screenProj = scene.worldToScreen(v);
         detectionScreenPos = screenProj.visible ? { sx: screenProj.sx, sy: screenProj.sy } : null;
       } else {
@@ -625,26 +619,60 @@
       detectionScreenPos = null;
     }
 
+    streamLoad?.setFocus([scene.target.x, scene.target.y, scene.target.z]);
+    notifyYaw();
     scene.render();
   }
 
   function pauseScene() {
-    if (rafId) cancelAnimationFrame(rafId);
-    rafId = 0;
-    generation++;
-    pending?.abort();
-    pending = null;
-    gaussianPending?.abort();
-    gaussianPending = null;
+    // Whatever changed while the map was away is drawn once on return.
+    renderLoop.pause();
+    streamLoad?.stop();
+    gaussianFetch.abort();
   }
 
   function resumeScene() {
     if (!scene || !active || document.hidden) return;
     scene.resize();
-    if (!rafId) rafId = requestAnimationFrame(tick);
-    void fetchCloud();
+    requestRender();
+    startStream();
     if (renderMode === 'gaussians') void fetchGaussians();
   }
+
+  // Everything the drawn frame is built from, listed and explained in
+  // sceneInputs.ts. Reading it here is what turns a store or prop change into
+  // exactly one redraw, instead of the scene being redrawn continuously in
+  // case one of them had changed.
+  $effect(() => {
+    void sceneDrawInputs(
+      { fleet, settings, trails: trailStore, mapStore, review, replicaTactical },
+      {
+        liveReplicaRevision: mapRobots.revision,
+        replicaCloud,
+        follow,
+        showGrid,
+        showTrails,
+        showLabels,
+        showSensors,
+        showPlans,
+        showNetwork,
+        quality,
+        renderMode,
+        colorMode,
+        pointSize
+      }
+    );
+    void mapRobots.ids;
+    if (mounted && active) untrack(() => requestRender(true));
+  });
+
+  $effect(() => {
+    void mapRobots.freshnessRevision;
+    if (mounted && active) untrack(() => {
+      renderLoop.invalidateFreshness();
+      requestRender();
+    });
+  });
 
   $effect(() => {
     if (!mounted) return;
@@ -662,6 +690,7 @@
     const cutoff = ceilingCutoff;
     if (mounted && scene) {
       scene.setCeiling(cutoff);
+      untrack(() => requestRender());
     }
   });
 
@@ -670,6 +699,10 @@
 
     try {
       scene = new Map3DScene(canvas);
+      if (typeof initialYaw === 'number' && Number.isFinite(initialYaw)) {
+        scene.yaw = initialYaw;
+      }
+      notifyYaw();
       scene.terrain.setRenderMode(renderMode);
       scene.terrain.setColorMode(colorMode);
       scene.terrain.setPointSize(pointSize);
@@ -680,18 +713,58 @@
     }
 
     worker = new Worker(new URL('./terrain.worker.ts', import.meta.url), { type: 'module' });
+    scene.terrain.colorOf = id => fleet.colorOf(id);
+    streamLoad = new ReplicaStreamLoad({
+      terrain: scene.terrain, worker,
+      onUpdate(cloud, resetView) {
+        if (resetView && replicaCloud && replicaCloud.frameKey !== cloud.frameKey) ceilingCut.reset();
+        replicaCloud = cloud;
+        fitPending ||= resetView;
+        robotsOnCloud = [...new Set(cloud.view.sources?.map(s => s.robot_id) ?? [])];
+      },
+      onError(message) { error = message; },
+      onProgress(known, downloaded, selected, waiting, loading) {
+        streamProgress = `${known} known submaps · ${downloaded}/${selected} chunks${loading ? ' · loading…' : ''}${waiting ? ` · ${waiting} retrying` : ''}`;
+      },
+      requestRender() {
+        if (!scene) return;
+        points = scene.terrain.pointCount;
+        voxels = scene.terrain.voxelCount;
+        const bounds = scene.terrain.bounds;
+        ceilingMin = bounds.minZ;
+        ceilingMax = Math.max(bounds.maxZ, bounds.minZ + 0.1);
+        hasRgb = streamLoad?.hasRgb ?? false;
+        if (!hasRgb && colorMode === 'camera') setColorMode('elevation');
+        const opening = ceilingCut.automatic(scene.terrain.floorZ, ceilingMax);
+        if (opening !== null) {
+          ceilingCutoff = opening;
+          scene.setCeiling(opening);
+        }
+        if (fitPending && points) {
+          scene.fitMap();
+          fitPending = false;
+        }
+        scene.layers.invalidate();
+        requestRender();
+      }
+    });
+    streamLoad.setQuality(quality);
+    worker.onmessage = event => {
+      if (event.data.generation !== streamLoad?.generation) return;
+      if (event.data.error) error = event.data.error;
+      else streamLoad?.receive(event.data);
+    };
     scene.gaussians.group.visible = renderMode === 'gaussians';
+    scene.gaussians.onDirty = () => requestRender();
     mounted = true;
     const splatPoll = window.setInterval(
       () => renderMode === 'gaussians' && void fetchGaussians(),
       5000
     );
-    const poll = window.setInterval(() => active && void fetchCloud(), 2000);
-
     const ro = new ResizeObserver(() => {
       if (!active || document.hidden) return;
       scene?.resize();
-      scene?.render();
+      requestRender();
     });
     ro.observe(canvas);
 
@@ -700,14 +773,15 @@
 
     return () => {
       mounted = false;
-      generation++;
-      pending?.abort();
-      gaussianPending?.abort();
+      streamLoad?.stop();
+      mapRobots.setCloud(false, '', null);
+      gaussianFetch.abort();
       worker?.terminate();
       worker = null;
       window.clearInterval(splatPoll);
-      window.clearInterval(poll);
-      if (rafId) cancelAnimationFrame(rafId);
+      streamLoad?.dispose();
+      streamLoad = null;
+      renderLoop.stop();
       document.removeEventListener('visibilitychange', onVisibility);
       ro.disconnect();
       scene?.dispose();
@@ -719,7 +793,7 @@
 <div class="relative h-full w-full select-none overflow-hidden bg-[#1e242d]">
   <canvas
     bind:this={canvas}
-    class="h-full w-full touch-none {navigation.goalMode
+    class="h-full w-full touch-none {navigation.goalMode && tacticalReplica
       ? 'cursor-crosshair'
       : dragging
         ? 'cursor-grabbing'
@@ -735,7 +809,7 @@
   <!-- 3D Tactical Status HUD (Top Left) -->
   <div
     class="panel-glow pointer-events-none absolute left-3 bottom-12 z-20 flex max-w-[calc(100%_-_1.5rem)] flex-col gap-1 rounded-[--radius-control]
-           border border-border/80 bg-surface/92 px-3 py-2 text-[10px] text-fg-dim shadow-xl backdrop-blur-xl"
+           border border-border/80 bg-surface/92 px-3 py-2 text-[10px] text-fg-dim shadow-xl"
   >
     <div class="flex items-center gap-2">
       <span
@@ -745,15 +819,22 @@
       ></span>
       <span class="font-semibold uppercase tracking-wider text-fg"> 3D Tactical Map </span>
     </div>
-    {#if error}
+    {#if waitingForGlobalComponent}
+      <span class="text-warn">Global map is waiting for inter-robot alignment. Select Local to view a robot map.</span>
+    {:else if error}
       <span class="text-warn">{error}</span>
+      {#if replicaCloud}
+        <span title={replicaPublicationTitle(replicaCloud.view)}>
+          Keeping {replicaPublicationLabel(replicaCloud.view)} in {replicaCloud.view.selected?.frame_id}
+        </span>
+      {/if}
     {:else}
       <div class="flex items-center gap-2 font-mono text-fg-muted">
         <span>{points.toLocaleString()} points</span>
         <span class="text-border">·</span>
         <span>{voxels.toLocaleString()} voxels</span>
         <span class="text-border">·</span>
-        <span>{robotsOnCloud.length} robot{robotsOnCloud.length === 1 ? '' : 's'}</span>
+        <span>{robotsOnCloud.length} {tacticalReplica ? 'source' : 'robot'}{robotsOnCloud.length === 1 ? '' : 's'}</span>
         {#if cursor3D}
           <span class="text-border">·</span>
           <span class="text-accent font-medium"
@@ -762,6 +843,13 @@
         {/if}
       </div>
       <div class="text-[9px] text-fg-dim/80">
+        {#if replicaCloud}
+          <span title={replicaPublicationTitle(replicaCloud.view)}>
+            {replicaCloud.view.selected?.frame_id} · {replicaPublicationLabel(replicaCloud.view)}
+          </span>
+          {replicaCloud.partial ? ' · bounded chunk sample' : ''}<br />
+          {streamProgress}<br />
+        {/if}
         Left-drag to orbit · Right-drag to pan · Scroll to zoom
       </div>
     {/if}
@@ -769,17 +857,43 @@
 
   <!-- 3D Controls Bar (Top Right) -->
   <div class="absolute left-3 right-3 top-3 z-20 flex flex-wrap items-center justify-end gap-2">
+    {#if tacticalReplica}
+      <div class="panel-glow mr-auto flex min-w-0 items-center gap-2 rounded-[--radius-control] border border-accent/30 bg-surface/95 px-3 py-1.5 text-[10px] shadow-2xl">
+        <div class="min-w-0">
+          <div class="font-semibold text-accent">
+            {#if liveTactical && replicaCloud?.view.solution_order_known}
+              {#if compositeTactical}
+                Live fleet composite (deployment frame)
+              {:else}
+                Live {tacticalReplica.scope === 'fleet' ? 'fleet' : 'onboard'} map
+              {/if}
+            {:else if compositeTactical}
+              Fleet composite (deployment frame) · read-only
+            {:else}
+              {tacticalReplica.scope === 'fleet' ? 'Fleet component' : 'Onboard component'} · read-only
+            {/if}
+          </div>
+          <div class="max-w-72 truncate font-mono text-fg-dim" title={tacticalReplica.componentId}>{tacticalReplica.componentId}</div>
+        </div>
+        {#if !liveTactical}
+          <button
+            class="rounded bg-surface-2 px-2 py-1 font-semibold text-fg hover:bg-surface-3"
+            onclick={() => replicaTactical.useAutomatic()}
+          >Live map</button>
+        {/if}
+      </div>
+    {/if}
     <!-- Rendering budgets default to integrated graphics. -->
     <div
       class="panel-glow flex items-center gap-1 rounded-[--radius-control] border border-border/90
-             bg-surface/95 p-1 shadow-2xl backdrop-blur-xl text-[10px]"
+             bg-surface/95 p-1 shadow-2xl text-[10px]"
     >
       <span class="px-1 text-[9px] font-semibold uppercase tracking-wider text-fg-dim">View</span>
       {#each [{ id: 'voxels', label: 'Voxels' }, { id: 'mesh', label: 'Mesh' }, { id: 'points', label: 'Points' }, { id: 'gaussians', label: 'Gaussians' }] as mode}
         <button
           class="rounded px-2 py-0.5 {renderMode === mode.id
             ? 'bg-accent text-accent-fg'
-            : 'text-fg-muted'}"
+            : 'text-fg-muted'} disabled:cursor-not-allowed disabled:opacity-40"
           aria-pressed={renderMode === mode.id}
           onclick={() => setRenderMode(mode.id as Map3DRenderMode)}>{mode.label}</button
         >
@@ -797,10 +911,9 @@
     </div>
 
     {#if renderMode !== 'gaussians'}
-      <!-- Color Mode Selector -->
       <div
         class="panel-glow flex items-center gap-1 rounded-[--radius-control] border border-border/90
-             bg-surface/95 p-1 shadow-2xl backdrop-blur-xl text-[10px]"
+             bg-surface/95 p-1 shadow-2xl text-[10px]"
       >
         <span class="px-1 text-[9px] font-semibold uppercase tracking-wider text-fg-dim">Color</span
         >
@@ -839,7 +952,7 @@
     <!-- Ceiling Cutoff Slider -->
     <div
       class="panel-glow flex items-center gap-2 rounded-[--radius-control] border border-border/90
-             bg-surface/95 px-3 py-1.5 shadow-2xl backdrop-blur-xl"
+             bg-surface/95 px-3 py-1.5 shadow-2xl"
     >
       <div
         class="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-accent"
@@ -848,12 +961,15 @@
         <span>Ceiling</span>
       </div>
 
+      <!-- Keep the range step origin fixed as incoming map bounds change. -->
       <input
         type="range"
-        min={Math.min(ceilingMin, ceilingCutoff)}
-        max={Math.max(ceilingMax + 0.2, ceilingCutoff)}
+        min={Math.floor(Math.min(ceilingMin, ceilingCutoff) * 20) / 20}
+        max={Math.ceil(Math.max(ceilingMax + 0.2, ceilingCutoff) * 20) / 20}
         step="0.05"
+        aria-label="Ceiling cutoff in metres"
         bind:value={ceilingCutoff}
+        oninput={() => ceilingCut.setManual()}
         class="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-surface-2 accent-accent"
         title="Slide to remove ceiling / roof and view interior"
       />
@@ -892,12 +1008,12 @@
   </div>
 
   <!-- Goal Navigation Mode Banner -->
-  {#if navigation.goalMode}
+  {#if navigation.goalMode && tacticalReplica}
     {@const canGoal = fleet.selected.filter((id) => fleet.can(id, 'navigate')).length}
     <div
       class="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-[--radius-control] border
              border-accent/40 bg-surface/95 px-4 py-2 text-[11px] font-medium text-accent
-             shadow-2xl backdrop-blur-xl"
+             shadow-2xl"
     >
       <Crosshair class="mr-1.5 inline h-3.5 w-3.5 animate-spin" />
       Click 3D ground destination for {canGoal} robot{canGoal > 1 ? 's' : ''} · Esc to cancel
@@ -917,7 +1033,7 @@
       >
         <div
           class="flex flex-col items-center overflow-hidden rounded-xl border border-border/80
-                 bg-surface/95 p-2 shadow-2xl backdrop-blur-xl"
+                 bg-surface/95 p-2 shadow-2xl"
         >
           <img
             src={activeObj.image}

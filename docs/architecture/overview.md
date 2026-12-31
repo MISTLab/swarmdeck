@@ -1,119 +1,114 @@
-# Architecture
+# SwarmDeck Architecture
 
-SwarmDeck is a service-oriented monorepo for supervising mixed robot fleets.
-ROS stays at the robot/simulator boundary. The dashboard and fleet server use
-HTTP and WebSockets, while collaborative SLAM has its own numerical environment.
-
-## Components and ownership
-
-| Component | Entry points | Responsibility |
-| --- | --- | --- |
-| Fleet server, port 8080 | [`api/app.py`](../../server/swarmdeck_server/api/app.py), [`mapsvc/`](../../server/swarmdeck_server/mapsvc/) | Adapter registration, capability-aware commands, telemetry, map delivery, detection review, and sessions. FastAPI; no ROS. |
-| Browser, port 5173 | [`App.svelte`](../../ui/src/App.svelte), [`stores/`](../../ui/src/lib/stores/), [`Map3DScene.ts`](../../ui/src/lib/components/map3d/Map3DScene.ts) | Svelte 5/Vite, Canvas 2D and Three.js views, rendering workers, operator controls. |
-| Robot adapters | [`runtime.py`](../../adapters/runtime.py), [`adapter_ros1/`](../../adapters/adapter_ros1/), [`adapter_ros2/`](../../adapters/adapter_ros2/), [`adapter_sim/`](../../adapters/adapter_sim/), [`adapter_mock/`](../../adapters/adapter_mock/) | Translate capabilities, commands, telemetry, and sensor data into the shared protocol. ROS-free helpers are shared across bridges. |
-| Shared wire package | [`swarmdeck_protocol/`](../../adapters/protocol/swarmdeck_protocol/) | Keyframe and odometry codecs used by adapters, server, and SLAM; separate from the TypeScript UI types. |
-| Collaborative SLAM, port 8090 | [`service.py`](../../slam/swarmdeck_slam/service.py), [`backend.py`](../../slam/swarmdeck_slam/backend.py) | Keyframe admission/capture, loop-closure verification, pose-graph optimization, and map publication. Python 3.12, NumPy < 2, GTSAM. |
-| Cortex, port 8085 (optional) | [`server.py`](../../agent/agent_cortex/server.py), [`supervisor.py`](../../agent/agent_cortex/supervisor.py) | Provider-backed assistant, fleet tools, and SQLite job/event history. See [Cortex](../../agent/README.md). |
-| Simulation and navigation | [`argos/`](../../argos/), [`swarmdeck_ros/src/`](../../swarmdeck_ros/src/) | ARGoS C++ plugins and ROS bridge, odometry, onboard SLAM, Nav2, and launch packages. Gazebo remains a legacy option. |
-| Configuration and operations | [`configs/`](../../configs/), [`deploy/`](../../deploy/), [`scripts/`](../../scripts/) | Session YAML, Compose services, robot profiles, upstream patches, and deployment tools. |
-
-## Runtime flow
+SwarmDeck connects heterogeneous robots to a web dashboard without ROS on the
+server or browser.
 
 ```mermaid
 flowchart TB
-    UI["Browser: Svelte + Canvas / Three.js"]
-    Proxy["Vite dev proxy / nginx"]
-    Server["Fleet API + map service :8080"]
-    Cortex["Optional Cortex :8085"]
-    Adapters["ROS 1 / ROS 2 / simulation / mock adapters"]
-    Bridge["Bounded keyframe forwarding queue"]
-    SLAM["SLAM worker :8090"]
-    Media["MediaMTX"]
-    Detector["Optional perception sidecar"]
-    Sessions[("sessions/: settings, reviews, events, captures")]
+    UI["Browser UI (:5173)<br/>Svelte 5 · Canvas 2D · WebGL2 3D"]
+    Server["FastAPI server (:8080)<br/>Fleet · Maps · Events · API"]
+    Peer["Peer Swarm-SLAM"]
+    MOLA["Native MOLA"]
+    MGG["MGG"]
+    ROS2["ROS 2 adapter<br/>Botman · Aslan · Spot"]
+    ROS1["ROS 1 adapter<br/>Scout Mini"]
+    Sim["Simulation adapter"]
+    Mock["Synthetic adapter"]
+    Detector["YOLOE perception sidecar"]
+    Media["MediaMTX (:8554 / :8889)"]
 
-    UI <-->|"HTTP / WebSocket / SSE"| Proxy
-    Proxy <-->|"/api + /ws"| Server
-    Proxy <-->|"/api/agent/*"| Cortex
-    Cortex -->|"Fleet API"| Server
-    Adapters <-->|"Telemetry + commands"| Server
-    Adapters -->|"Map / cloud / keyframe uploads"| Server
-    Server --> Bridge --> SLAM
-    SLAM -->|"Alignments + scoped grids / clouds"| Server
-    Adapters -->|RTSP| Media
-    Media -->|"WHEP / WebRTC"| UI
-    Adapters <-->|"Images / detections"| Detector
-    Server --> Sessions
-    SLAM --> Sessions
-    Cortex --> Sessions
+    UI <-->|REST / WebSocket| Server
+    Sim --> Peer
+    ROS2 --> Peer
+    Peer -->|Snapshots| MOLA
+    MOLA -->|Occupancy products| MGG
+    MGG -->|Paths| Sim
+    Peer -->|Replicas| Server
+    ROS2 <-->|Adapter protocol + keyframes| Server
+    ROS1 <-->|Adapter protocol + keyframes| Server
+    Sim <-->|Adapter protocol + keyframes| Server
+    Mock <-->|Adapter protocol| Server
+    ROS2 <-->|Inference| Detector
+    ROS1 <-->|Inference| Detector
+    Sim <-->|Inference| Detector
+    ROS2 -->|RTSP| Media
+    ROS1 -->|RTSP| Media
+    Sim -->|RTSP| Media
+    Media -->|WHEP / WebRTC| UI
 ```
 
-1. An adapter registers identity and capabilities over `/adapter`, then sends
-   state. The server delivers operator commands over that connection. Bulk maps,
-   scans, camera fallback images, and keyframes use HTTP uploads.
-2. In graph mode, [`graph_bridge.py`](../../server/swarmdeck_server/mapsvc/graph_bridge.py)
-   forwards keyframes asynchronously. Both forwarding and SLAM ingestion queues
-   are bounded and can drop older frames under load. A successful server upload
-   does not prove durable capture or optimization.
-3. SLAM retrieves Scan Context candidates, verifies geometry with GICP, rejects
-   inconsistent closures, and optimizes a GTSAM graph. Its worker publishes
-   alignments and map scopes back to the server. The browser consumes server
-   snapshots/updates rather than calling the optimizer directly.
-4. Camera streaming uses MediaMTX; JPEG fallback uses the server. Perception and
-   Cortex are optional. Gaussian reconstruction is trained offline and published
-   separately; it is not part of the live pose-graph loop.
+## 1. System Components
 
-The browser's `/api/agent/*` requests go to Cortex through both proxies. The
-fleet server still exposes older agent routes on its own port; these are a
-separate implementation, not the normal browser path.
+### A. SwarmDeck Server (`server/`)
 
-## Frames and mapping contracts
+- FastAPI, WebSockets, and NumPy; no `rclpy` or `rospy`.
+- Fleet registry for identity, capabilities, telemetry, liveness, and commands.
+- Replica and map catalogue services for mission-scoped visualization.
+- Detection review, persistent settings, and timestamped event logging.
+- Runs in its own virtual environment (Python 3.10+, NumPy 2.x).
 
-| Frame | Meaning |
-| --- | --- |
-| World/shared | Fleet display and aligned map frame; the tactical 3D view uses Z-up world coordinates. |
-| Robot `map` | That robot's local navigation/SLAM frame. |
-| Robot `odom` | Continuous odometry frame. |
-| `base_link` / sensors | Chassis and calibrated camera, LiDAR, and IMU frames. |
+### B. User Interface (`ui/`)
 
-`T_a_b` maps points from frame b into frame a. GTSAM `Pose3` tangent vectors and
-information matrices use rotation first, then translation. Keyframe clouds are
-in the base frame with capture-time poses; registered map clouds and optimized
-world clouds are different inputs. Respect cloud frame metadata to avoid
-applying an alignment twice.
+Svelte 5 renders the 2D occupancy map and a Three.js 3D view. It consumes
+REST/WebSocket state and WHEP/WebRTC video, with HLS support and stream/link
+diagnostics.
 
-`graph` is selected by the main fleet configurations. `static` uses configured
-transforms, `auto` is the legacy grid-registration path, and `cslam` consumes an
-external collaborative graph. Check the selected YAML rather than assuming
-all deployments share one mode. With `odometry_as_pose=true`, SLAM rendering
-preserves onboard trajectories under their shared alignment; a graph update
-need not repair an erroneous individual capture.
+### C. Protocol Adapters (`adapters/`)
 
-Local collision avoidance belongs to onboard sensor/costmap processing. Shared
-maps can feed global planning through the map downlink. Hardware adapters never
-advertise the simulation-only `reset` capability.
+- `adapter_ros1`: ROS 1 Noetic hardware, including Scout/LVI-SAM.
+- `adapter_ros2`: ROS 2 Humble/Jazzy hardware, including Bunker and Spot.
+- `adapter_sim`: simulated fleet with planar/3D keyframe extraction. Backed by
+  ARGoS by default; see [simulation](simulation.md).
+- `adapter_mock`: synthetic fleet without ROS or a GPU.
 
-See [protocol details](../../adapters/protocol/README.md),
-[capture timing](../operations/keyframe-yaw.md), and
-[3D map behavior](../operations/tactical-3d-map.md). The
-[original mapping proposal](collaborative-mapping-plan.md) explains design intent;
-it is not a complete description of the current implementation.
+All use the same [wire protocol](../../adapters/protocol/README.md).
 
-## Architecture review and maintenance priorities
+### D. Mapping and planning
 
-Source review, September 2026. Keep the current process boundaries: they isolate
-ROS dependencies, incompatible numerical libraries, and optional services.
-Prefer incremental extraction and contract tests over a framework rewrite.
+Each peer maintains its own graph and reports frame corrections. Native MOLA
+consumes compatible snapshots. MGG queries occupancy products and plans in
+each robot's continuous odometry frame. The server presents replicas without
+controlling the optimizer. See [current stack](../operations/current-stack.md)
+for supported configurations, including hardware prerequisites.
 
-| Priority | Evidence and consequence | Recommended next change |
-| --- | --- | --- |
-| High: single-process server state | `api/app.py` owns module-global clients, settings, reset state, and review stores; `mapsvc/service.py` owns mutable maps and locks. Multiple API workers would hold different fleet state. | Keep one server worker. Extract an explicit application-state object and lifespan-owned services with injected route dependencies before considering replication. |
-| High: duplicate assistant implementation | `server/swarmdeck_server/api/agent_routes.py` launches AGY directly, while browser proxies use the provider/supervisor implementation in `agent/`. Fixes to one path need not affect the other. | Audit direct-port consumers, then retire or forward legacy chat routes with compatibility tests; retain server-owned robot control endpoints. |
-| High: privileged optional service | Cortex Compose mounts the source workspace and can receive provider/SSH credentials. The normal provider path is not isolated by the typed shadow-planner boundary; the API lacks authentication. | Keep Cortex opt-in. Separate coding-worker privileges from fleet execution and add enforced identity/authorization before broader deployment. |
-| Medium: large orchestration modules | Adapter entry points, `api/app.py`, and `slam/backend.py` each mix substantial lifecycle and domain logic. Shared `adapters/runtime.py` and extracted map/route modules already provide useful seams. | Extract one responsibility at a time when changing it; verify reconnection, resets, command cancellation, and frame contracts at the boundary. |
-| Medium: reproducibility and verification | Python manifests mostly use lower bounds; ROS/native checks need images or hardware. A unit suite cannot establish live sensor or navigation behavior. | Add per-environment Python constraints/locks after validating supported robot runtimes, and maintain simulation/hardware acceptance checks separately from ROS-free CI. |
+### E. Optional IDEaS gateway
 
-Repository maintenance now includes separate server, Cortex, SLAM, and UI test
-commands and CI jobs, a short root `AGENTS.md`, and one current architecture
-reference. Keep task history in Git/PRs and remaining product work in the
-[roadmap](roadmap.md), rather than duplicating status in progress documents.
+[IDEaS](../../scripts/IDEAS-DEMO.md) adds a loopback experimenter console
+and a restricted participant endpoint for simulated missions. The gateway
+checks the live fleet, mission and scenario digest before accepting a managed
+trial. World poses supply scoring and replay data only. Keep the unfiltered
+server and the private station URL outside the participant network.
+
+## 2. Coordinate Frames & Transforms
+
+SwarmDeck standardizes coordinate frames across heterogeneous robots:
+
+| Frame | Scope | Description |
+|---|---|---|
+| shared/world | Deployment | Display-only placement for replicas. |
+| `robot/odom` | Robot | Continuous navigation and planning frame. |
+| `base_link` | Robot | Chassis frame. |
+| sensor frames | Robot | Camera, lidar, and IMU frames. |
+
+### Transform and correction conventions
+
+- **Direction**: Every transform `T_a_b` maps coordinates in frame `b` into
+  frame `a` ($p_a = T_{a\_b} \cdot p_b$).
+- **Navigation**: MGG plans in each robot's continuous odometry frame.
+- **Corrections**: Peer Swarm-SLAM publishes `T_component_navigation` as data;
+  it never creates a competing map-to-odometry TF edge.
+- **Products**: MOLA consumes peer snapshots and publishes the occupancy
+  products queried by MGG. Swarm-SLAM is the only backend.
+
+
+### Safety boundary
+
+The `reset` capability is strictly simulation-only (`adapter_sim`, `mock_adapter`). Hardware
+adapters must never advertise or implement `reset`.
+
+### Fleet deployment control
+
+The Fleet deployment control calls Cortex over `/api/agent/deployments`.
+Cortex executes the repository Makefile through its operator workspace and SSH
+credentials, independently of model providers; fleet server telemetry continues
+during deployment. See [deployment controls](../../agent/README.md#fleet-deployment-control).

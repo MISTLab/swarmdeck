@@ -25,6 +25,7 @@ swarmdeck_ros/src/swarmdeck_sim/worlds/indoor.gltf
 swarmdeck_ros/src/swarmdeck_sim/worlds/indoor.bin
 
 # Sessions (recorded output)
+demo-sessions/
 sessions/*
 !sessions/.gitkeep
 

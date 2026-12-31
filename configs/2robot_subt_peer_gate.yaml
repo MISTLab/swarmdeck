@@ -1,0 +1,53 @@
+# Two Bunkers returning together through the hangar's 3.3 m gate to adjacent
+# slots, in the DARPA SubT Finals world (tools/subt_peer_bench.py).
+# They start in the front slots of 6robot_subt_drone.yaml, 2 m apart, and are
+# driven out one after the other (Navigate goals 10 s apart) to stand side
+# by side in the first tunnel, 18.5 m beyond the gate; then both are sent
+# Return Home at once, and reach the gate together.
+name: 2robot_subt_peer_gate
+seed: 20260801
+world: subt_finals
+
+fleet:
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 2
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: drift
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
+
+# tools/subt_peer_bench.py: world poses sent as Navigate goals (delay_s after
+# the first), then Return Home for home_s simulated seconds.
+peer_bench:
+  goals:
+    robot_0: {x: 8.0, y: 1.0, yaw: 0.0}
+    robot_1: {x: 8.0, y: -1.0, yaw: 0.0, delay_s: 10.0}
+  drive_timeout_s: 180
+  home_s: 240
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

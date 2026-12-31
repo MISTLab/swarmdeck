@@ -17,11 +17,9 @@ Two products, from one mesh builder:
    the objects the detector is asked to find. These are static and committed;
    regenerate with `--props`.
 
-The floor plan, the furniture and the target placement all come from
-`generate_world.py`, which the Gazebo backend also reads, so a run of one
-backend is comparable with a run of the other. Nothing here is random: the
-same seed produces a byte-identical file, which `tests/integration/`
-asserts (NFR-5).
+The floor plan, furniture and target placement are shared with the procedural
+ARGoS session builder in `indoor_geometry.py`. The same seed produces a
+byte-identical file.
 
 Deliberately dependency-free. The mesh builder below is a few hundred lines of
 struct packing rather than a trimesh import, because this runs inside the ROS
@@ -29,8 +27,7 @@ image, where every added dependency is paid for on every build, and because a
 hand-rolled writer emits bytes in an order that cannot drift between library
 versions.
 
-    python3 make_argos_world.py --seed 20260801 -o ../worlds/indoor.gltf
-    python3 make_argos_world.py --props ../../../../argos/assets/props
+    python3 make_argos_world.py --seed 20260801 -o indoor.gltf
 """
 
 from __future__ import annotations
@@ -46,8 +43,8 @@ from typing import Sequence
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-# The floor plan is shared with the Gazebo backend; see the module docstring.
-from generate_world import FURNITURE, LAYOUT, WALL_H  # noqa: E402
+# The floor plan is shared with the ARGoS session builder.
+from indoor_geometry import FURNITURE, LAYOUT, WALL_H  # noqa: E402
 
 Vec3 = tuple[float, float, float]
 
@@ -435,7 +432,15 @@ _FURNITURE_BUILDERS = {
 }
 
 
-def build_indoor_world(floor: bool = True) -> GLTFBuilder:
+def build_indoor_world(
+    floor: bool = True,
+    *,
+    layout=LAYOUT,
+    width=24,
+    depth=24,
+    furnished=True,
+    fixtures=FURNITURE,
+) -> GLTFBuilder:
     """Walls and furniture, in the ARGoS frame with z up, optionally floored.
 
     `floor=False` is what the COLLISION mesh is built with, and the reason is
@@ -462,13 +467,20 @@ def build_indoor_world(floor: bool = True) -> GLTFBuilder:
             (0.0, 0.0, -FLOOR_THICKNESS / 2.0),
             (FLOOR_HALF * 2.0, FLOOR_HALF * 2.0, FLOOR_THICKNESS),
         )
-    for x0, y0, x1, y1 in LAYOUT:
+    for x0, y0, x1, y1 in layout:
         mesh.add_box(
             WALL,
             ((x0 + x1) / 2.0, (y0 + y1) / 2.0, WALL_H / 2.0),
             (abs(x1 - x0), abs(y1 - y0), WALL_H),
         )
-    for kind, _index, args in FURNITURE:
+    for kind, _index, args in (fixtures if furnished else ()):
+        if kind == "painting":
+            x, y, *rest = args
+            if abs(x) == 11.9:
+                x = math.copysign(width / 2 - 0.1, x)
+            if abs(y) == 11.9:
+                y = math.copysign(depth / 2 - 0.1, y)
+            args = (x, y, *rest)
         _FURNITURE_BUILDERS[kind](mesh, *args)
     return mesh
 
@@ -634,6 +646,7 @@ def main() -> int:
         help="Regenerate the committed detection-target models "
         "into DIR instead of building the world.",
     )
+    ap.add_argument("--ideas-config", type=Path)
     args = ap.parse_args()
 
     if args.props:
@@ -641,9 +654,23 @@ def main() -> int:
         return 0
 
     out = Path(args.output)
-    visual = build_indoor_world(floor=True)
+    options = {}
+    if args.ideas_config:
+        import yaml
+        from indoor_geometry import walls, plan_furniture
+
+        trial = yaml.safe_load(args.ideas_config.read_text())["map"]["ideas"]
+        width, depth = trial["width"], trial["depth"]
+        options = dict(
+            layout=walls(trial["layout"], width, depth, trial.get("version", 3)),
+            width=width,
+            depth=depth,
+            furnished=trial.get("furnished", True),
+            fixtures=plan_furniture(trial),
+        )
+    visual = build_indoor_world(floor=True, **options)
     visual.export_gltf(out)
-    collision = build_indoor_world(floor=False)
+    collision = build_indoor_world(floor=False, **options)
     collision_out = collision_path(out)
     collision.export_gltf(collision_out)
     print(

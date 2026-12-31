@@ -5,12 +5,11 @@
 robot_type: generic
 footprint_radius: 0.35
 
-map_frame: map
+navigation_frame: odom
 base_frame: base_link
 
 topics:
   odom: odom
-  map: map
   plan: ""
   cmd_vel: cmd_vel
   battery: ""
@@ -25,14 +24,33 @@ topics:
   camera_depth_points: ""
 
 actions:
-  navigate_to_pose: navigate_to_pose
 
 perception:
   depth_max_age_s: 1.0
 
 rates:
   state_hz: 5.0
-  map_period_s: 2.0
   camera_period_s: 0.2
 
 drive_timeout_s: 0.45
+
+# Route progress watchdog (adapters/route_progress.py). Nav2's progress checker
+# measures displacement and is satisfied by a robot rocking on a step it cannot
+# climb; this cancels a FollowPath goal as a no-progress failure when the closest
+# route point has not advanced route_progress_min_m within
+# route_progress_timeout_s. 0 disables it.
+route_progress_timeout_s: 30.0
+route_progress_min_m: 0.5
+
+# Attitude guard (adapters/tilt_guard.py), from navigation_frame -> base_frame.
+# Past tilt_limit_deg the route fails recoverably (bounded replans); past
+# tilt_terminal_deg it stops exploration/objectives for the operator. The rise
+# rule below remains a no-progress failure. Values must be finite [0, 90] deg.
+# limit=0 disables the guard; terminal=0 disables only the terminal rule.
+# A nonzero terminal must be >= a nonzero limit. Bad limits warn and use 25;
+# bad/inverted terminals warn and use max(30, validated limit).
+tilt_limit_deg: 25.0
+tilt_terminal_deg: 30.0
+tilt_rise_deg: 10.0
+tilt_rise_window_s: 3.0
+tilt_rise_min_progress_m: 0.1

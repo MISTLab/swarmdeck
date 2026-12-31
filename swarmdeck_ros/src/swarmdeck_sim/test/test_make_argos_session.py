@@ -13,6 +13,7 @@ visual prop makes robots hit a building that is not where it is drawn.
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 from xml.etree import ElementTree
@@ -109,6 +110,103 @@ def test_the_lidar_matches_the_configured_profile(tree, cfg):
     lo, hi = (float(v) for v in lidar.get("vertical_fov").split(","))
     assert hi == pytest.approx(math.degrees(spec.vfov), abs=1e-3)
     assert lo == pytest.approx(-hi, abs=1e-3)
+
+
+@pytest.mark.parametrize("rate, divider", [(5.0, 20), (10.0, 10)])
+def test_lidar_render_rate_follows_fleet_config_without_changing_geometry(
+    tmp_path, cfg, rate, divider
+):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["fleet"]["lidar"] = {"profile": "os1_32", "rate": rate}
+    path = tmp_path / "lidar-rate.yaml"
+    path.write_text(yaml.safe_dump(config))
+    root = ElementTree.fromstring(mas.generate_argos_xml(path))
+    for block in controllers(root).values():
+        lidar = block.find("./sensors/photorealistic_lidar")
+        assert int(lidar.get("framerate_divider")) == divider
+        assert lidar.get("rings") == "33"
+        assert lidar.get("horizontal_resolution") == "0.3516"
+        assert lidar.get("max_range") == "100"
+        assert (
+            block.find("./sensors/photorealistic_camera").get("framerate_divider")
+            == "20"
+        )
+    assert root.find("loop_functions").get("exchange_period") == "10"
+
+
+@pytest.mark.parametrize("factor", [0, 2.0])
+def test_benchmark_pacing_can_be_disabled_without_enabling_lockstep(
+    tmp_path, cfg, factor
+):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"realtime_factor": factor}
+    path = tmp_path / "unpaced.yaml"
+    path.write_text(yaml.safe_dump(config))
+    loop = ElementTree.fromstring(mas.generate_argos_xml(path)).find("loop_functions")
+    assert float(loop.get("realtime_factor")) == factor
+    assert loop.get("realtime", "true") == "true"
+
+
+@pytest.mark.parametrize("factor", [-1, float("nan"), float("inf"), True, "bad"])
+def test_benchmark_pacing_rejects_invalid_factors(tmp_path, cfg, factor):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"realtime_factor": factor}
+    path = tmp_path / "invalid-pacing.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="realtime_factor"):
+        mas.generate_argos_xml(path)
+
+
+def test_parked_lidar_is_opt_in_and_preserves_moving_scans(tmp_path, cfg):
+    normal = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"parked_lidar_rate": 2.0}
+    path = tmp_path / "parked-lidar.yaml"
+    path.write_text(yaml.safe_dump(config))
+    parked = ElementTree.fromstring(mas.generate_argos_xml(path))
+    for original, reduced in zip(
+        controllers(normal).values(), controllers(parked).values()
+    ):
+        baseline = original.find("./sensors/photorealistic_lidar")
+        lidar = reduced.find("./sensors/photorealistic_lidar")
+        assert "parked_framerate_divider" not in baseline.attrib
+        assert lidar.attrib.pop("parked_framerate_divider", None) == "50"
+        assert lidar.attrib.pop("parked_after_ticks", None) == "100"
+        assert lidar.attrib == baseline.attrib
+        assert (
+            reduced.find("./sensors/photorealistic_camera").attrib
+            == original.find("./sensors/photorealistic_camera").attrib
+        )
+
+
+@pytest.mark.parametrize(
+    "rate", [0, 0.25, 0.5, -1, 11, 3, float("nan"), float("inf"), True, "bad"]
+)
+def test_parked_lidar_rejects_invalid_or_unrepresentable_rates(tmp_path, cfg, rate):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"parked_lidar_rate": rate}
+    path = tmp_path / "invalid-parked-lidar.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="parked_lidar_rate"):
+        mas.generate_argos_xml(path)
+
+
+@pytest.mark.parametrize("profile", ["vlp16", "os1_32"])
+def test_lidar_extreme_rays_fit_rendered_face_corners(tmp_path, cfg, profile):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["fleet"]["lidar"] = {"profile": profile}
+    path = tmp_path / "lidar.yaml"
+    path.write_text(yaml.safe_dump(config))
+    root = ElementTree.fromstring(mas.generate_argos_xml(path))
+    lidar = root.find("./controllers/*/sensors/photorealistic_lidar")
+    width, height = map(int, lidar.get("face_resolution", "512,192").split(","))
+    half_span = math.pi / int(lidar.get("faces", "4"))
+    elevation = max(abs(float(v)) for v in lidar.get("vertical_fov").split(","))
+    # At a face boundary, the forward projection is smaller than at its
+    # centre. A centre-only FOV check still clips the upper/lower corner rays.
+    ray_up_over_forward = math.tan(math.radians(elevation)) / math.cos(half_span)
+    face_up_over_forward = math.tan(half_span) * height / width
+    assert ray_up_over_forward <= face_up_over_forward
 
 
 def test_each_robot_is_the_entity_its_profile_names(tree, cfg):
@@ -307,6 +405,51 @@ def test_drift_odometry_drops_the_estimator_entirely(tree):
         assert odometry.get("medium") is None
 
 
+def test_drift_odometry_is_exact_unless_the_scenario_states_a_drift(tmp_path):
+    """Without ``simulation.odometry_drift_percent`` the drift sensor gets no
+    noise and dead-reckons the true motion. With it, every drift robot's
+    heading wanders by the stated size (0.2 % of the path at 400 m, 0.7 m/s:
+    0.00207 rad a metre moved in a tick) and an estimator robot is untouched."""
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg["fleet"]["odometry"] = "drift"
+    cfg["fleet"]["odometry_types"] = {"robot_0": "fast_livo2"}
+    exact = tmp_path / "exact.yaml"
+    exact.write_text(yaml.safe_dump(cfg))
+    for block in controllers(
+        ElementTree.fromstring(mas.generate_argos_xml(exact))
+    ).values():
+        odometry = block.find("./sensors/odometry")
+        assert "orientation_drift" not in odometry.attrib
+        assert "position_drift" not in odometry.attrib
+    cfg["simulation"] = {"odometry_drift_percent": 0.2}
+    stated = tmp_path / "stated.yaml"
+    stated.write_text(yaml.safe_dump(cfg))
+    blocks = controllers(ElementTree.fromstring(mas.generate_argos_xml(stated)))
+    assert (
+        "orientation_drift"
+        not in blocks["robot_0_ctrl"].find("./sensors/odometry").attrib
+    )
+    for name in ("robot_1_ctrl", "robot_2_ctrl", "robot_3_ctrl"):
+        odometry = blocks[name].find("./sensors/odometry")
+        assert float(odometry.get("orientation_drift")) == pytest.approx(
+            0.00207, abs=5e-6
+        )
+        assert "position_drift" not in odometry.attrib
+    # the size is the straight-drive error it states
+    drift = mas.odometry_orientation_drift(0.2)
+    assert drift * math.sqrt(0.007 / 3.0) * 400.0**1.5 == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("percent", [-0.1, 6, float("nan"), True, "0.2"])
+def test_odometry_drift_rejects_what_is_not_a_percentage(tmp_path, cfg, percent):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"odometry_drift_percent": percent}
+    path = tmp_path / "invalid-drift.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="odometry_drift_percent"):
+        mas.generate_argos_xml(path)
+
+
 def test_diagnostics_mode_drops_the_estimator_entirely(tree):
     """`--no-estimator` is for frame capture and CI, and must not leave a
     dangling `medium="uf"` reference behind."""
@@ -363,6 +506,31 @@ def test_heterogeneous_odometry_per_robot(tmp_path):
     assert set(ext.get("robots").split(",")) == {"robot_0", "robot_2"}
 
 
+def test_custom_prefix_is_registered_with_external_estimator(tmp_path):
+    """Fast-LIVO2 discovers IDs from this generated experiment at cold start."""
+    cfg = yaml.safe_load(CONFIG.read_text())
+    fleet = cfg["fleet"]
+    fleet["robot_count"] = 2
+    fleet["robot_prefix"] = "rover_"
+    fleet["robot_types"] = {
+        key.replace("robot_", "rover_"): value
+        for key, value in (fleet.get("robot_types") or {}).items()
+        if key in {"robot_0", "robot_1"}
+    }
+    cfg["map"]["start_poses"] = {
+        key.replace("robot_", "rover_"): value
+        for key, value in cfg["map"]["start_poses"].items()
+        if key in {"robot_0", "robot_1"}
+    }
+    path = tmp_path / "custom_prefix_fast_livo.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+
+    tree = ElementTree.fromstring(mas.generate_argos_xml(path))
+
+    assert set(controllers(tree)) == {"rover_0_ctrl", "rover_1_ctrl"}
+    assert tree.find("./media/external_estimator").get("robots") == "rover_0,rover_1"
+
+
 # ------------------------------------------------------------------- refusals
 
 
@@ -392,11 +560,38 @@ def test_the_sensor_rates_divide_the_tick_rate(tree):
     block = list(controllers(tree).values())[0]
     lidar = block.find("./sensors/photorealistic_lidar")
     camera = block.find("./sensors/photorealistic_camera")
-    assert 100 / int(lidar.get("framerate_divider")) == pytest.approx(mas.LIDAR_HZ)
+    assert 100 / int(lidar.get("framerate_divider")) == pytest.approx(10.0)
     assert 100 / int(camera.get("framerate_divider")) == pytest.approx(mas.CAMERA_HZ)
     assert 100 / int(tree.find("loop_functions").get("exchange_period")) == (
         pytest.approx(mas.EXCHANGE_HZ)
     )
+
+
+@pytest.mark.parametrize("modalities", ["rgb,depth", "rgb", "none", "depth"])
+def test_the_camera_renders_only_the_modalities_asked_for(monkeypatch, modalities):
+    """A trial that uses neither video nor detections drops the camera; the
+    lidar, which is what the planners read, is the same either way."""
+    default = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    assert {
+        block.find("./sensors/photorealistic_camera").get("modalities")
+        for block in controllers(default).values()
+    } == {"rgb,depth"}
+    monkeypatch.setattr(mas, "CAMERA_MODALITIES", modalities)
+    if modalities == "depth":
+        with pytest.raises(ValueError, match="SWARMDECK_CAMERA_MODALITIES"):
+            mas.generate_argos_xml(CONFIG)
+        return
+    asked = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    for robot, block in controllers(asked).items():
+        camera = block.find("./sensors/photorealistic_camera")
+        if modalities == "none":
+            assert camera is None
+        else:
+            assert camera.get("modalities") == modalities
+        lidar = block.find("./sensors/photorealistic_lidar")
+        assert lidar.attrib == (
+            controllers(default)[robot].find("./sensors/photorealistic_lidar").attrib
+        )
 
 
 def test_the_same_config_renders_the_same_bytes():
@@ -411,19 +606,42 @@ def test_the_same_config_renders_the_same_bytes():
 BISTRO_CONFIG = REPO / "configs" / "4robot_bistro.yaml"
 
 
+def test_sim_progress_checker_has_a_bounded_translation_watchdog():
+    nav_params = yaml.safe_load(
+        (
+            REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
+        ).read_text()
+    )
+    controller = nav_params["controller_server"]["ros__parameters"]
+    progress = controller["progress_checker"]
+    goal = controller["goal_checker"]
+
+    assert progress["plugin"] == "nav2_controller::SimpleProgressChecker"
+    assert 0.0 < progress["required_movement_radius"] < goal["xy_goal_tolerance"]
+    assert "required_movement_angle" not in progress
+    assert progress["movement_time_allowance"] == 20.0
+
+
+def external_world(name):
+    """Skip only missing optional scenes. A configured or corrupt scene must fail."""
+    world = mas.MESH_WORLDS[name]
+    try:
+        return world.assets_dir()
+    except FileNotFoundError:
+        if any(os.environ.get(var) for var in world.env_vars):
+            raise
+        pytest.skip(f"{world.title} assets unavailable; set {world.env_vars[0]}")
+
+
 @pytest.fixture(scope="module")
 def bistro_assets():
-    """Real terrain/lighting checks require the separately distributed scene."""
-    try:
-        return mas.find_bistro_assets_dir()
-    except FileNotFoundError:
-        pytest.skip("Bistro assets unavailable; set SWARMDECK_BISTRO_DIR")
+    return external_world("bistro")
 
 
 @pytest.fixture(scope="module")
 def bistro_tree(bistro_assets):
     return ElementTree.fromstring(
-        mas.generate_argos_xml(BISTRO_CONFIG, bistro_dir=bistro_assets)
+        mas.generate_argos_xml(BISTRO_CONFIG, world_dir=bistro_assets)
     )
 
 
@@ -502,7 +720,7 @@ def test_bistro_3robot_dev_config(bistro_assets):
         fleet, int(fleet["robot_count"]), fleet.get("robot_prefix", "robot_")
     )
     assert sorted(types) == ["bunker", "scout_mini", "spot"]
-    tree = ElementTree.fromstring(mas.generate_argos_xml(dev, bistro_dir=bistro_assets))
+    tree = ElementTree.fromstring(mas.generate_argos_xml(dev, world_dir=bistro_assets))
     arena = tree.find("arena")
     for platform in types:
         assert arena.findall(f"./{platform}"), platform
@@ -523,34 +741,45 @@ def test_system_threads_matches_default_or_override():
     assert int(system_override.get("threads")) == 2
 
 
-def test_collision_applies_axis_conversion_exactly_once(tree, bistro_tree):
+@pytest.fixture(scope="module", params=["tree", "bistro_tree"])
+def scene(request):
+    """Keep procedural coverage when external Bistro assets are absent."""
+    return request.getfixturevalue(request.param)
+
+
+def test_collision_applies_axis_conversion_exactly_once(scene):
     """Jolt defaults y_up=true; copying the prop roll then rotates twice."""
     import numpy as np
 
-    for scene in (tree, bistro_tree):
-        props = scene.findall("./media/photorealism/scenery/prop")
-        for mesh in scene.findall("./arena/mesh"):
-            assert mesh.get("y_up") == "false"
-            candidates = [
-                p
-                for p in props
-                if p.get("position") == mesh.get("position")
-                and p.get("orientation") == mesh.get("orientation")
+    props = scene.findall("./media/photorealism/scenery/prop")
+    for mesh in scene.findall("./arena/mesh"):
+        assert mesh.get("y_up") == "false"
+        candidates = [
+            p
+            for p in props
+            if p.get("position") == mesh.get("position")
+            and p.get("orientation") == mesh.get("orientation")
+        ]
+        assert candidates
+        # An asymmetric Y-up point must land in the same Z-up location.
+        point = np.array([2.0, 3.0, 5.0])
+        roll = math.radians(float(mesh.get("orientation").split(",")[2]))
+        rotation = np.array(
+            [
+                [1, 0, 0],
+                [0, math.cos(roll), -math.sin(roll)],
+                [0, math.sin(roll), math.cos(roll)],
             ]
-            assert candidates
-            # An asymmetric Y-up point must land in the same Z-up location.
-            point = np.array([2.0, 3.0, 5.0])
-            roll = math.radians(float(mesh.get("orientation").split(",")[2]))
-            rotation = np.array(
-                [
-                    [1, 0, 0],
-                    [0, math.cos(roll), -math.sin(roll)],
-                    [0, math.sin(roll), math.cos(roll)],
-                ]
-            )
-            np.testing.assert_allclose(rotation @ point, [2.0, -5.0, 3.0], atol=1e-6)
-    assert bistro_tree.find("./physics_engines/jolt/floor") is None
+        )
+        np.testing.assert_allclose(rotation @ point, [2.0, -5.0, 3.0], atol=1e-6)
+
+
+def test_procedural_world_has_floor(tree):
     assert tree.find("./physics_engines/jolt/floor") is not None
+
+
+def test_bistro_uses_mesh_floor(bistro_tree):
+    assert bistro_tree.find("./physics_engines/jolt/floor") is None
 
 
 def test_bistro_deployment_is_compact_and_separated(bistro_cfg):
@@ -563,79 +792,77 @@ def test_bistro_deployment_is_compact_and_separated(bistro_cfg):
         assert a["yaw"] == b["yaw"]
 
 
-def test_robot_visuals_are_packaged_and_selected(tree, bistro_tree, tmp_path):
+def test_robot_visuals_are_packaged_and_selected(scene, tmp_path):
     import json
     import struct
     import make_robot_visuals as visuals
 
-    for scene in (tree, bistro_tree):
-        assets = Path(scene.find("./media/photorealism").get("asset_path"))
-        for name, build in [
-            ("bunker", visuals.bunker),
-            ("scout_mini", visuals.scout_mini),
-            ("spot", visuals.spot),
-        ]:
-            blob = (assets / (name + ".glb")).read_bytes()
-            magic, version, size, json_length = struct.unpack_from("<4I", blob)
-            assert magic == 0x46546C67 and version == 2 and size == len(blob)
-            doc = json.loads(blob[20 : 20 + json_length])
-            assert len(doc["materials"]) <= 6
-            assert (
-                sum(
-                    doc["accessors"][p["indices"]]["count"] // 3
-                    for p in doc["meshes"][0]["primitives"]
-                )
-                < 3000
+    assets = Path(scene.find("./media/photorealism").get("asset_path"))
+    for name, build in [
+        ("bunker", visuals.bunker),
+        ("scout_mini", visuals.scout_mini),
+        ("spot", visuals.spot),
+    ]:
+        blob = (assets / (name + ".glb")).read_bytes()
+        magic, version, size, json_length = struct.unpack_from("<4I", blob)
+        assert magic == 0x46546C67 and version == 2 and size == len(blob)
+        doc = json.loads(blob[20 : 20 + json_length])
+        assert len(doc["materials"]) <= 6
+        assert (
+            sum(
+                doc["accessors"][p["indices"]]["count"] // 3
+                for p in doc["meshes"][0]["primitives"]
             )
-            model = build()
-            regenerated = tmp_path / (name + ".glb")
-            model.export_glb(regenerated)
-            assert regenerated.read_bytes() == blob
-            # Wound surface normals must agree with triangle orientation.
-            import numpy as np
+            < 3000
+        )
+        model = build()
+        regenerated = tmp_path / (name + ".glb")
+        model.export_glb(regenerated)
+        assert regenerated.read_bytes() == blob
+        # Wound surface normals must agree with triangle orientation.
+        import numpy as np
 
-            for positions, normals, indices in model._groups.values():
-                points = np.array(positions).reshape(-1, 3)
-                triangles = points[np.array(indices).reshape(-1, 3)]
-                cross = np.cross(
-                    triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
-                )
-                assert np.all(
-                    np.sum(cross * np.array(normals).reshape(-1, 3)[::3], axis=1) > 0
-                )
+        for positions, normals, indices in model._groups.values():
+            points = np.array(positions).reshape(-1, 3)
+            triangles = points[np.array(indices).reshape(-1, 3)]
+            cross = np.cross(
+                triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+            )
+            assert np.all(
+                np.sum(cross * np.array(normals).reshape(-1, 3)[::3], axis=1) > 0
+            )
 
 
-def test_targets_stay_upright_when_rotated(tree, bistro_tree):
+def test_targets_stay_upright_when_rotated(scene):
     import numpy as np
 
-    for scene in (tree, bistro_tree):
-        for mesh in scene.findall("./arena/mesh"):
-            if not mesh.get("id").startswith("target_"):
-                continue
-            z, y, x = map(math.radians, map(float, mesh.get("orientation").split(",")))
-            rx = np.array(
-                [
-                    [1, 0, 0],
-                    [0, math.cos(x), -math.sin(x)],
-                    [0, math.sin(x), math.cos(x)],
-                ]
-            )
-            ry = np.array(
-                [
-                    [math.cos(y), 0, math.sin(y)],
-                    [0, 1, 0],
-                    [-math.sin(y), 0, math.cos(y)],
-                ]
-            )
-            rz = np.array(
-                [
-                    [math.cos(z), -math.sin(z), 0],
-                    [math.sin(z), math.cos(z), 0],
-                    [0, 0, 1],
-                ]
-            )
-            # glTF up must stay world up under ARGoS's actual Rx*Ry*Rz order.
-            np.testing.assert_allclose(rx @ ry @ rz @ [0, 1, 0], [0, 0, 1], atol=1e-6)
+    for mesh in scene.findall("./arena/mesh"):
+        if not mesh.get("id").startswith("target_"):
+            continue
+        z, y, x = map(math.radians, map(float, mesh.get("orientation").split(",")))
+        rx = np.array(
+            [
+                [1, 0, 0],
+                [0, math.cos(x), -math.sin(x)],
+                [0, math.sin(x), math.cos(x)],
+            ]
+        )
+        ry = np.array(
+            [
+                [math.cos(y), 0, math.sin(y)],
+                [0, 1, 0],
+                [-math.sin(y), 0, math.cos(y)],
+            ]
+        )
+        rz = np.array(
+            [
+                [math.cos(z), -math.sin(z), 0],
+                [math.sin(z), math.cos(z), 0],
+                [0, 0, 1],
+            ]
+        )
+        # glTF up must stay world up under ARGoS's actual Rx*Ry*Rz order.
+        np.testing.assert_allclose(rx @ ry @ rz @ [0, 1, 0], [0, 0, 1], atol=1e-6)
 
 
 def test_bistro_duck_is_raised_above_brick_road(bistro_tree):
@@ -657,3 +884,400 @@ def test_bistro_small_props_remain_visible_without_static_colliders(bistro_tree)
         assert any(Path(p.get("model")).stem == name for p in props)
         assert not any(Path(m.get("file")).stem == name for m in meshes)
     assert sum("rubber_duck" in m.get("file") for m in meshes) == 2
+
+
+# --------------------------------------------------------------- subt finals
+
+
+SUBT_CONFIG = REPO / "configs" / "4robot_subt_finals.yaml"
+
+
+@pytest.fixture(scope="module")
+def subt_assets():
+    return external_world("subt_finals")
+
+
+@pytest.fixture(scope="module")
+def subt_tree(subt_assets):
+    return ElementTree.fromstring(
+        mas.generate_argos_xml(SUBT_CONFIG, world_dir=subt_assets)
+    )
+
+
+def test_subt_world_selected_by_config_or_by_name(subt_tree, subt_assets):
+    """`world: subt_finals` in the config, or --world subt_finals from
+    session.launch.py, both load the Finals mesh; neither adds the flat
+    floor plane, whose z=0 would cut through the hangar floor at -0.01."""
+    by_name = ElementTree.fromstring(
+        mas.generate_argos_xml(CONFIG, world_gltf="subt_finals", world_dir=subt_assets)
+    )
+    for tree in (subt_tree, by_name):
+        mesh = tree.find("./arena/mesh[@id='world_mesh']")
+        assert "finals_prize_round_world_01.collision.glb" in mesh.get("file")
+        assert tree.find("./physics_engines/jolt/floor") is None
+
+
+def test_subt_collision_and_visual_share_one_transform(subt_tree):
+    """The collision file is not the visual file (the tiles ship lower-poly
+    colliders), so agreement has to be on the transform alone."""
+    mesh = subt_tree.find("./arena/mesh[@id='world_mesh']")
+    prop = next(
+        p
+        for p in subt_tree.findall("./media/photorealism/scenery/prop")
+        if "finals_prize_round_world_01.glb" in p.get("model", "")
+    )
+    assert Path(mesh.get("file")).parent == Path(prop.get("model")).parent
+    assert mesh.get("position") == prop.get("position") == "0,0,0"
+    assert mesh.get("orientation") == prop.get("orientation") == "0,0,90"
+
+
+def test_subt_fleet_deploys_in_the_hangar_facing_the_tunnel(subt_tree):
+    """The staging hangar spans x in [-20, -11] and y within +-5.5 (measured
+    through the collision mesh); the tunnel leaves it through a 3.3 m gate at
+    (-10.5, 0) along +x. Every robot must stand inside, point at the gate,
+    and clear the floor at z = -0.01."""
+    arena = subt_tree.find("arena")
+    bodies = {
+        e.get("id"): e.find("body")
+        for e in arena
+        if e.tag in ("bunker", "scout_mini", "spot")
+    }
+    assert len(bodies) == 4
+    for body in bodies.values():
+        x, y, z = (float(v) for v in body.get("position").split(","))
+        assert -19.5 < x < -11.5 and abs(y) < 4.5
+        assert 0.1 <= z <= 0.3
+        yaw, _p, _r = (float(v) for v in body.get("orientation").split(","))
+        assert yaw == pytest.approx(0.0, abs=1e-6)
+    # The head of the group, released first by fleet-wide Explore, is the
+    # robot nearest the gate.
+    front = max(
+        bodies, key=lambda rid: float(bodies[rid].get("position").split(",")[0])
+    )
+    assert front == "robot_0"
+
+
+def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet(subt_assets):
+    """configs/5robot_subt_drone.yaml: the SubT fleet as in
+    4robot_subt_finals.yaml, and the drone on its pad at the back of the
+    hangar, facing the tunnel, so fleet-wide Explore releases it last."""
+    tree = ElementTree.fromstring(
+        mas.generate_argos_xml(
+            REPO / "configs" / "5robot_subt_drone.yaml", world_dir=subt_assets
+        )
+    )
+    arena = tree.find("arena")
+    ground = {
+        e.get("id"): e.find("body")
+        for e in arena
+        if e.tag in ("bunker", "scout_mini", "spot")
+    }
+    assert sorted(ground) == ["robot_0", "robot_1", "robot_2", "robot_3"]
+    drone = arena.find("drone[@id='robot_4']")
+    assert drone is not None
+    x, y, z = (float(v) for v in drone.find("body").get("position").split(","))
+    assert -19.5 < x < -11.5 and abs(y) < 4.5
+    yaw, _p, _r = (float(v) for v in drone.find("body").get("orientation").split(","))
+    # Facing the gate at (-10.5, 0), in degrees (diag-drone3 §1.4).
+    assert yaw == pytest.approx(math.degrees(math.atan2(-y, -10.5 - x)), abs=0.1)
+    assert all(
+        x < float(body.get("position").split(",")[0]) - 1.0 for body in ground.values()
+    )
+    assert drone.find("flight_system").get("armed") == "false"
+
+
+def test_subt_is_lit_by_its_own_lamps_only(subt_tree):
+    pr = subt_tree.find("media/photorealism")
+    assert pr.get("draw_floor") == "false"
+    assert float(pr.find("sun").get("intensity")) == 0.0
+    assert pr.find("environment") is None
+    lamps = pr.findall("lights/spot") + pr.findall("lights/point")
+    world_lamps = [l for l in lamps if l.get("entity") is None]
+    assert len(world_lamps) == 88, "the importer found 88 SDF lights in this world"
+    assert all(float(l.get("intensity")) > 0 for l in lamps)
+
+
+def test_subt_robots_carry_forward_floodlights(subt_tree):
+    """Each robot in the dark SubT tunnels carries a forward-facing floodlight."""
+    pr = subt_tree.find("media/photorealism")
+    robot_lamps = [l for l in pr.findall("lights/spot") if l.get("entity") is not None]
+    assert len(robot_lamps) == 4
+    assert {l.get("entity") for l in robot_lamps} == {
+        "robot_0",
+        "robot_1",
+        "robot_2",
+        "robot_3",
+    }
+    for lamp in robot_lamps:
+        assert lamp.get("direction") == "1,0,-0.05"
+        assert float(lamp.get("intensity")) >= 3000.0
+        assert float(lamp.get("falloff")) >= 20.0
+        assert float(lamp.get("inner_angle")) >= 30.0
+        assert float(lamp.get("outer_angle")) >= 45.0
+        # Origin anchor: position x is positive (at front of chassis) and z is positive (off the floor)
+        x, y, z = (float(v) for v in lamp.get("position").split(","))
+        assert x > 0.3
+        assert y == 0.0
+        assert z > 0.2
+
+
+def test_subt_targets_are_scattered_through_the_tunnels(subt_tree):
+    """Targets spread over the whole reachable network, seeded by the
+    scenario: the first (a duck) at the far end, none by the entrance, none
+    near another, each on its own level's floor rather than a ceiling."""
+    props = subt_tree.findall("./media/photorealism/scenery/prop")
+    targets = [p for p in props if "finals_prize_round_world_01" not in p.get("model")]
+    assert len(targets) == 10
+    positions = [tuple(map(float, p.get("position").split(","))) for p in targets]
+    start = (-14.5, 1.0)
+    assert Path(targets[0].get("model")).stem == "rubber_duck"
+    # The network reaches x = 411 m; its far end is hundreds of metres away.
+    assert math.dist(positions[0][:2], start) > 300.0
+    for i, (x, y, z) in enumerate(positions):
+        assert math.dist((x, y), start) > mas.SCATTER_MIN_DISTANCE_M / 2
+        for other in positions[i + 1 :]:
+            assert math.dist((x, y, z), other) >= mas.SCATTER_SPACING_M
+    # Several levels: the tunnels descend from the hangar floor at z = 0.
+    assert len({round(z) for _, _, z in positions}) > 1
+    assert all(-16.0 < z < 1.5 for _, _, z in positions)
+
+
+def test_urban_platform_and_crossings_clear_the_multilevel_mesh():
+    """A ground-level spawn falls under the platform. A patrol touching the
+    slab can't advance: MoveTo rejects even its first step as a collision."""
+    from mesh_surface import MeshSurface
+
+    tree = ElementTree.fromstring(
+        mas.generate_argos_xml(
+            REPO / "configs/6robot_subt_urban.yaml",
+            world_dir=external_world("subt_urban"),
+        )
+    )
+    arena = tree.find("arena")
+    surface = MeshSurface(arena.find("mesh[@id='world_mesh']").get("file"))
+
+    def xyz(node, attr="position"):
+        return tuple(map(float, node.get(attr).split(",")))
+
+    robots = arena.findall("bunker/body") + arena.findall("drone/body")
+    assert len(robots) == 6
+    for body in robots:
+        x, y, z = xyz(body)
+        platform = surface._restricted(x, x, y, y, 7.4, 7.6)
+        assert 0 < z - platform.height(x, y) < 0.2
+
+    props = tree.findall("media/photorealism/scenery/prop")
+    targets = [xyz(p) for p in props if Path(p.get("model")).parent.name == "props"]
+    assert len(targets) == 10
+    assert min(z for _, _, z in targets) < -8
+    assert any(0.9 < z < 1.5 for _, _, z in targets)
+
+    crossings = tree.findall("loop_functions/patrol")
+    assert len(crossings) == 4
+    for patrol in crossings:
+        box = arena.find(f"box[@id='{patrol.get('entity')}']")
+        start = xyz(box.find("body"))
+        end = xyz(patrol, "end")
+        assert math.dist(start, end) > 2
+        width, depth, height = xyz(box, "size")
+        x0, x1 = sorted((start[0], end[0]))
+        y0, y1 = sorted((start[1], end[1]))
+        z = start[2]
+        assert end[2] == z
+        lane = surface._restricted(
+            x0 - width / 2,
+            x1 + width / 2,
+            y0 - depth / 2,
+            y1 + depth / 2,
+            z - 0.05,
+            z + height,
+        )
+        assert lane.hi[:, 2].max() < z
+        for x, y, _ in (start, end):
+            assert 0 < z - lane.height(x, y) < 0.05
+
+
+@pytest.mark.parametrize("rate", [15, 101, float("nan"), float("inf")])
+def test_lidar_rate_must_be_representable_by_physics_ticks(tmp_path, cfg, rate):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["fleet"]["lidar"] = {"profile": "os1_32", "rate": rate}
+    path = tmp_path / "invalid-rate.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="fleet.lidar.rate"):
+        mas.generate_argos_xml(path)
+
+
+@pytest.mark.parametrize(
+    "simulation", [5, [], "bad", False, None, {"parked_lidar_hz": 2}]
+)
+def test_simulation_block_rejects_non_mappings_and_unknown_keys(
+    tmp_path, cfg, simulation
+):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = simulation
+    path = tmp_path / "invalid-simulation.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="simulation"):
+        mas.generate_argos_xml(path)
+
+
+# ----------------------------------------------------------------- the drone
+
+
+def drone_config(tmp_path, odometry="drift"):
+    path = tmp_path / "drone.yaml"
+    path.write_text(
+        "fleet:\n"
+        "  robot_count: 2\n"
+        "  robot_prefix: robot_\n"
+        "  robot_type: bunker\n"
+        "  robot_types: {robot_1: drone}\n"
+        "  odometry: drift\n"
+        f"  odometry_types: {{robot_1: {odometry}}}\n"
+        "  lidar: {profile: vlp16}\n"
+        "map:\n"
+        "  start_poses:\n"
+        "    robot_0: {x: 0.0, y: 0.0, yaw: 0.0}\n"
+        "    robot_1: {x: 2.0, y: 0.0, yaw: 0.0}\n"
+    )
+    return path
+
+
+def test_drone_flies_through_its_flight_system_not_wheels(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    drone = controllers(tree)["robot_1_ctrl"]
+    assert drone.find("actuators/drone_flight_system") is not None
+    assert drone.find("actuators/differential_steering") is None
+    assert drone.find("sensors/drone_flight_system") is not None
+    assert drone.find("sensors/differential_steering") is None
+    ground = controllers(tree)["robot_0_ctrl"]
+    assert ground.find("actuators/differential_steering") is not None
+
+
+def test_drone_uses_its_own_lidar_under_the_body(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    lidar = controllers(tree)["robot_1_ctrl"].find("sensors/photorealistic_lidar")
+    assert lidar.get("rings") == "17"
+    assert lidar.get("vertical_fov") == "-45,45"
+    spec = spawn_fleet.robot_spec("drone")
+    x, y, z = (float(v) for v in lidar.get("position").split(","))
+    assert z == pytest.approx(spec.base_height + spec.lidar_z)
+    ground = controllers(tree)["robot_0_ctrl"].find("sensors/photorealistic_lidar")
+    assert ground.get("rings") == str(spawn_fleet.LIDAR_PROFILES["vlp16"].rings)
+
+
+def test_drone_entity_starts_disarmed_with_the_profile_limits(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    entity = tree.find("arena/drone[@id='robot_1']")
+    flight = entity.find("flight_system")
+    spec = spawn_fleet.robot_spec("drone").flight
+    assert flight.get("armed") == "false"
+    assert float(flight.get("max_xy_velocity")) == spec.sim_velocity_limit_mps
+    assert float(flight.get("max_tilt")) == spec.sim_max_tilt_rad
+
+
+@pytest.mark.parametrize(
+    "odometry", ["fast_livo2", "ekf", "native", "superodometry", "icp"]
+)
+def test_a_drone_on_any_estimator_but_drift_is_refused(tmp_path, odometry):
+    with pytest.raises(ValueError, match="drift"):
+        mas.generate_argos_xml(drone_config(tmp_path, odometry=odometry))
+
+
+# ------------------------------------------------------------------ the mesh
+
+MESH_STARTS = {
+    "robot_0": {"x": -14.5, "y": 1.0, "z": 0.15},
+    "robot_1": {"x": -14.5, "y": -1.0, "z": 0.15},
+}
+
+
+def test_mesh_config_defaults_to_first_start(tree):
+    from mesh_config import mesh_config
+
+    result = mesh_config({}, MESH_STARTS)
+    first_start_xyz = [-14.5, 1.0, 0.15]
+    assert result["base_station"]["position"] == first_start_xyz
+    assert result == {
+        "range_m": 50.0,
+        "unlimited": False,
+        "cap_bandwidth": True,
+        "base_station": {"id": "base_station", "position": first_start_xyz},
+    }
+    # The generated experiment puts the base on the first robot's spawn.
+    medium = tree.find("media/mesh_medium")
+    body = tree.find("arena/*[@id='robot_0']/body")
+    assert medium.get("base_position") == body.get("position")
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3"
+    assert medium.get("range_m") == "50"
+    assert medium.get("unlimited") == "false"
+    assert medium.get("cap_bandwidth") == "true"
+    assert medium.get("base_id") == "base_station"
+
+
+def test_mesh_config_c8_unlimited(tmp_path, cfg):
+    from mesh_config import mesh_config
+
+    c8 = {"simulation": {"mesh": {"range": "unlimited", "cap_bandwidth": False}}}
+    result = mesh_config(c8, MESH_STARTS)
+    assert result["unlimited"] is True
+    assert result["cap_bandwidth"] is False
+    assert result["range_m"] == 50.0
+    with pytest.raises(ValueError, match="unlimited"):
+        mesh_config(
+            {"simulation": {"mesh": {"range": "unlimited", "unlimited": False}}},
+            MESH_STARTS,
+        )
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = c8["simulation"]
+    path = tmp_path / "c8.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert medium.get("unlimited") == "true"
+    assert medium.get("cap_bandwidth") == "false"
+
+
+def test_mesh_config_subt_base_in_xml(subt_assets):
+    text = mas.generate_argos_xml(
+        REPO / "configs" / "5robot_subt_drone.yaml", world_dir=subt_assets
+    )
+    assert 'base_position="-18,0,0.15"' in text
+    medium = ElementTree.fromstring(text).find("media/mesh_medium")
+    assert medium.get("library") is None
+    assert medium.get("base_position") == "-18,0,0.15"
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3,robot_4"
+
+
+@pytest.mark.parametrize(
+    "mesh, starts",
+    [
+        ({"range_m": -1}, MESH_STARTS),
+        ({"range_m": float("nan")}, MESH_STARTS),
+        ({"cap_bandwidth": False}, MESH_STARTS),
+        ({}, {"base_station": {"x": 0.0, "y": 0.0, "z": 0.0}, **MESH_STARTS}),
+        ({"base_station": {"position": [1.0, 2.0]}}, MESH_STARTS),
+        ({"base_station": {"position": [1.0, "y", 0.0]}}, MESH_STARTS),
+    ],
+    ids=["negative", "nan", "cap_alone", "base_station_robot", "short", "text"],
+)
+def test_mesh_config_rejects_invalid_values(mesh, starts):
+    from mesh_config import mesh_config
+
+    with pytest.raises(ValueError):
+        mesh_config({"simulation": {"mesh": mesh}}, starts)
+
+
+@pytest.mark.parametrize("range_m", [0.00001, 12.345678901])
+def test_mesh_range_survives_xml_serialization(tmp_path, cfg, range_m):
+    """range_m is written exactly, not with the 4-decimal coordinate format:
+    a small accepted range must not reach the medium as 0."""
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"mesh": {"range_m": range_m}}
+    path = tmp_path / "range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert float(medium.get("range_m")) == range_m

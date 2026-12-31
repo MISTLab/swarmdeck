@@ -34,14 +34,14 @@ robot-side SLAM state.
 ## Start operator services
 
 ```bash
-make up-server       # server + UI + pose-graph SLAM back-end
-# Physical fleet (uses configs/hardware_fleet.yaml, merge_mode: graph):
-make up-deploy       # server + UI + SLAM + Zenoh router
+make up-server       # server and UI only
+# Or, for the operator deployment
+make up-deploy       # operator services and Zenoh router
 ```
 
-The pose-graph process is required for merged maps. Per-robot local maps still
-upload if it is down; they just will not merge. Confirm it with
-`curl -fsS http://localhost:8090/health`.
+For collaborative mapping, verify the peer and MOLA configuration on
+each qualified platform. Check [current stack](current-stack.md) for
+the hardware boundary and mission requirements.
 
 Open <http://localhost:5173>. `./scripts/tunnel.sh` is simulator-only unless an
 authenticating proxy protects hardware controls.
@@ -54,12 +54,31 @@ authenticating proxy protects hardware controls.
    under **Local map → Layers → Network heatmap**. Wired robots may have none.
 4. Confirm current telemetry and a live WHEP camera stream.
 5. Drive about one metre manually; verify pose, local map, and free-space rays.
-6. Confirm `curl -fsS http://localhost:8090/status` shows a growing keyframe
-   count for that robot. Redeploy the adapter if it stays at zero -- keyframe
-   production lives on the robot, not only on the server.
+6. Inspect `/api/fleet` for fresh telemetry, matching mission IDs and advancing
+   peer keyframes on mapping-capable profiles. Check the adapter and peer logs
+   if the count stalls.
 7. If navigation is advertised, issue a short clear-space goal and cancel it.
 8. Confirm stop-all halts motion, then inspect container/ROS logs for restarts or
    missing sensor data.
+9. Confirm someone can reach the physical e-stop wherever the robot will go out
+   of radio contact.
+
+## Losing the operator link
+
+A robot that loses its link to SwarmDeck stops teleop and keeps doing any
+autonomous work: exploration, a navigate goal, Return Home or exploring toward
+a goal. SwarmDeck cannot stop a robot it cannot reach. A Stop or Stop All
+already delivered before the link dropped still holds, but one sent while the
+robot is out of contact does not reach it. A Stop sent just after the link
+drops can look delivered, so the UI now warns when a robot does not confirm a
+stop within 5 s: "Stop not confirmed by <robot>: it may be out of contact and
+still moving. Use the physical e-stop." A stop to a robot that is not online
+raises the "STOP did not reach" alert instead. The physical e-stop remains the
+safety authority whenever a robot is out of contact. When the link returns the
+adapter reconnects and the operator has control again, which can take up to
+30 s after the link returns because of the adapter's reconnect backoff. Until
+then the robot carries on and a Stop cannot reach it. The details are in
+[operator link loss](../../adapters/protocol/README.md#operator-link-loss).
 
 ## Adapter running but robot offline
 
@@ -91,11 +110,32 @@ port. The long-lived Botman adapter, lidar, SLAM, and Nav2 nodes use
 `fastdds_large_data.xml` for efficient local cloud transport. MGG remains on UDP
 in its private IPC namespace.
 
+On 2026-09-09, Aslan had the same initialization hang on
+`/dev/shm/fastrtps_port19669`, but the file was **52,416 bytes with an all-zero
+initialization header**, not zero-length. Its adapter and eight Nav2 processes
+held this file open, and the adapter's native stack was sleeping under
+`SharedMemTransport::CreateInputChannelResource`. The base driver, camera
+launcher, odometry TF, and six SLAM processes also held the same file. Other
+ports started with `02 00 00 00`; this port's first 64 bytes were zero.
+Quarantining only this diagnosed port and restarting those six affected
+containers restored adapter registration and activated Nav2. SLAM's
+process-presence health check had reported healthy during the hang, so verify
+actual telemetry as well. Zero-byte `_el` lock files are normal and are not,
+by themselves, evidence of this fault. The event that left the port
+uninitialized was not captured.
+
 Do not blanket-delete `/dev/shm/fastrtps_*` while ROS is running. Diagnose the
 specific object and its users first; preserve a verified old, empty port outside
 the DDS naming scheme when recovering it. Processes already waiting on its old
 file descriptor need restarting. Changing ROS domain is a diagnostic only;
 robot services must remain on their configured domain to communicate.
+
+Aslan now has a once-per-boot cleanup guard installed for its next boot. The
+[systemd installer](../../deploy/robots/systemd/README.md#fast-dds-shared-memory-cleanup-at-boot)
+orders cleanup before Docker/containerd and skips the installation boot. It
+refuses to remove files while container runtimes or DDS users are active. This
+prevents stale files present at startup from blocking DDS; it does not clean
+files left by a crash after ROS has started.
 
 ### LiDAR return range
 
@@ -113,5 +153,4 @@ origin. Navigation can retain its shorter obstacle/raytrace horizon.
 
 Apply these startup parameters by restarting the corresponding LiDAR driver.
 On TARS, restart its coupled sensor/SLAM launch after building the backport.
-Check the published cloud's range afterward. Existing spurious
-returns already accumulated in a SLAM/server map are not removed retroactively.
+Check the published cloud's range afterward.

@@ -16,11 +16,14 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import numpy as np
 
 from adapters.network_quality import read_link_quality
+from adapters.perception.depth_projection import click_bbox
+from adapters.tilt_guard import roll_pitch_of
 
 _LOG = logging.getLogger(__name__)
 
@@ -29,22 +32,38 @@ _LOG = logging.getLogger(__name__)
 PROTOCOL_VERSION = 2
 
 # Ping 2/4 s, not the library 20/20: a dead radio would otherwise look live
-# for ~40 s while autonomy keeps running. Tighter than ~6 s flaps a lossy
-# link (Botman, 60% loss). Upload 25 s, not 5: scans queue on one server lock
-# and 5 s discarded the four-robot fleet.
+# for ~40 s before the adapter notices and reconnects. Tighter than ~6 s flaps
+# a lossy link (Botman, 60% loss). Upload 25 s, not 5: scans queue on one
+# server lock and 5 s discarded the four-robot fleet.
 TRANSPORT_DEFAULTS: dict[str, Any] = {
     "ping_interval_s": 2.0,
     "ping_timeout_s": 4.0,
     "drive_timeout_s": 0.45,
     "link_timeout_s": 1.5,
     "upload_timeout_s": 25.0,
+    # Route progress watchdog (adapters/route_progress.py): cancel a FollowPath
+    # goal as a no-progress failure when the closest route point has not
+    # advanced by route_progress_min_m within route_progress_timeout_s. Nav2's
+    # own checker measures displacement and misses a robot rocking on a step.
+    # A timeout of 0 disables it.
+    "route_progress_timeout_s": 30.0,
+    "route_progress_min_m": 0.5,
+    # Attitude guard (adapters/tilt_guard.py): fail the active controller goal
+    # when the chassis tilts past tilt_limit_deg (bounded replans), or tilt_terminal_deg (terminal),
+    # or tilts up by tilt_rise_deg within tilt_rise_window_s while moving less
+    # than tilt_rise_min_progress_m (a no-progress failure, so it replans).
+    # Per platform in the robot's config. A limit of 0 disables it.
+    "tilt_limit_deg": 25.0,
+    "tilt_terminal_deg": 30.0,
+    # Off unless a platform sets it: a Bunker's tracks pivot over a ramp's
+    # crest 14 degrees in 0.2 s, and the rule then fenced the ramp off as a
+    # tip (2026-10-21 trials). The limits still stop a robot climbing a wall.
+    "tilt_rise_deg": 0.0,
+    "tilt_rise_window_s": 3.0,
+    "tilt_rise_min_progress_m": 0.1,
     "rates": {
         "state_hz": 5.0,
-        "map_period_s": 2.0,
-        "nav_map_period_s": 2.0,
-        "cloud_period_s": 4.0,
         "camera_period_s": 0.2,
-        "keyframe_period_s": 2.0,
         "settings_period_s": 5.0,
     },
 }
@@ -172,99 +191,48 @@ class AdapterHelloMixin:
 
     def hello(self) -> dict[str, Any]:
         cfg = getattr(self, "cfg", {}) or {}
+        capabilities = list(self.capabilities())
+        if getattr(self, "_pad_exclusions_ready", False):
+            capabilities.append("pad_exclusions")
         return hello_message(
             robot_id=self.id,
             robot_type=str(cfg.get("robot_type", "unknown")),
             adapter=self.adapter_name,
             ros=str(cfg.get("ros_distro", "")),
-            capabilities=list(self.capabilities()),
+            capabilities=capabilities,
             footprint_radius=float(cfg.get("footprint_radius", 0.3)),
             footprint=cfg.get("footprint"),
             coordinate_frame=self.coordinate_frame,
         )
 
 
-def map_cloud_height_limits(band: dict[str, Any] | None) -> tuple[float, float]:
-    """Return the cloud filter limits in the registered map frame.
+@contextmanager
+def goal_lock_if_free(bridge):
+    """Hold ``bridge._goal_lock`` only if it is free now; yield whether it is held.
 
-    Older profiles expressed ``min_z``/``max_z`` directly in the map frame.
-    Hardware profiles can also provide ``floor_z``; in that form the two
-    values are physical heights above the floor, which keeps the requested
-    clearance independent of where SLAM placed the map origin.
+    For periodic ROS-thread callbacks: a blocking acquire there stalls the
+    executor that must process any reply a lock holder waits on. A caller that
+    gets False skips this tick or message and retries on the next one. A
+    bridge without the lock always proceeds.
     """
-    band = band or {}
-    min_z = float(band.get("min_z", -1e9))
-    max_z = float(band.get("max_z", 1e9))
-    if "floor_z" in band:
-        floor_z = float(band["floor_z"])
-        min_z += floor_z
-        max_z += floor_z
-    return min_z, max_z
-
-
-def project_occupied_cloud(
-    points_xy: np.ndarray,
-    *,
-    resolution: float = 0.05,
-    padding_m: float = 1.0,
-    max_cells: int = 8_000_000,
-) -> tuple[float, int, int, float, float, np.ndarray] | None:
-    """Project XY returns into an occupied-only 2D grid.
-
-    This is intentionally a projection, not a raytracer: an accumulated SLAM
-    point cloud contains surface returns but does not retain the sensor origin
-    for every point, so cells that are not hit remain UNKNOWN rather than being
-    guessed FREE. The tuple is ``(resolution, width, height, origin_x,
-    origin_y, cells)`` and ``cells`` is row-major ``int8`` occupancy data.
-    """
-    points = np.asarray(points_xy)
-    if points.ndim != 2 or points.shape[1] < 2:
-        return None
+    lock = getattr(bridge, "_goal_lock", None)
+    if lock is None:
+        yield True
+        return
+    if not lock.acquire(blocking=False):
+        yield False
+        return
     try:
-        resolution = float(resolution)
-        padding_m = max(0.0, float(padding_m))
-        max_cells = int(max_cells)
+        yield True
+    finally:
+        lock.release()
+
+
+def _roll_pitch(q) -> tuple[float, float] | None:
+    try:
+        return roll_pitch_of(q)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(resolution) or resolution <= 0.0 or max_cells <= 0:
-        return None
-
-    xy = np.asarray(points[:, :2], dtype=np.float64)
-    xy = xy[np.isfinite(xy).all(axis=1)]
-    if not len(xy):
-        return None
-
-    # GridMeta/OccupancyGrid use a lower-left origin and half-open cells. Using
-    # the integer lattice here keeps the origin stable at exact resolution
-    # boundaries, including for negative SLAM coordinates.
-    lattice = np.floor(xy / resolution).astype(np.int64)
-    min_cell_x = int(lattice[:, 0].min())
-    max_cell_x = int(lattice[:, 0].max())
-    min_cell_y = int(lattice[:, 1].min())
-    max_cell_y = int(lattice[:, 1].max())
-    padding_cells = int(math.ceil(padding_m / resolution))
-    min_cell_x -= padding_cells
-    max_cell_x += padding_cells
-    min_cell_y -= padding_cells
-    max_cell_y += padding_cells
-
-    width = max_cell_x - min_cell_x + 1
-    height = max_cell_y - min_cell_y + 1
-    if width <= 0 or height <= 0 or width * height > max_cells:
-        return None
-
-    cells = np.full((height, width), -1, dtype=np.int8)
-    gx = lattice[:, 0] - min_cell_x
-    gy = lattice[:, 1] - min_cell_y
-    cells[gy, gx] = 100
-    return (
-        resolution,
-        width,
-        height,
-        min_cell_x * resolution,
-        min_cell_y * resolution,
-        cells,
-    )
 
 
 def yaw_of(q) -> float:
@@ -289,30 +257,6 @@ def stamp_seconds(header) -> float | None:
     except (AttributeError, TypeError, ValueError):
         return None
     return value if value > 0.0 and math.isfinite(value) else None
-
-
-def unique_row_index(keys: np.ndarray) -> np.ndarray:
-    """Indices of the first occurrence of each unique row, without axis=0.
-
-    ``np.unique(..., axis=0)`` builds a structured view and lexsorts it, which
-    on a 32k-point scan costs 39 ms. Packing the integer voxel keys into one
-    linear index and running the ordinary 1-D unique is the same answer in
-    9.6 ms (measured on Botman). At the 9 Hz this runs on /registered_scan the
-    difference is roughly a third of a core.
-    """
-    keys = np.asarray(keys)
-    if keys.ndim != 2 or keys.shape[0] == 0:
-        return np.arange(keys.shape[0])
-    k = keys.astype(np.int64, copy=False)
-    k = k - k.min(axis=0)
-    span = k.max(axis=0) + 1
-    # Fall back when the packed index would overflow int64.
-    if float(np.prod(span.astype(float))) >= 9.0e18:
-        return np.unique(keys, axis=0, return_index=True)[1]
-    lin = k[:, 0]
-    for c in range(1, k.shape[1]):
-        lin = lin * span[c] + k[:, c]
-    return np.unique(lin, return_index=True)[1]
 
 
 def cloud_xyz(msg) -> np.ndarray:
@@ -393,25 +337,11 @@ class AdapterSensorMixin:
         self._odom_pose = {
             "x": p.position.x,
             "y": p.position.y,
+            "z": p.position.z,
             "yaw": yaw_of(p.orientation),
         }
-        orientation = p.orientation
-        self._odom_pose7 = np.array(
-            [
-                p.position.x,
-                p.position.y,
-                float(getattr(p.position, "z", 0.0) or 0.0),
-                orientation.x,
-                orientation.y,
-                orientation.z,
-                orientation.w,
-            ],
-            dtype=np.float64,
-        )
-
-    def _on_map(self, msg) -> None:
-        self.grid = msg
-        self._grid_dirty = True
+        # Kept beside the reported pose, for the tilt guard's ROS 1 fallback.
+        self._odom_roll_pitch = _roll_pitch(p.orientation)
 
     @staticmethod
     def _battery_fraction(value: Any, *, whole_percent: bool = False) -> float | None:
@@ -548,16 +478,65 @@ class AdapterDetectionMixin:
                 self._detector.class_floors = settings.get(
                     "detection_capture_floors"
                 ) or settings.get("detection_class_floors")
+            apply_comms = getattr(self, "apply_comms_settings", None)
+            if callable(apply_comms):
+                apply_comms(settings)
         except Exception as exc:
             self._log_warning(f"[{self.id}] settings refresh failed: {exc}")
 
 
+class AdapterPixelProjectionMixin:
+    """Answer `project_pixel`: where an operator's camera click lies on the map.
+
+    This is the detection projection read over a small window around the
+    click, so the bridge's `_depth_hit` applies its own depth range, freshness
+    and TF refusals. A click has no colour frame of its own, so freshness is
+    judged against the bridge clock now (`_clock_header`). The answer is the
+    point in the navigation frame, as (x, y) plus the hit's `height` above
+    the robot's floor when known, and no reason; or no point and the reason:
+    `no_depth`, `stale_depth`, `no_tf` or `depth_starting` (see
+    adapters/protocol/README.md).
+    """
+
+    def _clock_header(self):
+        """A header stamped with the bridge's ROS clock now."""
+        from types import SimpleNamespace
+
+        return SimpleNamespace(stamp=self.node.get_clock().now().to_msg())
+
+    def _pixel_goals_in_planning_frame(self) -> bool:
+        """Whether a navigation-frame click point is a goal the planner reads.
+
+        A raw `navigate` goal is read in the objective planner's frame
+        (SWARMDECK_PLANNING_FRAME_TEMPLATE, else `navigation_frame`); a camera
+        point is in `navigation_frame`. No deployment sets them apart, so
+        rather than convert, camera goals are not offered when they differ.
+        """
+        planner = getattr(self, "objective_planner", None)
+        frame = getattr(planner, "frame", None)
+        return frame is None or frame == str(self.navigation_frame).lstrip("/")
+
+    def project_pixel(
+        self, u: float, v: float
+    ) -> tuple[dict[str, float] | None, str | None]:
+        bbox = click_bbox(u, v)
+        if bbox is None:
+            return None, "no_depth"
+        return self._depth_hit(bbox, self._clock_header(), with_height=True)
+
+
 class AdapterLinkMixin:
-    """Deadman and websocket freshness policy shared by hardware bridges."""
+    """Shared sim/hardware velocity gating, deadman and link watchdog policy.
+
+    Losing the operator link stops teleop only. Autonomous work (exploration,
+    navigate goals, Return Home, exploring toward a goal) carries on out of
+    contact: robots in a cave are out of radio range for long periods and must
+    keep doing their part. A Stop delivered before the link went still holds.
+    """
 
     def _on_nav_cmd_vel(self, msg) -> None:
         if self.nav_status == "active" and self.pub_cmd is not None:
-            if self.link_ok():
+            if not getattr(self, "_nav_route_blocked", False):
                 self.pub_cmd.publish(msg)
 
     def note_drive_command(self, linear: float, angular: float) -> None:
@@ -565,21 +544,66 @@ class AdapterLinkMixin:
         self._last_link_at = time.monotonic()
 
     def apply_pending_drive(self) -> None:
-        pending = self._pending_drive
-        if pending is None:
+        if self._pending_drive is None:
             return
-        self._pending_drive = None
-        self.drive(*pending)
+        with goal_lock_if_free(self) as held:
+            pending = self._pending_drive
+            if not held or pending is None:
+                return
+            self._pending_drive = None
+            self.drive(*pending)
 
     def _watchdogs(self) -> None:
+        # The link first: a drive latched before the link went stale is
+        # dropped, never published and then zeroed in the same tick.
+        self.link_watchdog()
         self.apply_pending_drive()
         self.drive_watchdog()
-        self.link_watchdog()
+        self.tilt_guard_watchdog()
+        self.route_progress_watchdog()
+
+    def tilt_guard_watchdog(self) -> None:
+        """Fail the active controller goal when the chassis tips."""
+        if not callable(getattr(self, "_fail_route_progress", None)):
+            return  # This bridge has no controller goal to fail.
+        if not callable(getattr(self, "_attitude_sample", None)):
+            return
+        from adapters.tilt_guard import tilt_guard_tick
+
+        try:
+            # Never wait for the lock here: this is the ROS thread.
+            with goal_lock_if_free(self) as held:
+                if held:
+                    tilt_guard_tick(self)
+        except Exception as exc:
+            # Like the route watchdog, never take the deadman timer down.
+            self._log_warning(f"[{self.id}] tilt guard failed: {exc}")
+
+    def route_progress_watchdog(self) -> None:
+        """Cancel a FollowPath goal whose progress along the route stalled."""
+        if not callable(getattr(self, "_fail_route_progress", None)):
+            return  # This bridge has no full-path controller to supervise.
+        from adapters.route_progress import route_progress_tick
+
+        try:
+            with goal_lock_if_free(self) as held:
+                if held:
+                    route_progress_tick(self)
+        except Exception as exc:
+            # A supervisor must never take the ROS timer, and with it the
+            # deadman watchdogs, down with it.
+            self._log_warning(f"[{self.id}] route progress watchdog failed: {exc}")
 
     def drive_watchdog(self) -> None:
         if self.mode != "teleop" or self._last_drive_at == 0.0:
             return
-        if time.monotonic() - self._last_drive_at > self.cfg["drive_timeout_s"]:
+        if time.monotonic() - self._last_drive_at <= self.cfg["drive_timeout_s"]:
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or self.mode != "teleop" or self._last_drive_at == 0.0:
+                return
+            if time.monotonic() - self._last_drive_at <= self.cfg["drive_timeout_s"]:
+                return
             self.drive(0.0, 0.0)
             self.mode = "idle"
             self._last_drive_at = 0.0
@@ -592,20 +616,48 @@ class AdapterLinkMixin:
     def note_link_activity(self) -> None:
         self._last_link_at = time.monotonic()
 
-    def link_watchdog(self) -> None:
-        if self.nav_status != "active" or self.link_ok():
-            return
-        self._log_warning(
-            f"[{self.id}] operator link stale > {self.cfg['link_timeout_s']}s "
-            "with a goal active; cancelling and stopping"
+    def _teleop_in_progress(self) -> bool:
+        return (
+            self.mode == "teleop" or getattr(self, "_pending_drive", None) is not None
         )
-        self.cancel_goal()
+
+    def _stop_teleop(self) -> None:
+        """Zero operator drive and drop a latched one; leave autonomy running."""
+        self._pending_drive = None
+        if self.mode != "teleop":
+            return
         self.drive(0.0, 0.0)
+        self.mode = "idle"
+        self._last_drive_at = 0.0
+
+    def stop_teleop(self) -> None:
+        """Stop teleop because the server connection dropped."""
+        with getattr(self, "_goal_lock", nullcontext()):
+            self._stop_teleop()
+
+    def link_watchdog(self) -> None:
+        """Stop teleop when the operator link goes stale.
+
+        Only teleop: an active goal or exploration carries on without the link.
+        """
+        if self.link_ok() or not self._teleop_in_progress():
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or self.link_ok() or not self._teleop_in_progress():
+                return
+            self._log_warning(
+                f"[{self.id}] operator link stale > {self.cfg['link_timeout_s']}s "
+                "during teleop; stopping"
+            )
+            self._stop_teleop()
 
     def stop(self) -> None:
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.stop()
+        with getattr(self, "_goal_lock", nullcontext()):
+            # A latched drive must not re-apply after this stop.
+            self._pending_drive = None
         self.drive(0.0, 0.0)
         self.cancel_goal()
         self.mode = "estop"
@@ -621,6 +673,75 @@ class AdapterLinkMixin:
             except Exception:
                 pass
             time.sleep(0.05)
+
+
+class AdapterGoalOwnershipMixin:
+    """Generation-guarded goal commands used by exploration and objective planning.
+
+    Each call acts only while ``expected_generation`` still owns the bridge's
+    goal, so a planner can never cancel or relabel a newer operator command.
+    The bridge provides ``_goal_lock``, ``_goal_generation``, ``nav_status``,
+    ``_nav_execution_enabled``, ``pub_cmd`` and ``cancel_goal()``. Place this
+    mixin before ``AdapterLinkMixin`` to gate its velocity relay on accepted
+    execution as well as the route hold.
+    """
+
+    def _on_nav_cmd_vel(self, msg) -> None:
+        if not self._nav_execution_enabled:
+            return
+        # A busy lock drops this sample; the controller sends the next one.
+        with goal_lock_if_free(self) as held:
+            if not held or not self._nav_execution_enabled:
+                return
+            super()._on_nav_cmd_vel(msg)
+
+    def _hold_goal_motion(self) -> None:
+        """Close the velocity relay before ownership returns to a planner."""
+        self._nav_execution_enabled = False
+
+    def _finish_goal_motion(self) -> None:
+        """Replace the last relayed velocity when a terminal result closes the gate.
+
+        The smoother's stop may arrive after the action result and be dropped
+        by the closed gate. Do not leave the driver holding its last velocity.
+        """
+        with self._goal_lock:
+            was_executing = self._nav_execution_enabled
+            self._hold_goal_motion()
+            if was_executing and self.pub_cmd is not None:
+                from geometry_msgs.msg import Twist
+
+                zero = Twist()
+                zero.linear.x = zero.linear.y = zero.linear.z = 0.0
+                zero.angular.x = zero.angular.y = zero.angular.z = 0.0
+                self.pub_cmd.publish(zero)
+
+    def cancel_goal_if_current(self, expected_generation: int, *, pending=False):
+        """Cancel only the command owning ``expected_generation``."""
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+            self.cancel_goal()
+            if pending:
+                self.nav_status = "active"
+            return self._goal_generation
+
+    def set_nav_status_if_current(self, expected_generation: int, status: str) -> bool:
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return False
+            if status != "active":
+                self._hold_goal_motion()
+            self.nav_status = status
+            return True
+
+    def set_goal_pending_if_current(self, expected_generation: int) -> bool:
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return False
+            self._hold_goal_motion()
+            self.nav_status = "active"
+            return True
 
 
 class AdapterTelemetryMixin:
@@ -640,6 +761,39 @@ class AdapterTelemetryMixin:
             return read_link_quality(iface, host=host, port=port)
         except TypeError:
             return read_link_quality(iface)
+
+    def navigation_route_target(self, path, pose):
+        """Shared opt-in tracker for adapters following supplied route points.
+
+        ROS 1/ROS 2/simulation inherit this API. Native Nav2 controllers retain
+        their own path tracking; callers must hold motion when this returns None.
+        """
+        from adapters.route_tracking import GridCollisionChecker, RouteTracker
+
+        key = tuple((float(p["x"]), float(p["y"])) for p in path)
+        if key != getattr(self, "_nav_route_key", None):
+            self._nav_route_key = key
+            self._nav_route_tracker = RouteTracker(
+                path, float(self.cfg.get("nav_route_lookahead_m", 0.8))
+            )
+        client = getattr(self, "_nav_map", None)
+        snapshot = getattr(client, "cached", None)
+        checker = None
+        if (
+            snapshot is not None
+            and time.monotonic() - getattr(client, "last_success_at", 0.0) <= 10.0
+        ):
+            checker = GridCollisionChecker(
+                snapshot,
+                float(
+                    self.cfg.get(
+                        "nav_route_clearance_m", self.cfg.get("footprint_radius", 0.35)
+                    )
+                ),
+            )
+        result = self._nav_route_tracker.target(pose, checker)
+        self._nav_route_blocked = result is None
+        return result
 
     def state(self) -> dict[str, Any]:
         planned_path = list(getattr(self, "planned_path", []) or [])
@@ -661,6 +815,20 @@ class AdapterTelemetryMixin:
             "t_mono": round(time.monotonic() - self.t0, 4),
             "pose": self.map_pose(),
             "home_pose": getattr(self, "_home_pose", None),
+            "home_connectivity": (
+                self._mapping_authority.home_connectivity.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "home_connectivity", None
+                )
+                else None
+            ),
+            "coverage_attempts": (
+                self._mapping_authority.coverage_exchange.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "coverage_exchange", None
+                )
+                else None
+            ),
             "battery": self.battery,
             "mode": (
                 "explore"
@@ -670,7 +838,35 @@ class AdapterTelemetryMixin:
             "exploration_status": getattr(
                 getattr(self, "exploration", None), "status", "idle"
             ),
+            "exploration_reason": getattr(
+                getattr(self, "exploration", None), "reason", None
+            ),
+            "pad_retrying": getattr(
+                getattr(self, "exploration", None), "pad_retrying", False
+            )
+            is True,
+            # The waypoint being explored toward, while the planner cannot route to it.
+            "exploration_goal": getattr(
+                getattr(self, "goal_exploration", None), "display_goal", None
+            ),
+            "fleet_exploration_status": getattr(
+                getattr(getattr(self, "exploration", None), "coordinator", None),
+                "completion_state",
+                "unknown",
+            ),
+            "exploration_coordination": (
+                coordinator.summary()
+                if (
+                    coordinator := getattr(
+                        getattr(self, "exploration", None), "coordinator", None
+                    )
+                )
+                is not None
+                and callable(getattr(coordinator, "summary", None))
+                else None
+            ),
             "nav_status": self.nav_status,
+            "nav_failure_reason": getattr(self, "_nav_failure_reason", None),
             "goal": self.goal,
             # Backward-compatible effective route: local when available,
             # otherwise global. The two explicit fields below let the UI show
@@ -679,9 +875,24 @@ class AdapterTelemetryMixin:
             "global_planned_path": list(global_planned_path or []),
             "local_planned_path": list(local_planned_path or []),
         }
+        try:
+            # The node clock (simulation time under use_sim_time), the clock
+            # keyframes are stamped in: the server times its raster lag by it.
+            state["clock_ns"] = int(self.node.get_clock().now().nanoseconds)
+        except Exception:
+            pass
+        readiness = getattr(self, "navigation_ready", None)
+        if callable(readiness):
+            # A connected adapter can precede Nav2 activation. Publish the
+            # action-server fact so lifecycle consumers do not confuse an open
+            # fleet websocket with a robot that can accept a route.
+            state["navigation_ready"] = bool(readiness())
         network_iface = str(self.cfg.get("network_iface", ""))
         if network_iface:
             state["network"] = self._network_quality(network_iface)
+        comms_status = getattr(self, "comms_recovery_status", None)
+        if callable(comms_status):
+            state["comms_recovery"] = comms_status()
         return state
 
 

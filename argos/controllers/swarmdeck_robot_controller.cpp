@@ -3,8 +3,12 @@
  */
 
 #include "swarmdeck_robot_controller.h"
+#include "flight_trace.h"
+#include <argos3/core/simulator/simulator.h>
+#include <argos3/core/simulator/space/space.h>
 
 #include <argos3/core/utility/logging/argos_log.h>
+#include <argos3/plugins/robots/drone/control_interface/ci_drone_flight_system_actuator.h>
 #include <argos3/plugins/robots/generic/control_interface/ci_differential_steering_actuator.h>
 #include <argos3/plugins/robots/generic/control_interface/ci_differential_steering_sensor.h>
 #include <argos3/plugins/robots/generic/control_interface/ci_imu_sensor.h>
@@ -33,6 +37,14 @@ void CSwarmdeckRobotController::Init(TConfigurationNode& t_tree) {
       LOGERR << "[CSwarmdeckRobotController] Warning: No differential_steering actuator: "
              << ex.what() << std::endl;
       m_pcWheels = nullptr;
+   }
+
+   try {
+      m_pcFlight = GetActuator<CCI_DroneFlightSystemActuator>("drone_flight_system");
+      m_pcFlight->SetOffboardMode(true);
+   }
+   catch(CARGoSException&) {
+      m_pcFlight = nullptr;
    }
 
    /* Sensors (optional / resilient lookups) */
@@ -88,6 +100,17 @@ void CSwarmdeckRobotController::Init(TConfigurationNode& t_tree) {
 /****************************************/
 
 void CSwarmdeckRobotController::ControlStep() {
+   if(m_pcFlight != nullptr) {
+      if(m_bHaveFlightCommand) {
+         FlightTrace("controller", m_strRobotId,
+                     CSimulator::GetInstance().GetSpace().GetSimulationClock(),
+                     m_cFlightTarget.GetX());
+         m_pcFlight->SetTargetPosition(m_cFlightTarget);
+         m_pcFlight->SetTargetYawAngle(m_fFlightYaw);
+      }
+      m_pcFlight->Arm(m_bArmed, false);
+      return;
+   }
    if(m_pcWheels == nullptr) return;
 
    /* Convert linear (m/s) & angular (rad/s) velocity to left & right wheel speeds (cm/s) */
@@ -97,9 +120,13 @@ void CSwarmdeckRobotController::ControlStep() {
    Real fLeft_cm_s = fLeft_m_s * 100.0;
    Real fRight_cm_s = fRight_m_s * 100.0;
 
-   /* Clamp to max speed */
-   fLeft_cm_s = std::max(-m_fMaxSpeed, std::min(m_fMaxSpeed, fLeft_cm_s));
-   fRight_cm_s = std::max(-m_fMaxSpeed, std::min(m_fMaxSpeed, fRight_cm_s));
+   /* Proportionally desaturate so turning curvature is preserved at max speed */
+   const Real fPeak_cm_s = std::max(std::abs(fLeft_cm_s), std::abs(fRight_cm_s));
+   if(fPeak_cm_s > m_fMaxSpeed && fPeak_cm_s > 1e-6) {
+      const Real fScale = m_fMaxSpeed / fPeak_cm_s;
+      fLeft_cm_s *= fScale;
+      fRight_cm_s *= fScale;
+   }
 
    m_fLastLeftSpeed = fLeft_cm_s;
    m_fLastRightSpeed = fRight_cm_s;
@@ -118,11 +145,25 @@ void CSwarmdeckRobotController::SetVelocity(Real f_linear_m_s, Real f_angular_ra
 /****************************************/
 /****************************************/
 
+void CSwarmdeckRobotController::SetFlightCommand(const CVector3& c_home_target,
+                                                 Real f_home_yaw,
+                                                 bool b_armed) {
+   m_cFlightTarget = c_home_target;
+   m_fFlightYaw = f_home_yaw;
+   m_bArmed = b_armed;
+   m_bHaveFlightCommand = true;
+}
+
+/****************************************/
+/****************************************/
+
 void CSwarmdeckRobotController::Reset() {
    m_fTargetLinearVel = 0.0;
    m_fTargetAngularVel = 0.0;
    m_fLastLeftSpeed = 0.0;
    m_fLastRightSpeed = 0.0;
+   m_bHaveFlightCommand = false;
+   m_bArmed = false;
    if(m_pcWheels != nullptr) {
       m_pcWheels->SetLinearVelocity(0.0, 0.0);
    }

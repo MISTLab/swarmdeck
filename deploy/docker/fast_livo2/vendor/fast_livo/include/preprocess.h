@@ -175,6 +175,8 @@ public:
   int lidar_type, point_filter_num, N_SCANS;
   
   double blind, blind_sqr;
+  // Zero preserves upstream timing acceptance; configure from the sensor scan rate.
+  double max_ouster_point_time_s = 0.0;
   bool feature_enabled, given_offset_time;
   ros::Publisher pub_full, pub_surf, pub_corn;
 

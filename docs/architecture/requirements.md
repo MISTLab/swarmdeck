@@ -4,20 +4,20 @@
 
 SwarmDeck is a **multi-robot supervision stack**: lidar-equipped robots, merged
 maps, and a browser GUI for one operator. This document is the target product
-contract, not an implementation-status report; see the root README and roadmap.
+contract. See the [plan](../plan.md) for implementation status.
 
 ARGoS is the default simulation environment. Robots connect through a versioned
 adapter contract, so ROS 2, ROS 1, simulated, and custom robots can coexist.
 Requirements below are acceptance targets: recording/replay, measured performance,
 and access controls are not all implemented or validated. See the
-[development objectives](roadmap.md) for the current gaps and priorities.
+[development objectives](../plan.md) for the current gaps and priorities.
 
 ## 2. Scope
 
 **In scope**
 
 - ARGoS simulation: seeded indoor/Bistro scenarios, configurable fleet profiles,
-  LiDAR, IMU, wheel data, and RGB-D cameras. Gazebo is a legacy comparison path.
+  LiDAR, IMU, wheel data, and RGB-D cameras.
 - Per-robot 2D SLAM producing an occupancy grid.
 - Collaborative pose-graph alignment and shared 2D/3D maps, supporting initially
   unaligned robots when sufficient overlapping observations exist.
@@ -87,10 +87,9 @@ and access controls are not all implemented or validated. See the
 - **FR-M2** Reduce 3D lidar to a 2D scan by configurable height band.
 - **FR-M3** Render shared occupancy and clouds from aligned robot trajectories;
   represent unmerged components explicitly.
-- **FR-M4** Mapping mode is selected by configuration:
-  - `graph` — collaborative pose-graph alignment, the main fleet default.
-  - `static` — configured transforms for surveyed starts or diagnostic fallback.
-  - `auto` / `cslam` — legacy comparison modes, not the development default.
+- **FR-M4** Peer Swarm-SLAM supplies frame corrections. MOLA builds occupancy
+  products from compatible snapshots. A shared mission ID alone cannot
+  establish geometric alignment. Keep independent components separate.
 - **FR-M5** Serve the merged map to the GUI as a full grid on connect and incremental
   patches thereafter.
 - **FR-M6** Report trajectory and map error against simulation or surveyed hardware
@@ -196,8 +195,7 @@ configuration; unit tests and historical benchmarks do not establish compliance.
 
 Docker Compose with ARGoS is the supported simulation setup. Host development
 requires the pinned ARGoS fork, rendering SDK/plugins, ROS 2 Jazzy, Nav2, and
-onboard SLAM; external odometry runs in its separate environment. Gazebo Harmonic,
-wheel/IMU EKF, and RTAB-Map apply to legacy comparisons. See
+onboard SLAM. External odometry runs in its separate environment. See
 [simulation setup](simulation.md) for prerequisites and current commands.
 
 ROS 1 Noetic is EOL and must run in the robot's own environment or container;

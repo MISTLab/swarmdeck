@@ -1,0 +1,24 @@
+{
+ "note": "Nothing changed since E1.2.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.2\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.2",
+   "max_records": 8
+  }
+ },
+ "response": {
+  "body": null,
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.2\""
+  },
+  "status": 304
+ },
+ "step": "04-idle-304"
+}

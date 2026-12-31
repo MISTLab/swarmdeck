@@ -1,6 +1,22 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { rebaseViewport } from './mapViewport';
+  import { onMount, untrack } from 'svelte';
+  import { CanvasViewport, type CanvasView } from './canvasViewport';
+  import { goalPolicy, participantMode, trialPerimeter } from '$lib/stores/station';
+  import { record } from '$lib/stores/ideas';
+  import {
+    loadNorthRotation,
+    rotation2DFromYaw3D,
+    saveNorthRotation,
+    wrapAngle,
+    yaw3DFromRotation2D
+  } from '../map/viewOrientation';
+  import { CanvasInteraction, qualifiedNavigateTargets } from './canvasInteraction';
+  import { MAP_POLL_TICK_MS, MapPollScheduler } from './mapPollScheduler';
+  import {
+    membersRasterCannotPlace,
+    RasterRobotProjectionCache,
+    RasterTrailProjectionCache
+  } from './mapFrames';
   import {
     Box,
     Compass,
@@ -27,25 +43,32 @@
   });
   import { fleet } from '$lib/stores/fleet.svelte';
   import { mapStore } from '$lib/stores/mapstore.svelte';
+  import { mapRobots } from '$lib/stores/mapRobots.svelte';
+  import { replicaTactical } from '$lib/stores/replicaTactical.svelte';
   import { session } from '$lib/stores/session.svelte';
+  import { trails } from '$lib/stores/trails.svelte';
   import { navigation } from '$lib/stores/navigation.svelte';
   import { settings } from '$lib/stores/settings.svelte';
   import { review } from '$lib/stores/review.svelte';
   import { detectionCatalog } from '$lib/stores/detection.svelte';
   import { actions } from '$lib/api/connection';
+  import { postGlobalRasterGoal } from './globalGoal';
+  import { robotOptimizedScope } from '$lib/stores/optimizedScopes';
+  import { droneGoalRefusal } from '../fleet/flightStatus';
   import { robotDisplayName } from '$lib/robotDisplayName';
+  import ReplicaCatalogueSelector from '$lib/components/replicas/ReplicaCatalogueSelector.svelte';
+  import ReplicaCatalogueAuto from '$lib/components/replicas/ReplicaCatalogueAuto.svelte';
   import type { MapRegistration } from '$lib/types/protocol';
   import {
     drawLoopClosures,
     drawMetricGrid,
-    drawCostmap,
     drawNetworkHeatmap,
     metricGridSpacing,
     drawReviewedObjects,
     drawRobots,
     drawScaleBar,
     hitTestReviewedObject,
-    type MapInfo
+    reviewedObjectPosition
   } from './mapLayers';
 
   let host = $state<HTMLDivElement | null>(null);
@@ -57,71 +80,110 @@
     fitCloud: () => void;
     rotateBy?: (angle: number) => void;
     resetRotation?: () => void;
+    getYaw?: () => number | null;
+    setYaw?: (yaw: number) => void;
   } | null>(null);
-  let view = $state({ scale: 0.55, tx: 0, ty: 0, rotation: 0, initialised: false });
+  const initialNorthRotation = loadNorthRotation(
+    typeof localStorage !== 'undefined' ? localStorage : null
+  );
+  const initialYaw3D =
+    Math.abs(initialNorthRotation) > 0.01
+      ? yaw3DFromRotation2D(initialNorthRotation)
+      : undefined;
+  let northRotation = $state(initialNorthRotation);
+  let pendingYaw3D = $state<number | undefined>(
+    initialYaw3D
+  );
+  let yaw3D = $state<number>(initialYaw3D ?? -0.75);
+  const view = $state<CanvasView>({
+    scale: 0.55,
+    tx: 0,
+    ty: 0,
+    rotation: initialNorthRotation,
+    initialised: false
+  });
   let follow = $state(true);
   let cursorWorld = $state<{ x: number; y: number } | null>(null);
   let layersOpen = $state(false);
-  // Open the tactical map directly; Layers > 3D cloud switches back to 2D.
-  // Preserve the explicit 2D URL override for lightweight saved views.
-  let show3D = $state(
-    typeof location === 'undefined' || new URLSearchParams(location.search).get('view') !== '2d'
-  );
+  // Begin participant trials with the lightweight lidar raster so the initial
+  // reconstruction download does not compete with the selected camera.
+  const initialView = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('view');
+  let show3D = $state(participantMode ? initialView === '3d' : initialView !== '2d');
+  function setShow3D(next: boolean) {
+    if (next === show3D) return;
+    if (!next) {
+      const yaw3D = map3D?.getYaw?.();
+      if (typeof yaw3D === 'number' && Number.isFinite(yaw3D)) {
+        const targetRotation = rotation2DFromYaw3D(yaw3D);
+        if (view.initialised && canvas) {
+          const rect = canvas.getBoundingClientRect();
+          viewport.rotateAt(wrapAngle(targetRotation - view.rotation), rect.width / 2, rect.height / 2);
+        } else {
+          view.rotation = targetRotation;
+        }
+      }
+    } else {
+      const targetYaw = yaw3DFromRotation2D(view.rotation);
+      pendingYaw3D = targetYaw;
+      map3D?.setYaw?.(targetYaw);
+    }
+    show3D = next;
+  }
+
+  let observedExplicitShowRevision = replicaTactical.explicitShowRevision;
+  $effect(() => {
+    const revision = replicaTactical.explicitShowRevision;
+    if (revision !== observedExplicitShowRevision) {
+      observedExplicitShowRevision = revision;
+      setShow3D(true);
+    }
+  });
   let showGrid = $state(true);
   let showTrails = $state(true);
   let showLabels = $state(true);
   let showSensors = $state(false);
   let showPlans = $state(true);
   let showNetwork = $state(false);
-  let showCostmap = $state(false);
-  let costmapKind = $state<'global' | 'local'>('global');
   let resetPending = $state(false);
   let resetError = $state<string | null>(null);
 
-  const trails = new Map<string, { x: number; y: number }[]>();
-  const pointers = new Map<number, { x: number; y: number }>();
-  let dragged = false;
-  let lastRenderedInfo: MapInfo | null = null;
-
-  /** Screen px per grid cell, then per metre. */
-  function screenOf(gx: number, gy: number) {
-    const sx_unrot = gx * view.scale;
-    const sy_unrot = gy * view.scale;
-    if (!view.rotation) {
-      return { sx: sx_unrot + view.tx, sy: sy_unrot + view.ty };
+  const overlayCache = new RasterRobotProjectionCache();
+  const trailCache = new RasterTrailProjectionCache();
+  const seenMapEpochs = new Map<string, string>();
+  $effect(() => {
+    for (const [robotId, epoch] of Object.entries(mapStore.robotMapEpochs)) {
+      if (seenMapEpochs.get(robotId) === epoch) continue;
+      seenMapEpochs.set(robotId, epoch);
+      trails.clear(robotId);
+      mapRobots.clear();
     }
-    const c = Math.cos(view.rotation);
-    const s = Math.sin(view.rotation);
-    return {
-      sx: sx_unrot * c - sy_unrot * s + view.tx,
-      sy: sx_unrot * s + sy_unrot * c + view.ty
-    };
+  });
+
+  /** A robot's recorded history, placed on the raster this canvas is showing. */
+  function trailOnRaster(robotId: string): readonly { x: number; y: number }[] {
+    const robot = fleet.get(robotId);
+    if (!robot) return [];
+    return trailCache.project(robot, trails.points(robotId), mapStore.info?.transforms);
   }
 
-  function gridOf(sx: number, sy: number) {
-    const dx = sx - view.tx;
-    const dy = sy - view.ty;
-    if (!view.rotation) {
-      return { gx: dx / view.scale, gy: dy / view.scale };
-    }
-    const c = Math.cos(-view.rotation);
-    const s = Math.sin(-view.rotation);
-    const unrot_x = dx * c - dy * s;
-    const unrot_y = dx * s + dy * c;
-    return { gx: unrot_x / view.scale, gy: unrot_y / view.scale };
+  /** Members the 3D scene draws but this raster cannot place, named for the operator. */
+  const notOnRaster = $derived(
+    mapStore.info ? membersRasterCannotPlace(membersOfMap(), mapStore.info.transforms).map(robotDisplayName) : []
+  );
+
+  const viewport = new CanvasViewport(view);
+  const { screenOf } = viewport;
+
+  /** The robots this map has, shared with the 3D scene, before the raster places them. */
+  function membersOfMap() {
+    const ids = mapRobots.ids;
+    return fleet.robots.filter((robot) => ids.includes(robot.robot_id));
   }
 
   function robotsOnMap() {
-    if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
-      if (!fleet.isEnabled(mapStore.viewRobot)) return [];
-      const robot = fleet.get(mapStore.viewRobot);
-      return robot ? [robot] : [];
-    }
-    const members = mapStore.status?.global_members;
-    if (members && members.length > 0) {
-      return fleet.robots.filter((robot) => members.includes(robot.robot_id) && fleet.isEnabled(robot.robot_id));
-    }
-    return [];
+    return membersOfMap()
+      .map((robot) => overlayCache.project(robot, mapStore.info?.transforms))
+      .filter((robot): robot is (typeof fleet.robots)[number] => robot !== null);
   }
 
   function centreOnFleet() {
@@ -138,16 +200,13 @@
       n++;
     }
     if (!n) return;
-    const cx = sx / n;
-    const cy = sy / n;
-    view.tx = canvas.width / (2 * devicePixelRatio) - cx * view.scale;
-    view.ty = canvas.height / (2 * devicePixelRatio) - cy * view.scale;
+    viewport.centreAt(sx / n, sy / n, canvas.width / devicePixelRatio, canvas.height / devicePixelRatio);
   }
 
   function centreOnSelected() {
     const info = mapStore.info;
     if (!info || !canvas) return;
-    const selected = fleet.selected.map((id) => fleet.get(id)).filter((r) => r !== undefined);
+    const selected = robotsOnMap().filter((robot) => fleet.selected.includes(robot.robot_id));
     if (!selected.length) return;
     let gx = 0;
     let gy = 0;
@@ -157,15 +216,18 @@
       gx += p.gx;
       gy += p.gy;
     }
-    gx /= selected.length;
-    gy /= selected.length;
-    view.tx = canvas.width / (2 * devicePixelRatio) - gx * view.scale;
-    view.ty = canvas.height / (2 * devicePixelRatio) - gy * view.scale;
+    viewport.centreAt(
+      gx / selected.length,
+      gy / selected.length,
+      canvas.width / devicePixelRatio,
+      canvas.height / devicePixelRatio
+    );
     follow = false;
   }
 
   function clearTrails() {
     trails.clear();
+    trailCache.clear();
   }
 
   async function resetMaps(robotId?: string) {
@@ -173,8 +235,8 @@
     const confirmed = window.confirm(
       `Reset the accumulated map for ${label}?\n\n` +
         (robotId
-          ? "This deletes that robot's live and saved optimisation keyframes. Robot-side SLAM keeps running and can build a new map."
-          : 'This deletes every live and saved optimisation keyframe. Robot-side SLAM keeps running and can build new maps.')
+          ? "This stops this robot and restarts its mapping and planner from where it stands. Its old map and closures are retired; other robots keep their maps and missions. Return Home uses the new start unless a surveyed start is configured."
+          : 'This requests a fleet map reset. Peer mapping requires the full mission reset instead.')
     );
     if (!confirmed) return;
 
@@ -182,8 +244,11 @@
     resetError = null;
     try {
       await actions.resetMap(robotId);
-      clearTrails();
-      await mapStore.reloadCurrentView();
+      if (robotId) trails.clear(robotId);
+      else clearTrails();
+      if (!robotId || mapStore.viewMode === 'global' || mapStore.viewRobot === robotId) {
+        await mapStore.reloadCurrentView();
+      }
       await mapStore.refreshStatus();
     } catch (error) {
       resetError = error instanceof Error ? error.message : 'Map reset failed';
@@ -195,25 +260,28 @@
   function fitMap() {
     const info = mapStore.info;
     if (!info || !host) return;
-    const padding = 32;
-    const width = Math.max(1, host.clientWidth - padding * 2);
-    const height = Math.max(1, host.clientHeight - padding * 2);
-    view.scale = Math.max(0.12, Math.min(6, Math.min(width / info.width, height / info.height)));
-    view.tx = (host.clientWidth - info.width * view.scale) / 2;
-    view.ty = (host.clientHeight - info.height * view.scale) / 2;
+    const bounds = perimeter();
+    if (bounds) {
+      const a = bounds[0], b = bounds[2];
+      const diagonal = Math.hypot(a.gx - b.gx, a.gy - b.gy);
+      if (diagonal > 0) {
+        view.scale = Math.max(0.12, Math.min(6, (Math.min(host.clientWidth, host.clientHeight) - 48) / diagonal));
+        viewport.centreAt((a.gx+b.gx)/2, (a.gy+b.gy)/2, host.clientWidth, host.clientHeight);
+        follow = false;
+        return;
+      }
+    }
+    viewport.fit(host.clientWidth, host.clientHeight, info);
+    if (view.rotation) {
+      viewport.centreAt(info.width / 2, info.height / 2, host.clientWidth, host.clientHeight);
+    }
     follow = false;
   }
 
   function zoomBy(factor: number, ax?: number, ay?: number) {
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const px = ax ?? rect.width / 2;
-    const py = ay ?? rect.height / 2;
-    const before = gridOf(px, py);
-    view.scale = Math.max(0.12, Math.min(6, view.scale * factor));
-    const after = screenOf(before.gx, before.gy);
-    view.tx += px - after.sx;
-    view.ty += py - after.sy;
+    viewport.zoomAt(factor, ax ?? rect.width / 2, ay ?? rect.height / 2);
     follow = false;
   }
 
@@ -225,26 +293,50 @@
     }
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const px = ax ?? rect.width / 2;
-    const py = ay ?? rect.height / 2;
-    const before = gridOf(px, py);
-    view.rotation += angleDelta;
-    while (view.rotation > Math.PI) view.rotation -= Math.PI * 2;
-    while (view.rotation < -Math.PI) view.rotation += Math.PI * 2;
-    const after = screenOf(before.gx, before.gy);
-    view.tx += px - after.sx;
-    view.ty += py - after.sy;
+    viewport.rotateAt(angleDelta, ax ?? rect.width / 2, ay ?? rect.height / 2);
     follow = false;
   }
 
+  const currentRotation = $derived(show3D ? rotation2DFromYaw3D(yaw3D) : view.rotation);
+  const offsetFromNorth = $derived(wrapAngle(currentRotation - northRotation));
+  const rotatedFromNorth = $derived(Math.abs(offsetFromNorth) > 0.01);
+  const hasCustomNorth = $derived(Math.abs(northRotation) > 0.01);
+
+  function setCurrentAsNorth() {
+    northRotation = saveNorthRotation(
+      currentRotation,
+      typeof localStorage !== 'undefined' ? localStorage : null
+    );
+  }
+
   function resetRotation() {
-    if (show3D) {
-      map3D?.resetRotation?.();
+    if (rotatedFromNorth) {
+      if (show3D) {
+        const targetYaw = yaw3DFromRotation2D(northRotation);
+        pendingYaw3D = targetYaw;
+        map3D?.setYaw?.(targetYaw);
+        return;
+      }
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      rotateBy(wrapAngle(northRotation - view.rotation), rect.width / 2, rect.height / 2);
       return;
     }
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    rotateBy(-view.rotation, rect.width / 2, rect.height / 2);
+    if (hasCustomNorth) {
+      northRotation = saveNorthRotation(
+        0,
+        typeof localStorage !== 'undefined' ? localStorage : null
+      );
+      if (show3D) {
+        const targetYaw = yaw3DFromRotation2D(0);
+        pendingYaw3D = targetYaw;
+        map3D?.setYaw?.(targetYaw);
+        return;
+      }
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      rotateBy(wrapAngle(-view.rotation), rect.width / 2, rect.height / 2);
+    }
   }
 
   function toggleFollow() {
@@ -278,6 +370,17 @@
   }
 
   // Canvas layers live in mapLayers.ts; this component owns only viewport state.
+  function perimeter() {
+    const info = mapStore.info;
+    if (!participantMode || !info?.transforms) return;
+    for (const id of Object.keys(info.transforms).sort()) {
+      const mapping = fleet.get(id)?.live_mapping;
+      if (!mapping) continue;
+      const points = trialPerimeter(mapping.mission_id, id, mapping.robot_map_epoch, info.transforms[id]);
+      if (points) return points.map(({x,y}) => mapStore.worldToGrid(x,y)!);
+    }
+  }
+
   function draw() {
     if(show3D || document.hidden) return;
     if (!canvas || !host) return;
@@ -298,23 +401,14 @@
 
     const info = mapStore.info;
     const grid = mapStore.canvas;
-    if (!view.initialised && info && fleet.count) {
-      view.initialised = true;
-      lastRenderedInfo = info;
+    if (viewport.adoptRaster(info, fleet.count > 0)) {
       fitMap();
       // A local map belongs to one robot. Centre it on that robot when the
       // async map load completes, even if the operator had panned the prior
       // robot's map.
-      if (mapStore.viewMode === 'local' && mapStore.viewRobot) {
+      if (!perimeter() && mapStore.viewMode === 'local' && mapStore.viewRobot) {
         centreOnFleet();
       }
-    } else if (view.initialised && lastRenderedInfo && info) {
-      if (lastRenderedInfo !== info) {
-        Object.assign(view, rebaseViewport(view, lastRenderedInfo, info));
-      }
-      lastRenderedInfo = info;
-    } else if (info) {
-      lastRenderedInfo = info;
     }
     if (follow) centreOnFleet();
 
@@ -332,19 +426,34 @@
         ctx.drawImage(mask, 0, 0, gw, gh);
       }
       ctx.restore();
-      drawCostmap(ctx, view, showCostmap, viewedCostmapRobotId, costmapKind);
       drawNetworkHeatmap(ctx, screenOf, view, showNetwork);
     }
 
     drawMetricGrid(ctx, w, h, info, view, screenOf, showGrid);
+    const boundary = perimeter();
+    if (boundary) {
+      ctx.save();
+      ctx.beginPath();
+      boundary.forEach(({gx,gy}, i) => {
+        const {sx, sy} = screenOf(gx, gy);
+        if (i === 0) ctx.moveTo(sx,sy);
+        else ctx.lineTo(sx,sy);
+      });
+      ctx.closePath();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#256489';
+      ctx.setLineDash([7, 4]);
+      ctx.stroke();
+      ctx.restore();
+    }
     drawLoopClosures(ctx, screenOf, showPlans);
-    drawReviewedObjects(ctx, screenOf);
+    if (!participantMode) drawReviewedObjects(ctx, screenOf);
     if (info) {
       drawRobots(ctx, robotsOnMap(), {
         info,
         view,
         screenOf,
-        trails,
+        trailOf: trailOnRaster,
         showTrails,
         showPlans,
         showSensors,
@@ -361,18 +470,64 @@
     }
   });
 
-  // Continuous render loop & resize observer
-  $effect(() => {
-    let raf = 0;
-    const loop = () => {
+  // Redraw on demand & resize observer.
+  //
+  // The canvas used to redraw on every animation frame whether or not anything
+  // had changed, and did so even while the 3D view was covering it. Nothing on
+  // it animates on its own, so a frame is drawn only when one of the things it
+  // is drawn from changed.
+  let redrawHandle = 0;
+  function scheduleDraw() {
+    if (redrawHandle || show3D || document.hidden) return;
+    redrawHandle = requestAnimationFrame(() => {
+      redrawHandle = 0;
       draw();
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    const ro = new ResizeObserver(() => draw());
+    });
+  }
+
+  $effect(() => {
+    // Everything the canvas is drawn from.
+    void show3D;
+    void mapRobots.ids;
+    void mapStore.revision;
+    void mapStore.seq;
+    void mapStore.ready;
+    void mapStore.info;
+    void mapStore.viewMode;
+    void mapStore.viewRobot;
+    void mapStore.slamGraphs;
+    void fleet.sceneRevision;
+    void fleet.selected;
+    void trails.revision;
+    void review.proposals;
+    void review.entities;
+    void review.selected;
+    void review.highlighted;
+    void settings.value.robots;
+    void view.scale;
+    void view.tx;
+    void view.ty;
+    void view.rotation;
+    void view.initialised;
+    void follow;
+    void showGrid;
+    void showTrails;
+    void showLabels;
+    void showSensors;
+    void showPlans;
+    void showNetwork;
+    untrack(scheduleDraw);
+  });
+
+  $effect(() => {
+    const ro = new ResizeObserver(() => scheduleDraw());
     if (host) ro.observe(host);
+    const onVisibility = () => scheduleDraw();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      cancelAnimationFrame(raf);
+      if (redrawHandle) cancelAnimationFrame(redrawHandle);
+      redrawHandle = 0;
+      document.removeEventListener('visibilitychange', onVisibility);
       ro.disconnect();
     };
   });
@@ -385,10 +540,53 @@
     return () => window.removeEventListener('keydown', cancelGoalMode);
   });
 
+  // The map's HTTP polling: one timer for the raster catalogue, the merge
+  // status and the raster image, each at its own cadence, none of it while the
+  // tab is hidden and no raster image while the 3D view is covering the canvas.
+  // One live-frame poll survives dimension switches, including a 2D-only URL.
   $effect(() => {
-    void mapStore.refreshStatus();
-    const timer = window.setInterval(() => void mapStore.refreshStatus(), 3000);
-    return () => window.clearInterval(timer);
+    replicaTactical.selection;
+    replicaTactical.preference;
+    untrack(() => {
+      mapRobots.select();
+      if (!document.hidden) mapRobots.refresh();
+    });
+  });
+  onMount(() => {
+    const tick = () => { if (!document.hidden) mapRobots.refresh(); };
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+      mapRobots.dispose();
+    };
+  });
+  $effect(() => {
+    mapStore.selectedRasterScope;
+    if (!show3D) untrack(() => void mapStore.refreshGlobalOptimizedView({ indexLoaded: true }));
+  });
+
+  const mapPoll = new MapPollScheduler();
+  $effect(() => {
+    const visible = !show3D;
+    untrack(() => mapPoll.invalidate());
+    const tick = () =>
+      void mapStore.poll(
+        mapPoll.due({
+          now: Date.now(),
+          hidden: document.hidden,
+          rasterVisible: visible,
+          rasterReady: mapStore.ready
+        })
+      );
+    tick();
+    const timer = window.setInterval(tick, MAP_POLL_TICK_MS);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   });
 
   $effect(() => {
@@ -403,153 +601,94 @@
     void mapStore.viewMode;
     void mapStore.viewRobot;
     untrack(() => {
-      trails.clear();
-      lastRenderedInfo = null;
-      view.initialised = false;
+      // Only the cached raster placement is stale; the recorded history is in
+      // the world frame and belongs to the robot, not to the view.
+      trailCache.clear();
+      viewport.forgetRaster();
     });
   });
 
-  let pointerDownPos: { x: number; y: number } | null = null;
+  // Pointer gestures, picking and goal entry live in canvasInteraction.ts.
+  const interaction = new CanvasInteraction(viewport, {
+    goalMode: () => navigation.goalMode,
+    robotsOnMap,
+    worldToGrid: (x, y) => mapStore.worldToGrid(x, y),
+    gridToWorld: (gx, gy) => mapStore.gridToWorld(gx, gy),
+    reviewedObjectAt: (x, y) => hitTestReviewedObject(x, y, screenOf),
+    reviewSelected: () => review.selected,
+    selectReview: (id) => review.select(id),
+    focusRobot: (id) => actions.focusRobot(id),
+    selectRobot: (id, additive) => {
+      fleet.select(id, additive);
+      actions.selectRobots(fleet.selected);
+    },
+    goalTargets: navigateTargets,
+    goalScope: () => mapStore.globalOptimizedScope,
+    sendGoal: (id, scope, world) => {
+      const refusal = droneGoalRefusal(fleet.get(id));
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(refusal));
+      }
+      // Read as the click is handled: every target is sent, and goal mode
+      // finished, before this click's requests can be answered.
+      const exploreHere = navigation.exploreHereRobot === id;
+      // A robot's own raster is drawn in its live component's frame: the goal
+      // goes to that component (the live goal API knows no robot scope).
+      const component = scope === robotOptimizedScope(id) ? fleet.get(id)?.live_mapping?.component_id : scope;
+      if (!component) return Promise.reject(new Error(`${id} has no live map yet`));
+      // A 2D click has no surface height: a drone flies level to it.
+      const policy = goalPolicy(id);
+      if (policy.blocked || (policy.knownOnly && exploreHere)) {
+        record('goal_blocked_2d', { id, component, x: world.x, y: world.y });
+        return Promise.reject(new Error('2D goal unavailable in this pretest'));
+      }
+      record('goal_request_2d', { id, component, x: world.x, y: world.y });
+      return postGlobalRasterGoal(id, component, world, fetch, !policy.knownOnly && navigation.exploreIfUnknown, exploreHere);
+    },
+    goalRefused: (id, reason) =>
+      session.addAlert({
+        id: `raster_goal_${id}`,
+        level: 'warn',
+        kind: 'fault',
+        robot_id: id,
+        message: `Goal on the raster refused: ${reason instanceof Error ? reason.message : String(reason)}`,
+        t_wall: Date.now() / 1000,
+        acknowledged: false
+      }),
+    cancelGoalMode: () => navigation.cancelGoalMode(),
+    finishGoal: (world) => navigation.finishGoal(world),
+    stopFollowing: () => (follow = false),
+    setCursor: (world) => (cursorWorld = world),
+    canvasCenter: () => (canvas ? { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 } : null)
+  });
+
+  function navigateTargets() {
+    return qualifiedNavigateTargets(
+      fleet.selected,
+      (id) => fleet.can(id, 'navigate'),
+      (id) => fleet.get(id),
+      mapStore.info?.transforms
+    );
+  }
+
+  function canvasOrigin() {
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    return { x: rect.left, y: rect.top };
+  }
 
   function onPointerDown(e: PointerEvent) {
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 1) {
-      pointerDownPos = { x: e.clientX, y: e.clientY };
-      dragged = false;
-    }
+    interaction.pointerDown(e.pointerId, { x: e.clientX, y: e.clientY }, e.button, e.altKey);
   }
 
   function onPointerMove(e: PointerEvent) {
-    const prev = pointers.get(e.pointerId);
-    if (!prev) {
-      if (canvas) {
-        const rect = canvas.getBoundingClientRect();
-        const g = gridOf(e.clientX - rect.left, e.clientY - rect.top);
-        cursorWorld = mapStore.gridToWorld(g.gx, g.gy);
-      }
-      return;
-    }
-    const cur = { x: e.clientX, y: e.clientY };
-
-    if (pointers.size === 2 && canvas) {
-      const rect = canvas.getBoundingClientRect();
-      const entries = [...pointers.entries()];
-      const otherEntry = entries.find(([id]) => id !== e.pointerId);
-      if (otherEntry) {
-        const [, otherCur] = otherEntry;
-        const prevA = prev;
-        const prevB = otherCur;
-        const curA = cur;
-        const curB = otherCur;
-
-        const prevMid = {
-          x: (prevA.x + prevB.x) / 2 - rect.left,
-          y: (prevA.y + prevB.y) / 2 - rect.top
-        };
-        const curMid = {
-          x: (curA.x + curB.x) / 2 - rect.left,
-          y: (curA.y + curB.y) / 2 - rect.top
-        };
-
-        const prevD = Math.hypot(prevA.x - prevB.x, prevA.y - prevB.y);
-        const curD = Math.hypot(curA.x - curB.x, curA.y - curB.y);
-
-        const prevAngle = Math.atan2(prevB.y - prevA.y, prevB.x - prevA.x);
-        const curAngle = Math.atan2(curB.y - curA.y, curB.x - curA.x);
-
-        let angleDelta = curAngle - prevAngle;
-        while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
-        while (angleDelta < -Math.PI) angleDelta -= Math.PI * 2;
-
-        const scaleFactor = prevD > 5 ? curD / prevD : 1.0;
-
-        // 1. Grid coordinate under the touch midpoint before moving
-        const anchorGrid = gridOf(prevMid.x, prevMid.y);
-
-        // 2. Apply scale
-        view.scale = Math.max(0.12, Math.min(6, view.scale * scaleFactor));
-
-        // 3. Apply rotation
-        view.rotation += angleDelta;
-        while (view.rotation > Math.PI) view.rotation -= Math.PI * 2;
-        while (view.rotation < -Math.PI) view.rotation += Math.PI * 2;
-
-        // 4. Pin the anchor grid coordinate under the new touch midpoint
-        const afterScreen = screenOf(anchorGrid.gx, anchorGrid.gy);
-        view.tx += curMid.x - afterScreen.sx;
-        view.ty += curMid.y - afterScreen.sy;
-
-        pointers.set(e.pointerId, cur);
-        dragged = true;
-        follow = false;
-        return;
-      }
-    }
-
-    pointers.set(e.pointerId, cur);
-    const dx = cur.x - prev.x;
-    const dy = cur.y - prev.y;
-    if (pointerDownPos && Math.hypot(cur.x - pointerDownPos.x, cur.y - pointerDownPos.y) > 6) {
-      dragged = true;
-      follow = false;
-    }
-    view.tx += dx;
-    view.ty += dy;
+    interaction.pointerMove(e.pointerId, { x: e.clientX, y: e.clientY }, canvasOrigin);
   }
 
   function onPointerUp(e: PointerEvent) {
-    const wasDrag = dragged;
-    pointers.delete(e.pointerId);
-    if (pointers.size === 0) {
-      pointerDownPos = null;
-    }
-    if (wasDrag || !canvas) return;
-
-    const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-
-    // In inspection mode, map markers are directly selectable. Shift-click
-    // mirrors the fleet rail's additive selection behaviour.
-    if (!navigation.goalMode) {
-      const detection = hitTestReviewedObject(clickX, clickY, screenOf);
-      if (detection) {
-        if (review.selected === detection.id) {
-          review.select(null);
-        } else {
-          review.select(detection.id);
-          const robotId = detection.robotId ?? detection.robotIds[0];
-          if (robotId) actions.focusRobot(robotId);
-        }
-        return;
-      }
-
-      let nearest: { id: string; distance: number } | null = null;
-      for (const robot of robotsOnMap()) {
-        const grid = mapStore.worldToGrid(robot.pose.x, robot.pose.y);
-        if (!grid) continue;
-        const screen = screenOf(grid.gx, grid.gy);
-        const distance = Math.hypot(screen.sx - clickX, screen.sy - clickY);
-        if (distance <= 18 && (!nearest || distance < nearest.distance)) {
-          nearest = { id: robot.robot_id, distance };
-        }
-      }
-      if (nearest) {
-        fleet.select(nearest.id, e.shiftKey);
-        actions.selectRobots(fleet.selected);
-      }
-      return;
-    }
-
-    // Point navigation is deliberately armed first to prevent accidental goals
-    // while the operator pans or inspects the map.
-    const g = gridOf(clickX, clickY);
-    const world = mapStore.gridToWorld(g.gx, g.gy);
-    if (!world) return;
-    const targets = fleet.selected.filter((id) => fleet.can(id, 'navigate'));
-    for (const id of targets) actions.setGoal(id, world);
-    if (targets.length) navigation.finishGoal(world);
+    interaction.pointerUp(e.pointerId, { x: e.clientX, y: e.clientY }, canvasOrigin, e.shiftKey);
   }
 
   function onWheel(e: WheelEvent) {
@@ -559,7 +698,7 @@
     zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - rect.left, e.clientY - rect.top);
   }
 
-  const canGoal = $derived(fleet.selected.filter((id) => fleet.can(id, 'navigate')).length);
+  const canGoal = $derived(navigateTargets().length);
   const registrationEntries = $derived(Object.entries(mapStore.status?.registrations ?? {}));
   const resetRobotId = $derived(fleet.selected.length === 1 ? fleet.selected[0] : null);
   const resetRobot = $derived(resetRobotId ? fleet.get(resetRobotId) : undefined);
@@ -568,19 +707,8 @@
       ? fleet.get(mapStore.viewRobot)?.network ?? null
       : (fleet.selected[0] ? fleet.get(fleet.selected[0])?.network : fleet.robots[0]?.network) ?? null
   );
-  const viewedCostmapRobotId = $derived(
-    mapStore.viewMode === 'local' && mapStore.viewRobot
-      ? mapStore.viewRobot
-      : fleet.selected[0] ?? fleet.robots[0]?.robot_id ?? null
-  );
-  const viewedCostmap = $derived(
-    mapStore.costmapLayer(viewedCostmapRobotId, costmapKind)
-  );
   const resetRobotBlocked = $derived(
-    resetPending ||
-      !resetRobot ||
-      resetRobot.nav_status === 'active' ||
-      resetRobot.goal !== null
+    resetPending || !resetRobot
   );
   const resetAllBlocked = $derived(
     resetPending ||
@@ -598,6 +726,7 @@
 </script>
 
 <div class="panel-glow relative h-full w-full overflow-hidden rounded-[--radius-panel] border border-transparent bg-bg">
+  <ReplicaCatalogueAuto />
   <!--
     The 3D view sits over the 2D one rather than replacing it. 2D stays the
     operator's working surface — it is where goals are set and where the fleet
@@ -618,11 +747,11 @@
         {showSensors}
         {showPlans}
         {showNetwork}
-        {showCostmap}
-        {costmapKind}
-        {trails}
+        initialYaw={pendingYaw3D}
+        trails={trails.all()}
         onCameraInteraction={() => (follow = false)}
         onCursorChange={(coords) => (cursorWorld = coords)}
+        onYawChange={(y) => (yaw3D = y)}
       />
       {:else}
         <div class="p-4 text-sm text-fg-muted" role="status">{map3DLoadError || 'Loading 3D map…'}</div>
@@ -639,6 +768,7 @@
       onpointerup={onPointerUp}
       onpointercancel={onPointerUp}
       onwheel={onWheel}
+      oncontextmenu={(e) => e.preventDefault()}
     ></canvas>
   </div>
 
@@ -653,7 +783,7 @@
     <div
       class="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-[--radius-control] border
              border-accent/20 bg-surface/90 px-3 py-1.5 text-[10px] font-medium text-accent
-             shadow-sm backdrop-blur-xl"
+             shadow-sm"
     >
       <Crosshair class="mr-1 inline h-3 w-3" />
       Click destination for {canGoal} robot{canGoal > 1 ? 's' : ''} · Esc to cancel
@@ -676,7 +806,7 @@
     {#if layersOpen}
       <div
         class="panel-glow absolute bottom-14 right-0 w-64 rounded-[--radius-panel] border border-transparent bg-surface/97 p-4
-               text-[10px] shadow-[0_16px_40px_-18px_rgb(25_32_42/0.42)] backdrop-blur-xl"
+               text-[10px] shadow-[0_16px_40px_-18px_rgb(25_32_42/0.42)]"
       >
         <div class="mb-2 text-[9px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
           Overlays
@@ -725,32 +855,12 @@
           <span class="flex items-center gap-2"><Wifi class="h-3.5 w-3.5" /> Network heatmap</span>
           <span class="font-semibold {showNetwork ? 'text-accent' : 'text-fg-dim'}">{showNetwork ? 'ON' : 'OFF'}</span>
         </button>
-        <div class="mt-1 rounded-[--radius-control] bg-surface-2/60 px-1.5 py-1">
-          <button
-            class="flex h-8 w-full items-center justify-between rounded-[--radius-control] px-0 text-fg-muted hover:bg-surface-2"
-            title="Read-only Nav2 planner costmap for the selected robot"
-            onclick={() => (showCostmap = !showCostmap)}
-          >
-            <span class="flex items-center gap-2"><ScanLine class="h-3.5 w-3.5" /> Navigation costmap</span>
-            <span class="font-semibold {showCostmap ? 'text-accent' : 'text-fg-dim'}">{showCostmap ? 'ON' : 'OFF'}</span>
-          </button>
-          {#if showCostmap}
-            <div class="flex gap-1 border-t border-border pt-1">
-              <button
-                class="h-7 flex-1 rounded-[--radius-control] text-[9px] {costmapKind === 'global' ? 'bg-surface text-fg' : 'text-fg-dim hover:bg-surface'}"
-                onclick={() => (costmapKind = 'global')}
-              >Global</button>
-              <button
-                class="h-7 flex-1 rounded-[--radius-control] text-[9px] {costmapKind === 'local' ? 'bg-surface text-fg' : 'text-fg-dim hover:bg-surface'}"
-                onclick={() => (costmapKind = 'local')}
-              >Local</button>
-            </div>
-          {/if}
-        </div>
         <button
           class="flex h-9 w-full items-center justify-between rounded-[--radius-control] px-1.5 text-fg-muted hover:bg-surface-2"
           aria-pressed={show3D}
-          onclick={() => (show3D = !show3D)}
+          onclick={() => {
+            setShow3D(!show3D);
+          }}
         >
           <span class="flex items-center gap-2"><Box class="h-3.5 w-3.5" /> 3D cloud</span>
           <span class="font-semibold {show3D ? 'text-accent' : 'text-fg-dim'}">{show3D ? 'ON' : 'OFF'}</span>
@@ -765,29 +875,14 @@
 
         <div class="my-2 border-t border-border"></div>
         <div class="mb-1 text-[9px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
-          Map estimate
+          Map raster
         </div>
-        <div class="mb-1 flex gap-1">
-          <button
-            class="flex h-9 flex-1 items-center justify-center rounded-[--radius-control] px-1.5
-                   {mapStore.mapSource === 'slam'
-                     ? 'bg-surface-2 text-fg'
-                     : 'text-fg-muted hover:bg-surface-2'}"
-            title="The grid each robot's own SLAM package built, in its own frame"
-            onclick={() => void mapStore.setMapSource('slam')}
-          >
-            Robot SLAM
-          </button>
-          <button
-            class="flex h-9 flex-1 items-center justify-center rounded-[--radius-control] px-1.5
-                   {mapStore.mapSource === 'optimized'
-                     ? 'bg-surface-2 text-fg'
-                     : 'text-fg-muted hover:bg-surface-2'}"
-            title="Keyframe occupancy posed by the collaborative solver. Falls back to Robot SLAM until that grid exists."
-            onclick={() => void mapStore.setMapSource('optimized')}
-          >
-            Optimised
-          </button>
+        <div class="mb-1 rounded-[--radius-control] bg-surface-2 px-1.5 py-1 text-[9px] text-fg-dim">
+          {#if mapStore.globalOptimizedLabel}
+            Showing {mapStore.globalOptimizedLabel}
+          {:else}
+            Waiting for a replica raster
+          {/if}
         </div>
         {#if mapStore.unmergedRobots.length}
           <div class="mb-1 rounded-[--radius-control] bg-surface-2 px-1.5 py-1 text-[9px] text-fg-dim">
@@ -800,6 +895,9 @@
           </div>
         {/if}
 
+        {#if !participantMode}
+        <ReplicaCatalogueSelector />
+
         <div class="my-2 border-t border-border"></div>
         <div class="mb-1 text-[9px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
           Map data
@@ -809,8 +907,8 @@
                  hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-35"
           title={resetRobot
             ? resetRobotBlocked
-              ? 'Stop this robot before resetting its map'
-              : `Delete ${robotDisplayName(resetRobot.robot_id)} map and optimisation keyframes`
+              ? 'A map reset is already in progress'
+              : `Stop and restart ${robotDisplayName(resetRobot.robot_id)} mapping from its current location`
             : 'Select exactly one robot'}
           disabled={resetRobotBlocked}
           onclick={() => resetRobotId && void resetMaps(resetRobotId)}
@@ -829,6 +927,7 @@
         </button>
         {#if resetError}
           <div class="mt-1 rounded-[--radius-control] bg-danger/8 px-1.5 py-1 text-danger">{resetError}</div>
+        {/if}
         {/if}
 
         {#if mapStore.status}
@@ -873,12 +972,28 @@
   {#if showNetwork && (mapStore.networkLayers.length > 0 || viewedNetwork)}
     <div
       class="pointer-events-none absolute top-3 left-3 z-20 rounded-[--radius-control] border border-border
-             bg-surface/90 px-2.5 py-1.5 text-[9px] text-fg-dim shadow-sm backdrop-blur-xl"
+             bg-surface/90 px-2.5 py-1.5 text-[9px] text-fg-dim shadow-sm"
     >
       <div class="mb-1 flex items-center justify-between gap-4">
-        <span class="font-semibold uppercase tracking-[0.07em]">{viewedNetwork?.interface === 'ping' ? 'Network latency' : 'Wi-Fi quality'}</span>
+        <span class="font-semibold uppercase tracking-[0.07em]">
+          {viewedNetwork?.interface === 'mesh'
+            ? 'Mesh quality'
+            : viewedNetwork?.interface === 'ping'
+              ? 'Network latency'
+              : 'Wi-Fi quality'}
+        </span>
         <span class="font-mono text-fg-muted">
-          {viewedNetwork ? `${viewedNetwork.ssid ? viewedNetwork.ssid + ' · ' : ''}${Math.round(viewedNetwork.quality_pct)}% · ${Math.round(viewedNetwork.rssi_dbm)} dBm${viewedNetwork.ping_ms !== undefined ? ' · ' + Math.round(viewedNetwork.ping_ms) + 'ms' : ''}` : 'history'}
+          {viewedNetwork
+            ? `${viewedNetwork.ssid ? viewedNetwork.ssid + ' · ' : ''}${Math.round(viewedNetwork.quality_pct)}% · ${Math.round(viewedNetwork.rssi_dbm)} dBm${
+                viewedNetwork.interface === 'mesh' && viewedNetwork.hops != null
+                  ? ` · ${viewedNetwork.hops} hop${viewedNetwork.hops === 1 ? '' : 's'}${
+                      viewedNetwork.rate_mbps != null ? ` · ${Math.round(viewedNetwork.rate_mbps)} Mbps` : ''
+                    }`
+                  : viewedNetwork.ping_ms !== undefined
+                    ? ' · ' + Math.round(viewedNetwork.ping_ms) + 'ms'
+                    : ''
+              }`
+            : 'history'}
         </span>
       </div>
       <div
@@ -889,22 +1004,6 @@
     </div>
   {/if}
 
-  {#if showCostmap && viewedCostmap}
-    <div
-      class="pointer-events-none absolute top-3 right-3 z-20 rounded-[--radius-control] border border-border
-             bg-surface/90 px-2.5 py-1.5 text-[9px] text-fg-dim shadow-sm backdrop-blur-xl"
-    >
-      <div class="mb-1 flex items-center justify-between gap-4">
-        <span class="font-semibold uppercase tracking-[0.07em]">Nav2 {costmapKind} cost</span>
-        <span class="font-mono text-fg-muted">#{viewedCostmap.seq}</span>
-      </div>
-      <div
-        class="h-1.5 w-44 rounded-full"
-        style="background:linear-gradient(90deg, rgb(250 194 55 / 35%), rgb(250 121 41 / 70%), rgb(250 48 27 / 95%))"
-      ></div>
-      <div class="mt-0.5 flex justify-between"><span>Inflation</span><span>Lethal</span></div>
-    </div>
-  {/if}
 
   <!-- View controls keep the same meaning in 2D and 3D. -->
   <div class="panel-glow absolute bottom-3 right-3 z-20 flex flex-col overflow-hidden rounded-[--radius-panel] border border-transparent bg-surface/95 p-1">
@@ -943,26 +1042,42 @@
       <Minus class="h-4 w-4" />
     </button>
     <button
-      title="Rotate counter-clockwise 45°"
+      title="Rotate counter-clockwise 15° (right-drag or Alt+drag on 2D map to rotate freely)"
       class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-fg-muted transition-colors hover:bg-surface-2"
-      onclick={() => rotateBy(-Math.PI / 4)}
+      onclick={() => rotateBy(-Math.PI / 12)}
     >
       <RotateCcw class="h-4 w-4" />
     </button>
     <button
-      title="Rotate clockwise 45°"
+      title="Rotate clockwise 15° (right-drag or Alt+drag on 2D map to rotate freely)"
       class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-fg-muted transition-colors hover:bg-surface-2"
-      onclick={() => rotateBy(Math.PI / 4)}
+      onclick={() => rotateBy(Math.PI / 12)}
     >
       <RotateCw class="h-4 w-4" />
     </button>
-    {#if Math.abs(view.rotation) > 0.01}
+    <button
+      title={rotatedFromNorth
+        ? `Align to North (${Math.round((wrapAngle(-offsetFromNorth) * 180) / Math.PI)}° off)`
+        : hasCustomNorth
+          ? `Custom North set (${Math.round((northRotation * 180) / Math.PI)}°) — click to reset to map default (0°)`
+          : 'Aligned to North (right-drag on 2D map to choose custom North)'}
+      class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] transition-colors hover:bg-surface-2
+             {rotatedFromNorth ? 'text-accent' : 'text-fg-muted'}"
+      onclick={resetRotation}
+    >
+      <Compass
+        class="h-4 w-4 transition-transform duration-150"
+        style="transform: rotate({-offsetFromNorth * (180 / Math.PI)}deg)"
+      />
+    </button>
+    {#if rotatedFromNorth}
       <button
-        title="Reset North orientation"
-        class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] text-accent transition-colors hover:bg-surface-2"
-        onclick={resetRotation}
+        title="Set current orientation as North"
+        class="grid h-10 w-10 touch-target place-items-center rounded-[--radius-control] bg-accent-container
+               text-[11px] font-bold text-accent-container-fg transition-colors hover:opacity-90"
+        onclick={setCurrentAsNorth}
       >
-        <Compass class="h-4 w-4 transition-transform duration-150" style="transform: rotate({-view.rotation * (180 / Math.PI)}deg)" />
+        N
       </button>
     {/if}
     <button
@@ -975,13 +1090,14 @@
     </button>
   </div>
 
-  {#if review.selected || review.focused}
+  {#if !participantMode && (review.selected || review.focused)}
     {@const activeDetectionId = review.selected ?? review.focused}
     {@const activeObj = activeDetectionId
       ? (review.proposalOf(activeDetectionId) ?? review.entityOf(activeDetectionId))
       : null}
-    {@const activeGrid = activeObj
-      ? mapStore.worldToGrid(activeObj.position.x, activeObj.position.y)
+    {@const activePos = activeObj ? reviewedObjectPosition(activeObj) : null}
+    {@const activeGrid = activePos
+      ? mapStore.worldToGrid(activePos.x, activePos.y)
       : null}
     {@const activeScreen = activeGrid ? screenOf(activeGrid.gx, activeGrid.gy) : null}
 
@@ -993,7 +1109,7 @@
       >
         <div
           class="flex flex-col items-center overflow-hidden rounded-xl border border-border/80
-                 bg-surface/95 p-1.5 shadow-2xl backdrop-blur-xl"
+                 bg-surface/95 p-1.5 shadow-2xl"
         >
           <img
             src={activeObj.image}
@@ -1016,15 +1132,23 @@
   <div
     class="pointer-events-none absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-[--radius-control]
            border border-transparent bg-surface/92 px-3 py-1.5 text-[10px] tabular text-fg-dim
-           shadow-[0_2px_8px_-5px_rgb(25_32_42/0.35)] backdrop-blur-xl"
+           shadow-[0_2px_8px_-5px_rgb(25_32_42/0.35)]"
   >
     <span>{cursorWorld ? `${cursorWorld.x.toFixed(1)}, ${cursorWorld.y.toFixed(1)} m` : 'Move cursor to inspect'}</span>
+    {#if rotatedFromNorth || hasCustomNorth}
+      <span class="h-3 w-px bg-border"></span>
+      <span>{rotatedFromNorth ? `${Math.round((wrapAngle(-offsetFromNorth) * 180) / Math.PI)}°` : 'N'}</span>
+    {/if}
     {#if mapStore.info}
       <span class="h-3 w-px bg-border"></span>
       <span>Grid: {metricGridSpacing(mapStore.info, view)} m</span>
       {#if mapStore.seq >= 0}
         <span class="h-3 w-px bg-border"></span>
         <span>rev {mapStore.seq}</span>
+      {/if}
+      {#if notOnRaster.length}
+        <span class="h-3 w-px bg-border"></span>
+        <span class="text-warn">Not on this raster: {notOnRaster.join(', ')}</span>
       {/if}
     {/if}
   </div>

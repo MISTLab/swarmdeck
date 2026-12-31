@@ -1,0 +1,8 @@
+/**:
+  ros__parameters:
+    extrin_calib:
+      # UltraFusion /odom_lidar is already in os_lidar frame (T_world_imu * T_IL).
+      extrinsic_R: [1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0]
+      extrinsic_T: [0.0, 0.0, 0.0]

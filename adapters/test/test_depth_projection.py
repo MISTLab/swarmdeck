@@ -11,6 +11,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from adapters.perception.depth_projection import (
+    CLICK_WINDOW,
+    click_bbox,
     point_for_bbox,
     point_for_depth_image,
     transform_point,
@@ -270,3 +272,51 @@ def test_point_cloud_path_honours_the_same_outline():
     assert with_outline is not None and box_only is not None
     assert with_outline[2] == pytest.approx(2.0, abs=0.05)
     assert box_only[2] == pytest.approx(5.0, abs=0.05)
+
+
+# ------------------------------------------------------------ camera clicks
+
+
+def test_a_click_reads_a_small_window_centred_on_it():
+    bbox = click_bbox(0.5, 0.25)
+    assert bbox == pytest.approx(
+        (0.5 - CLICK_WINDOW / 2, 0.25 - CLICK_WINDOW / 2, CLICK_WINDOW, CLICK_WINDOW)
+    )
+
+
+def test_a_click_at_the_frame_edge_slides_its_window_inside():
+    assert click_bbox(0.0, 1.0) == pytest.approx(
+        (0.0, 1.0 - CLICK_WINDOW, CLICK_WINDOW, CLICK_WINDOW)
+    )
+
+
+@pytest.mark.parametrize(
+    "u, v", [(-0.01, 0.5), (0.5, 1.01), (math.nan, 0.5), (0.5, math.inf), ("a", 0.5)]
+)
+def test_a_click_outside_the_frame_reads_nothing(u, v):
+    assert click_bbox(u, v) is None
+
+
+def test_a_click_window_projects_through_the_detection_depth_path():
+    """The window is a detection box: the foreground under the click wins."""
+    depth = np.full((48, 64), 5.0, dtype="<f4")
+    depth[20:28, 36:44] = 2.0
+    image = type(
+        "Image",
+        (),
+        {
+            "width": 64,
+            "height": 48,
+            "encoding": "32FC1",
+            "is_bigendian": False,
+            "step": 64 * 4,
+            "data": depth.tobytes(),
+        },
+    )()
+    info = type("Info", (), {"k": [50.0, 0.0, 32.0, 0.0, 50.0, 24.0, 0.0, 0.0, 1.0]})()
+
+    point = point_for_depth_image(image, info, click_bbox(40 / 64, 24 / 48))
+
+    assert point is not None
+    assert point[2] == pytest.approx(2.0)
+    assert point[0] == pytest.approx((40 - 32) * 2.0 / 50.0, abs=0.05)

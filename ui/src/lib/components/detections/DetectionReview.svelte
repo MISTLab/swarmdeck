@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { record } from '$lib/stores/ideas';
   import { flip } from 'svelte/animate';
   import { Check, GitMerge, EyeOff, RotateCcw, MapPin, Trash2 } from 'lucide-svelte';
   import { review } from '$lib/stores/review.svelte';
@@ -61,10 +62,18 @@
     return names.length ? names.join(', ') : 'Unknown robot';
   }
 
+  function noteReview(p: DetectionProposal, action: string, entity?: string) {
+    record('detection_review', {
+      action, proposal: p.id, label: p.class, confidence: p.best_score,
+      robots: [...p.robot_ids], x: p.position.x, y: p.position.y, entity
+    });
+  }
+
   function accept(p: DetectionProposal) {
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'accept');
     actions.acceptDetection(p.id);
   }
 
@@ -72,6 +81,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'ignore');
     actions.ignoreDetection(p.id);
   }
 
@@ -79,6 +89,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'merge', entityId);
     actions.mergeDetection(p.id, entityId);
   }
 
@@ -86,6 +97,7 @@
     if (settling) return;
     mergeOpen = null;
     decided();
+    noteReview(p, 'forget');
     actions.forgetProposal(p.id);
   }
 
@@ -94,6 +106,7 @@
       review.select(null);
       review.focus(null);
     } else {
+      noteReview(p, 'open');
       review.select(p.id);
       const robotId = p.robot_ids[0];
       if (robotId) actions.focusRobot(robotId);
@@ -129,7 +142,7 @@
       <div
         class="pointer-events-auto flex items-center justify-between gap-2 rounded-full border
                border-border bg-surface/95 px-2.5 py-0.5 text-[8px] font-semibold text-fg-muted
-               shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)] backdrop-blur-xl"
+               shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)]"
       >
         <span>
           {review.proposals.length} awaiting review
@@ -157,7 +170,7 @@
           aria-label="Detection proposal"
           onclick={() => selectProposal(p)}
           onkeydown={(ev) => ev.key === 'Enter' && selectProposal(p)}
-          class="pointer-events-auto flex flex-col items-stretch border shadow-xl backdrop-blur-xl cursor-pointer
+          class="pointer-events-auto flex flex-col items-stretch border shadow-xl cursor-pointer
                  transition-all duration-200
                  {review.selected === p.id
                    ? 'border-accent bg-surface ring-4 ring-accent/35 rounded-2xl p-2.5 gap-2 shadow-[0_12px_32px_-8px_rgb(47_99_199/0.5)] z-20'
@@ -254,7 +267,7 @@
 
         {#if mergeOpen === p.id}
           <div class="pointer-events-auto w-48 rounded-[--radius-control] border border-border bg-surface/95
-                      shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)] backdrop-blur-xl">
+                      shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)]">
             <div class="px-2 pt-1.5 text-[8px] font-semibold uppercase tracking-[0.06em] text-fg-muted">
               Merge into
             </div>
@@ -283,7 +296,7 @@
       {#if review.entities.length}
         <button
           class="flex items-center gap-1 rounded-full border bg-surface/95 px-2 py-0.5 text-[8px]
-                 font-semibold backdrop-blur-xl transition-colors
+                 font-semibold transition-colors
                  {listOpen ? 'border-accent text-accent' : 'border-border text-fg-muted hover:text-fg'}"
           onclick={() => (listOpen = !listOpen)}
         >
@@ -294,7 +307,7 @@
       {#if review.ignored}
         <button
           class="flex items-center gap-1 rounded-full border border-border bg-surface/95 px-2 py-0.5
-                 text-[8px] font-medium text-fg-dim backdrop-blur-xl hover:text-fg"
+                 text-[8px] font-medium text-fg-dim hover:text-fg"
           title="Stop suppressing ignored objects, so they can be proposed again"
           onclick={() => actions.clearIgnoredDetections()}
         >
@@ -305,7 +318,7 @@
     </div>
 
     {#if listOpen && review.entities.length}
-      <div class="pointer-events-auto w-56 rounded-[--radius-control] border border-border bg-surface/95 shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)] backdrop-blur-xl">
+      <div class="pointer-events-auto w-56 rounded-[--radius-control] border border-border bg-surface/95 shadow-[0_8px_24px_-14px_rgb(25_32_42/0.4)]">
         <div class="flex items-center justify-between border-b border-border px-2 py-1">
           <span class="text-[8px] font-semibold uppercase tracking-[0.06em] text-fg-muted">
             Confirmed objects

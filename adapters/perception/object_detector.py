@@ -99,6 +99,8 @@ def crop_detection_jpeg_base64(
 
 
 DEFAULT_DETECTOR_URL = "http://127.0.0.1:8091"
+DEFAULT_DETECTOR_TIMEOUT_S = 1.5
+MAX_DETECTOR_TIMEOUT_S = 60.0
 
 #: Enough outline to be worth projecting through, few enough to stay cheap on
 #: the websocket at several frames a second.
@@ -219,6 +221,21 @@ def track_ids(detections: list[Detection]) -> list[tuple[Detection, str]]:
     return paired
 
 
+def detector_timeout_seconds(value: object = None) -> float:
+    """Resolve a bounded detector client deadline from deployment settings."""
+    if value is None:
+        value = os.environ.get(
+            "SWARMDECK_DETECTOR_TIMEOUT_S", str(DEFAULT_DETECTOR_TIMEOUT_S)
+        )
+    try:
+        timeout_s = float(value)
+    except (TypeError, ValueError):
+        timeout_s = DEFAULT_DETECTOR_TIMEOUT_S
+    if not math.isfinite(timeout_s):
+        timeout_s = DEFAULT_DETECTOR_TIMEOUT_S
+    return max(0.1, min(MAX_DETECTOR_TIMEOUT_S, timeout_s))
+
+
 class ObjectDetector:
     """Send throttled camera frames to the local YOLOE inference sidecar.
 
@@ -231,7 +248,7 @@ class ObjectDetector:
         self,
         sensitivity: float = 0.55,
         endpoint: str | None = None,
-        timeout_s: float = 1.5,
+        timeout_s: float | None = None,
         classes: object = None,
     ) -> None:
         self.sensitivity = max(0.1, min(1.0, float(sensitivity)))
@@ -242,7 +259,7 @@ class ObjectDetector:
             or os.environ.get("SWARMDECK_DUCK_DETECTOR_URL")
             or DEFAULT_DETECTOR_URL
         ).rstrip("/")
-        self.timeout_s = max(0.1, float(timeout_s))
+        self.timeout_s = detector_timeout_seconds(timeout_s)
         self.last_error: str | None = None
         self.classes = classes
         self.class_floors = None

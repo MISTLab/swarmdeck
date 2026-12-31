@@ -12,6 +12,7 @@ export const PROTOCOL_VERSION = 1;
  */
 export type Capability =
   | 'navigate'
+  | 'plan_objective'
   | 'map'
   | 'camera'
   | 'battery'
@@ -19,7 +20,11 @@ export type Capability =
   | 'estop'
   | 'reset'
   | 'body'
-  | 'explore';
+  | 'explore'
+  /** A drone: takes flight_command and reports robot_state.flight. */
+  | 'flight'
+  /** Projects a click on the camera view onto the ground (camera goals). */
+  | 'project_pixel';
 export type NavStatus = 'idle' | 'active' | 'succeeded' | 'failed' | 'cancelled';
 // `recover` is the adapter reversing a robot out of a pose Nav2 could not plan
 // from. It moves on its own, briefly and without an operator command, so it has
@@ -27,15 +32,81 @@ export type NavStatus = 'idle' | 'active' | 'succeeded' | 'failed' | 'cancelled'
 export type RobotMode = 'idle' | 'nav' | 'teleop' | 'estop' | 'recover' | 'explore';
 export type AlertLevel = 'info' | 'warn' | 'critical';
 
+export type FlightState =
+  | 'landed'
+  | 'taking_off'
+  | 'flying'
+  | 'returning'
+  | 'landing'
+  | 'emergency_landing';
+
+export interface FlightAlert {
+  code: string;
+  level: AlertLevel;
+  message: string;
+}
+
+/** A drone's flight and battery, as its adapter reports them. */
+export interface FlightTelemetry {
+  state: FlightState;
+  battery_pct: number;
+  /** Flight time left at cruise speed, seconds. */
+  remaining_s: number;
+  /** Time needed to fly home and land, reserve included, seconds. */
+  needed_home_s: number | null;
+  margin_s: number | null;
+  margin_warning: boolean;
+  recharge_remaining_s: number | null;
+  auto_relaunch: boolean;
+  /** 'explore_region' while on an operator task. */
+  operator_task: string | null;
+  height_m: number | null;
+  alerts: FlightAlert[];
+  takeoff_ready?: boolean;
+  takeoff_reason?: string | null;
+}
+
 export interface Pose {
   x: number;
   y: number;
+  /** Metres in the declared map frame when the producer has 3D authority. */
+  z?: number;
   yaw: number;
 }
 
 export interface Point {
   x: number;
   y: number;
+  /** Metres in the declared map frame; omitted by planar/legacy producers. */
+  z?: number;
+}
+
+/**
+ * A robot's mapping authority as the server validated it
+ * (`autonomy/live_mapping.py`), without the routes, which robot_state sends
+ * only at the top level. The pose is in the robot's navigation frame.
+ */
+export interface LiveMapping {
+  robot_id: string;
+  mission_id: string;
+  component_id: string;
+  navigation_frame: string;
+  robot_map_epoch: number;
+  run_id: string;
+  solution_order: [number, number];
+  T_component_navigation: number[][];
+  /** Seconds since the robot last heard its authority, when it sent this. */
+  authority_age_s: number;
+  /**
+   * How old the authority was when the server sent this message: the robot's
+   * `authority_age_s` plus the time since the server received it. The server's
+   * keep-alive repeats a silent robot's stored authority, and a parked robot
+   * resends an identical one; only this age tells them apart. Absent from
+   * older servers.
+   */
+  telemetry_age_s?: number;
+  pose: Pose;
+  goal: (Point & { yaw?: number }) | null;
 }
 
 /** Chassis polygon in the robot's base frame, x forward / y left. */
@@ -47,7 +118,65 @@ export interface Stamps {
   t_sess: number;
 }
 
+/**
+ * One robot's view of frontier reservation arbitration. Leases are settled
+ * between robots that share a frame: a verified component, or the surveyed
+ * deployment frame when the scenario provides one; `frame` is null while the
+ * robot's map authority is missing or stale.
+ */
+export interface ExplorationCoordination {
+  frame: 'deployment' | 'component' | null;
+  component_id: string | null;
+  /** Robots whose intentions have been received in this mission. */
+  peers_heard: string[];
+  /** Live reservation targets held by peers, in the arbitration frame. */
+  peer_leases: Record<string, [number, number, number]>;
+  /** Peers whose current position is known and handed to the planner as a keep-out disc. */
+  peer_bodies: string[];
+  local: {
+    target: [number, number, number];
+    radius_m: number;
+    decision: 'granted' | 'pending' | 'conflict' | 'expired' | 'unassigned';
+    winner: string | null;
+  } | null;
+  last_decision: string;
+  decisions: { granted: number; conflict: number; pending: number };
+  /** Latest exploration state reported by each participant of the current run. */
+  reports: Record<string, string>;
+  completion: 'unknown' | 'incomplete' | 'complete';
+}
+
+/**
+ * One inter-robot closure decision of one Swarm-SLAM solve
+ * (`autonomy/cslam_closures.py`). `gnc_weight` is null when the gate refused
+ * the closure, so GNC never weighed it; `status` classifies the final weight
+ * for display and is independent of `adoption_status`.
+ */
+export interface ClosureRecord {
+  id: string;
+  /** [robot index, keyframe] endpoints. */
+  from: [number, number];
+  to: [number, number];
+  /** [solver clock, optimizer robot index]. */
+  solution_order: [number, number];
+  gate_decision: string | null;
+  gnc_weight: number | null;
+  trusted_weight: number | null;
+  status: 'accepted' | 'rejected_gnc' | 'rejected_gate' | 'unknown';
+  adoption_status: 'adopted' | 'deferred' | 'unchanged' | 'rejected' | 'ignored';
+  /** Joined two components: a fit, not independent verification. */
+  first_link: boolean;
+  sim_s: number | null;
+}
+
+export interface PadExclusion extends Point {
+  drone_id: string;
+  /** Already body-inflated centre-line reach, metres. */
+  radius_m: number;
+}
+
 export interface RobotState extends Stamps {
+  pad_exclusions?: PadExclusion[];
   type: 'robot_state';
   robot_id: string;
   robot_type: string;
@@ -60,14 +189,45 @@ export interface RobotState extends Stamps {
   battery: number | null;
   mode: RobotMode;
   nav_status: NavStatus;
+  /** True only after the adapter sees its navigation action servers. */
+  navigation_ready?: boolean | null;
+  /** Bounded native planner rejection, when the latest goal failed. */
+  nav_failure_reason?: string | null;
   goal: Point | null;
-  exploration_status?: "idle" | "starting" | "exploring" | "complete" | "blocked" | "stopped";
+  exploration_status?: "paused_teleop" | "idle" | "starting" | "exploring" | "waiting" | "locally_exhausted" | "complete" | "blocked" | "stopped";
+  exploration_reason?: string | null;
+  /** The waypoint being explored toward, while the planner can't route the robot there yet. */
+  exploration_goal?: { x: number; y: number; z?: number } | null;
+  peer_slam?: {
+    robot_id: string;
+    mission_id: string;
+    keyframes: number;
+    verified: number;
+    rejected: number;
+    by_peer: Record<string, number>;
+    /** Latest closure decisions (at most 100); absent from older peers. */
+    closures?: ClosureRecord[];
+    /** Every decision this run recorded, archived ones included. */
+    closure_total?: number;
+  } | null;
+  fleet_exploration_status?: "unknown" | "incomplete" | "complete";
+  /** Frontier reservation arbitration as the robot's own coordinator sees it. */
+  exploration_coordination?: ExplorationCoordination | null;
+  flight?: FlightTelemetry | null;
   home_pose?: (Point & { yaw: number }) | null;
   planned_path: Point[];
   /** Global planner route, usually the full route to the goal. */
   global_planned_path?: Point[];
   /** Local controller trajectory currently selected for execution. */
   local_planned_path?: Point[];
+  /**
+   * The placement that moved this robot's navigation-frame pose, goal and
+   * routes into the shared world frame; absent when it reports in that frame.
+   * `z` is absent from older servers and then reads as 0.
+   */
+  navigation_transform?: Pose;
+  /** The robot's current mapping authority; null while it has none or is offline. */
+  live_mapping?: LiveMapping | null;
   capabilities: Capability[];
   unattended_s: number;
   online: boolean;
@@ -75,7 +235,7 @@ export interface RobotState extends Stamps {
   footprint_radius?: number;
   /** Exact chassis polygon in base-frame metres, when the adapter provides it. */
   footprint?: Footprint | null;
-  /** Robot-side Wi-Fi measurement, sampled with this pose. */
+  /** Robot-side Wi-Fi or mesh measurement, sampled with this pose. */
   network?: {
     interface: string;
     quality_pct: number;
@@ -83,6 +243,15 @@ export interface RobotState extends Stamps {
     ssid?: string;
     bssid?: string;
     ping_ms?: number;
+    connected_to_base?: boolean;
+    hops?: number | null;
+    rate_mbps?: number | null;
+    reason?: string | null;
+    source?: string;
+  } | null;
+  comms_recovery?: {
+    state: string;
+    remaining_s?: number | null;
   } | null;
 }
 
@@ -123,12 +292,21 @@ export interface DetectionSample {
   t: number;
 }
 
+/** One contributing robot's local navigation-frame centroid for a reviewed object. */
+export interface DetectionRobotPosition {
+  x: number;
+  y: number;
+  count: number;
+}
+
 /** An object the operator confirmed onto the map. */
 export interface DetectionEntity {
   id: string;
   class: string;
   /** Mean of every accepted observation, not the most recent frame. */
   position: Point;
+  /** Per-robot local navigation-frame centroids for exact reprojection across views. */
+  robot_positions?: Record<string, DetectionRobotPosition>;
   /** Distinct viewpoints folded into the centroid — the meaningful count. */
   observations: number;
   /** Every frame the object appeared in, including repeats from one pose. */
@@ -146,6 +324,8 @@ export interface DetectionProposal {
   id: string;
   class: string;
   position: Point;
+  /** Per-robot local navigation-frame centroids for exact reprojection across views. */
+  robot_positions?: Record<string, DetectionRobotPosition>;
   observations: number;
   sightings: number;
   best_score: number;
@@ -172,28 +352,6 @@ export interface DetectionClass {
   min_score?: number;
 }
 
-export interface MapInfo {
-  resolution: number;
-  width: number;
-  height: number;
-  origin: Point;
-  seq: number;
-}
-
-export interface MapPatch {
-  type: 'map_patch';
-  seq: number;
-  resolution: number;
-  origin: Point;
-  width?: number;
-  height?: number;
-  x0: number;
-  y0: number;
-  w: number;
-  h: number;
-  /** base64(zlib(int8[])) row-major, -1 unknown / 0 free / 100 occupied */
-  data: string;
-}
 
 /** Incremental robot-local Wi-Fi quality grid; 255 means no sample. */
 export interface NetworkPatch {
@@ -212,23 +370,6 @@ export interface NetworkPatch {
   data: string;
 }
 
-export type CostmapKind = 'global' | 'local';
-
-/** Full read-only Nav2 planner-cost overlay, encoded top-down for canvas blitting. */
-export interface CostmapPatch {
-  type: 'costmap';
-  robot_id: string;
-  kind: CostmapKind;
-  seq: number;
-  resolution: number;
-  origin: Point;
-  width: number;
-  height: number;
-  frame_id?: string;
-  updated_at?: number;
-  /** base64(zlib(int8[])) top-down, -1 unknown / 0 free / 1..100 cost */
-  data: string;
-}
 
 export interface MapRegistration {
   score: number;
@@ -289,7 +430,7 @@ export interface CslamDisagreement {
 export interface MapStatus {
   mode: 'static' | 'auto' | 'cslam';
   reference: string | null;
-  transforms: Record<string, Pose>;
+  // Raster transforms are response provenance, never status fallback data.
   registrations: Record<string, MapRegistration>;
   global_members: string[];
   view_by_robot: Record<string, 'global' | 'local'>;
@@ -380,6 +521,12 @@ export interface AppSettings {
   detection_single_name?: string;
   detection_single_color?: string;
   detection_cross_class_merge?: boolean;
+  /** Debug override: bypass simulated multi-hop mesh limits and ground-station disconnects. */
+  comms_perfect_debug?: boolean;
+  /** Seconds a robot keeps exploring after losing ground-station link before returning to last link point. */
+  comms_disconnect_explore_s?: number;
+  /** Seconds a robot waits at the last connected point before heading home until reconnected. */
+  comms_reconnect_wait_s?: number;
   robots: RobotConnectionSettings[];
 }
 
@@ -389,6 +536,8 @@ export interface Alert {
   kind: 'unattended' | 'nav_failure' | 'adapter_disconnect' | 'stream_loss' | 'fault';
   robot_id: string | null;
   message: string;
+  /** The raw reason behind `message`, e.g. the planner's own words. */
+  detail?: string | null;
   t_wall: number;
   acknowledged: boolean;
 }
@@ -424,17 +573,33 @@ export interface SimReset {
   partial?: Record<string, Record<string, boolean>>;
   failed?: string[];
   timed_out?: boolean;
+  request_id?: string;
+  error?: string;
+}
+
+export interface SimResetSupervisorStatus {
+  version: 1;
+  supervisor_available?: boolean;
+  request_id?: string;
+  phase: 'idle' | 'accepted' | 'stopping' | 'starting' | 'verifying' | 'done' | 'failed' | 'legacy';
+  ok: boolean | null;
+  error?: string;
 }
 
 /* ---------- server → GUI ---------- */
 
+export type CommandResult = {
+  type: 'command_result'; command_id: string; robot_id: string; command: string;
+  request_id?: string | null;
+  outcome: 'accepted' | 'sent' | 'refused' | 'not_delivered'; reason: string;
+};
+
 export type ServerMessage =
+  | CommandResult
   | RobotState
-  | MapPatch
   | NetworkPatch
-  | CostmapPatch
   | { type: 'network_clear'; robot_id: string | null }
-  | { type: 'costmap_clear'; robot_id: string | null }
+  | { type: 'robot_map_reset'; robot_id: string; mission_id: string; map_epoch: number }
   | SessionState
   | { type: 'fleet_change'; robots: RobotState[] }
   | { type: 'detection'; detection: Detection }
@@ -442,25 +607,24 @@ export type ServerMessage =
   | { type: 'alert_clear'; id: string }
   | { type: 'settings_state'; settings: AppSettings }
   | ({ type: 'detection_review' } & DetectionReview)
-  | { type: 'slam_graph'; robot_id: string; graph: SlamGraph }
-  | SimReset
-  | { type: 'map_info'; info: MapInfo };
+  | SimReset;
 
 /* ---------- GUI → server ---------- */
 
 export type ClientMessage =
-  | { type: 'set_goal'; robot_id: string; payload: Point }
   | { type: 'cancel_goal'; robot_id: string }
   | { type: 'return_home'; robot_id: string }
-  | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number } }
+  | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number; vertical?: number } }
   | { type: 'select_robots'; robot_ids: string[] }
   | { type: 'switch_camera'; robot_id: string }
+  | { type: 'arm_camera_goal'; robot_id: string; armed: boolean }
   | { type: 'acknowledge_alert'; id: string }
   | { type: 'report_target'; robot_id: string; payload: Point }
   | { type: 'stop_all' }
   | { type: 'start_explore' | 'stop_explore'; robot_id: string }
   | { type: 'reset_sim' }
   | { type: 'body_command'; robot_id: string; action: string; height?: number }
+  | { type: 'flight_command'; robot_id: string; action: 'takeoff' | 'land' | 'resume_scouting' }
   | { type: 'detection_accept'; proposal_id: string }
   | { type: 'detection_ignore'; proposal_id: string }
   | { type: 'detection_merge'; proposal_id: string; entity_id: string }

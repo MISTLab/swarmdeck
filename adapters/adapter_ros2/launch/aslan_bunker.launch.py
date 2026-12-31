@@ -40,7 +40,6 @@ def generate_launch_description() -> LaunchDescription:
     imu_topic = LaunchConfiguration("imu_topic")
 
     ouster_share = Path(get_package_share_directory("ouster_ros"))
-    bunker_share = Path(get_package_share_directory("bunker_base"))
 
     ouster = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(ouster_share / "launch/driver.launch.py")),
@@ -151,10 +150,16 @@ def generate_launch_description() -> LaunchDescription:
             },
         ],
     )
+    # imuPreintegration.cpp broadcasts an unrotated dynamic map -> os_lidar edge
+    # on /tf (every 4th frame), which hijacks os_lidar's static parent
+    # (aslan_base_link -> os_sensor -> os_lidar) in running tf2 buffers and
+    # breaks peer_mapping and MGG scan lookups. SuperOdometry never subscribes
+    # to /tf, so remapping it off /tf keeps the TF tree single-parented.
     imu_preintegration = Node(
         package="super_odometry",
         executable="imu_preintegration_node",
         output="screen",
+        remappings=[("/tf", "/superodom/tf")],
         parameters=[
             superodom_config,
             {
@@ -164,12 +169,18 @@ def generate_launch_description() -> LaunchDescription:
         ],
         condition=IfCondition(start_imu),
     )
-    superodom = GroupAction(
+    vectornav_group = GroupAction(
         [
             SetParameter(name="use_sim_time", value=False),
             vectornav,
             vn_sensor_msgs,
             vectornav_tf,
+        ],
+        condition=IfCondition(start_vectornav),
+    )
+    superodom = GroupAction(
+        [
+            SetParameter(name="use_sim_time", value=False),
             feature_extraction,
             laser_mapping,
             imu_preintegration,
@@ -177,14 +188,30 @@ def generate_launch_description() -> LaunchDescription:
         condition=IfCondition(start_slam),
     )
 
-    bunker = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            str(bunker_share / "launch/bunker_base.launch.py")
-        ),
-        launch_arguments={
-            "port_name": can_interface,
-            "use_sim_time": "false",
-        }.items(),
+    bunker = Node(
+        package="bunker_base",
+        executable="bunker_base_node",
+        output="screen",
+        emulate_tty=True,
+        arguments=[
+            "--ros-args",
+            "--log-level",
+            "bunker:=warn",
+            "--log-level",
+            "bunker_base_node:=warn",
+        ],
+        parameters=[
+            {
+                "use_sim_time": False,
+                "port_name": can_interface,
+                "odom_frame": "odom",
+                "base_frame": "base_link",
+                "odom_topic_name": "odom",
+                "is_bunker_mini": True,
+                "simulated_robot": False,
+                "control_rate": 50,
+            }
+        ],
         condition=IfCondition(start_base),
     )
 
@@ -211,6 +238,7 @@ def generate_launch_description() -> LaunchDescription:
             # one of the Jetson's currently-down native CAN controllers.
             DeclareLaunchArgument("can_interface", default_value="can2"),
             ouster,
+            vectornav_group,
             superodom,
             bunker,
         ]

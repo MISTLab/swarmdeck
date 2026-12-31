@@ -1,0 +1,113 @@
+# SwarmDeck session config: five ground robots and one drone exploring the
+# DARPA SubT Finals world. The fleet exploration baseline: score a run with
+# tools/subt_ground_score.py (target: half the reachable floor in 20 minutes).
+#
+# Ground robots: five Bunkers (1.02 x 0.78 m), no Scout Mini, no Spot.
+# - Bunker is the only platform with completed single-robot SubT runs on the
+#   v2 planner (every 1robot_subt_*.yaml): its limits are the measured ones.
+# - Scout Mini is out: its 0.05 m climb limit cannot be held on MGG's 0.2 m
+#   ground grid, where SubT's lone 0.2 m rocks read as 0.09-0.11 m per cell,
+#   below the ramps' 0.12 m; 3 of its 4 robot-runs in the 6-robot trials
+#   tipped (25-60 deg) and were lost to the run and to Return Home, against
+#   none of the Bunkers' (MGG ros2/KNOWN_GAPS.md item 33, 2026-11-20).
+# - Spot (1.10 x 0.50 m) has no v2 SubT run: it would add an unmeasured
+#   platform without adding reach.
+# tests/deployment/test_fleet6_config.py checks this file.
+name: 6robot_subt_drone
+seed: 20260801
+world: subt_finals
+
+fleet:
+  # As 4robot_subt_finals.yaml: ground robots one at a time through the 3.3 m
+  # gate, the head of the group first (robot_0, robot_1, ..., robot_4). The
+  # drone is airborne at the fleet-wide Explore and leaves at once.
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 6
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_5: drone
+  floodlight: true
+  # Every robot, the drone included, as the single-robot baseline trials
+  # (tools/sim_trial.py --odometry drift): this scenario measures planning
+  # and coordination, not the estimator.
+  odometry: drift
+  lidar:
+    profile: os1_32
+  drone:
+    # MGG plans the drone: its aerial local planner's path, flown by
+    # swarmdeck_sim's drone_path_follower. (The default, ego, is the old path.)
+    planner: mgg
+    ego_commands: ordered
+    pad_exclusion_enabled: true
+    # No automatic return or landing, and an infinite battery: the drone
+    # flies until it is told to return home.
+    no_plan_return_s: 1000000000
+    no_plan_land_s: 1000000000
+    ego_down_land_s: 1000000000
+    battery:
+      flight_time_s: 1000000000
+      auto_relaunch: true
+
+map:
+  # The staging hangar: x -20 (back wall; a 0.57 m ledge from x -20.0) to
+  # -10.5 (front wall, with the 3.3 m gate at y = 0), walls at y = +-5.5 (a
+  # 0.52 m ledge from y -5.0). Two columns lined up with the gate and facing
+  # the tunnel (+x), the fifth ground robot behind the left column, the
+  # front row 2.0 m from the front wall. Every ground slot stands farther
+  # from the drone's pad than the pad's no-go reach (2.43 m for a Bunker)
+  # plus 0.6 m, the largest home-goal shift measured: with the front row at
+  # x -14.5, robot_3's slot stood 2.50 m off and its Return Home was refused
+  # as entering the pad zone once its home goal moved 0.21 m
+  # (fleet6-integ11-r1).
+  start_poses:
+    robot_0: {x: -13.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -13.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -15.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_3: {x: -15.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_4: {x: -17.0, y: 1.0, z: 0.15, yaw: 0.0}
+    # The drone's pad, as 5robot_subt_drone.yaml: 2.0 m from the back
+    # wall's ledge and from the side wall's, facing the gate at (-10.5, 0),
+    # and its take-off radius (1.755 m) clear of every ground robot's body.
+    # Nearer the walls (-18.2, -3.7) its take-off was refused: "the space
+    # above is not clear" (fleet6-integ12-r1).
+    robot_5: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # What `--odometry drift` means here: the odometry drifts as a real
+  # lidar-inertial odometry does, by about 0.2 % of the path (0.85 m measured
+  # at 400 m of the drive to the far branch). Its heading wanders as a random
+  # walk; the distance it measures is exact. Without this key the odometry
+  # is exact: the true motion from the start pose.
+  odometry_drift_percent: 0.2
+  # Six driving robots need more than this machine has (i5-13600K, 20
+  # threads; measured 2026-11-17: MGG 540-720 %, C-SLAM 400-610 %, sim 230 %,
+  # mapping 100 %, ARGoS 90 % of a core, 1440-1740 % in all at load 20-25),
+  # and the simulation then ran at 0.73-0.98 of real time, a different
+  # factor every minute. Paced at 0.7 it held 0.70 for eight minutes but
+  # 0.68-0.69 from minute 15 of twenty and 0.64-0.65 early in the Home phase
+  # (fleet6-integ4-r1): no margin. 0.6 is below the slowest minute seen; a
+  # twenty-minute run at 0.6 has not been made yet.
+  # A timer that counts wall seconds counts 0.6 simulated seconds for each
+  # (docs/operations/simulation-performance.md lists them).
+  realtime_factor: 0.6
+  # Unlimited range, no bandwidth cap: this scenario measures planning, not
+  # comms.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

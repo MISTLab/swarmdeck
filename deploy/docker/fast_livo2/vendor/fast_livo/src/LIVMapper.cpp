@@ -91,6 +91,7 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
   nh.param<bool>("imu/ba_bg_est_en", ba_bg_est_en, true);
 
   nh.param<double>("preprocess/blind", p_pre->blind, 0.01);
+  nh.param<double>("preprocess/max_ouster_point_time_s", p_pre->max_ouster_point_time_s, 0.0);
   nh.param<double>("preprocess/filter_size_surf", filter_size_surf_min, 0.5);
   nh.param<int>("preprocess/lidar_type", p_pre->lidar_type, AVIA);
   nh.param<int>("preprocess/scan_line", p_pre->N_SCANS, 6);
@@ -113,6 +114,10 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
   nh.param<bool>("publish/pub_effect_point_en", pub_effect_point_en, false);
   nh.param<bool>("publish/dense_map_en", dense_map_en, false);
   nh.param<int>("publish/path_max_poses", path_max_poses, 0);
+  nh.param<bool>("publish/odom_stamp_state_time", odom_stamp_state_time, false);
+  nh.param<bool>("common/reject_nonprogressing_lidar", reject_nonprogressing_lidar, false);
+  lidar_stamp_gate = StampGate(reject_nonprogressing_lidar);
+  odom_stamp_gate = StampGate(odom_stamp_state_time);
   nh.param<int>("common/max_img_buffer", max_img_buffer, 0);
   nh.param<int>("common/max_lidar_buffer", max_lidar_buffer, 0);
   nh.param<int>("common/max_imu_buffer", max_imu_buffer, 0);
@@ -755,14 +760,31 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstSharedPtr 
   if (!lidar_en) return;
   mtx_buffer.lock();
   // cout<<"got feature"<<endl;
+  PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
+  p_pre->process(msg, ptr);
+  // A rejected/all-invalid scan must not advance either stamp or enter the queue.
+  // sync_packages cannot consume a cloud with <= 1 point.
+  if (ptr->points.size() <= 1)
+  {
+    mtx_buffer.unlock();
+    return;
+  }
+  const double scan_begin = ros::toSec(msg->header.stamp);
+  const double scan_end =
+      scan_begin + (ptr->points.empty() ? 0.0 : ptr->points.back().curvature / double(1000));
+  if (!lidar_stamp_gate.accept(scan_begin, scan_end))
+  {
+    ROS_WARN("dropping a lidar scan at %.6f-%.6f: not after the previous scan (%lu dropped)",
+             scan_begin, scan_end, lidar_stamp_gate.rejected);
+    mtx_buffer.unlock();
+    return;
+  }
   if (ros::toSec(msg->header.stamp) < last_timestamp_lidar)
   {
     ROS_ERROR("lidar loop back, clear buffer");
     lid_raw_data_buffer.clear();
   }
   // ROS_INFO("get point cloud at time: %.6f", ros::toSec(msg->header.stamp));
-  PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-  p_pre->process(msg, ptr);
   lid_raw_data_buffer.push_back(ptr);
   lid_header_time_buffer.push_back(ros::toSec(msg->header.stamp));
   if (max_lidar_buffer > 0)
@@ -1354,7 +1376,16 @@ void LIVMapper::publish_odometry(const ros::Publisher &pubOdomAftMapped)
 {
   odomAftMapped.header.frame_id = "camera_init";
   odomAftMapped.child_frame_id = "aft_mapped";
-  odomAftMapped.header.stamp = ros::Time::now(); //.ros::Time()fromSec(last_timestamp_lidar);
+  if (!odom_stamp_gate.accept(LidarMeasures.last_lio_update_time,
+                              LidarMeasures.last_lio_update_time))
+  {
+    ROS_WARN("not publishing odometry at %.6f: not after the previous one (%lu withheld)",
+             LidarMeasures.last_lio_update_time, odom_stamp_gate.rejected);
+    return;
+  }
+  odomAftMapped.header.stamp = odom_stamp_state_time
+                                   ? ros::Time().fromSec(LidarMeasures.last_lio_update_time)
+                                   : ros::Time::now();
   set_posestamp(odomAftMapped.pose.pose);
 
   static tf::TransformBroadcaster br;

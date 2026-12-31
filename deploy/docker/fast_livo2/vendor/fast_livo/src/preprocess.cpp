@@ -299,6 +299,18 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstSharedPtr &
   pl_full.clear();
   pcl::PointCloud<ouster_ros::Point> pl_orig;
   pcl::fromROSMsg(*msg, pl_orig);
+  if (max_ouster_point_time_s > 0.0)
+  {
+    for (const auto &point : pl_orig.points)
+    {
+      if (static_cast<double>(point.t) > max_ouster_point_time_s * 1e9)
+      {
+        ROS_WARN("dropping Ouster scan: point time %.6f s exceeds %.6f s",
+                 point.t * 1e-9, max_ouster_point_time_s);
+        return;
+      }
+    }
+  }
   int plsize = pl_orig.size();
   pl_corn.reserve(plsize);
   pl_surf.reserve(plsize);
@@ -312,6 +324,10 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstSharedPtr &
 
     for (uint i = 0; i < plsize; i++)
     {
+      // Organized Ouster clouds carry NaN xyz for missing/out-of-range returns.
+      // A NaN passes `range < blind_sqr`; never pass it to a dense PCL cloud.
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+          !std::isfinite(pl_orig.points[i].z)) continue;
       double range =
           pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
       if (range < blind_sqr) continue;
@@ -336,6 +352,7 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstSharedPtr &
     {
       PointCloudXYZI &pl = pl_buff[j];
       int linesize = pl.size();
+      if (linesize < 2) continue;
       vector<orgtype> &types = typess[j];
       types.clear();
       types.resize(linesize);
@@ -361,6 +378,10 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstSharedPtr &
     {
       if (i % point_filter_num != 0) continue;
 
+      // Organized Ouster clouds carry NaN xyz for missing/out-of-range returns.
+      // A NaN passes `range < blind_sqr`; never pass it to a dense PCL cloud.
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+          !std::isfinite(pl_orig.points[i].z)) continue;
       double range =
           pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
 

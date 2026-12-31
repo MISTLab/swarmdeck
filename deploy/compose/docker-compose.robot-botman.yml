@@ -13,6 +13,32 @@
 x-ros-domain: &ros_domain "${BOTMAN_ROS_DOMAIN_ID:-17}"
 
 services:
+  # Onboard peer mapping (profile peer_mapping): botman's Swarm-SLAM peer and
+  # MOLA sidecar, with OAK-D Pro colorization and Bunker Mini self-mask
+  # defaulted so they cannot silently drop if an env file omits them.
+  peer_mapping:
+    extends:
+      file: docker-compose.robot-peer.yml
+      service: peer_mapping
+    profiles: [peer_mapping]
+    restart: unless-stopped
+    environment:
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_peer_eno1_interop.xml
+      SWARMDECK_HARDWARE_BOOT_ACK: "true"
+      SWARMDECK_COLOR_TOPIC: "${SWARMDECK_COLOR_TOPIC:-/oak/rgb/image_raw/compressed}"
+      SWARMDECK_DEPTH_TOPIC: "${SWARMDECK_DEPTH_TOPIC:-/oak/stereo/image_raw}"
+      SWARMDECK_COLOR_INFO_TOPIC: "${SWARMDECK_COLOR_INFO_TOPIC:-/oak/rgb/camera_info}"
+      SWARMDECK_COLOR_FRAME: "${SWARMDECK_COLOR_FRAME:-oak_rgb_camera_optical_frame}"
+      SWARMDECK_COLOR_FRAME_CONVENTION: "${SWARMDECK_COLOR_FRAME_CONVENTION:-optical}"
+      SWARMDECK_SELF_MASK_BOX: "${SWARMDECK_SELF_MASK_BOX:--0.73,0.41,-0.45,0.45,-0.53,0.35}"
+
+  peer_mola_mapping:
+    extends:
+      file: docker-compose.robot-peer.yml
+      service: peer_mola_mapping
+    profiles: [peer_mapping]
+    restart: unless-stopped
+
   # Planner and PCI stay onboard; only operator commands cross the fleet link.
   mgg:
     build:
@@ -24,11 +50,18 @@ services:
     environment:
       ROS_DOMAIN_ID: *ros_domain
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
-      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_jazzy_humble_interop.xml
+      SWARMDECK_PEER_DDS_PROFILE: /app/swarmdeck/deploy/dds/fastdds_peer_eno1_interop.xml
       SWARMDECK_ROBOT_ID: botman_0
       SWARMDECK_ROBOT_CONFIG: /app/swarmdeck/adapters/adapter_ros2/config/bunker.yaml
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:-}"
+      SWARMDECK_PEER_NAMES: '${SWARMDECK_PEER_NAMES:-["botman_0"]}'
+      SWARMDECK_PEER_DOMAIN_ID: "${SWARMDECK_PEER_DOMAIN_ID:-}"
+      SWARMDECK_MAPS_ROOT: /maps
+      SWARMDECK_PLANNER_RESOLUTION_M: "${SWARMDECK_PLANNER_RESOLUTION_M:-}"
     volumes:
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - onboard_peer_maps:/maps:ro
     command:
       - bash
       - -lc
@@ -55,7 +88,9 @@ services:
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
     environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - bash
       - -c
@@ -104,10 +139,10 @@ services:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
       # Raises the FastDDS shared-memory segment from its 512 KiB default to
-      # 16 MB. A 1.57 MB /ouster/points sample does not fit the default, which
-      # held the cloud to 2-5 Hz against a configured 10 Hz and starved
-      # SuperOdometry with it. See deploy/dds/fastdds_large_data.xml.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      # 16 MB and confines single-robot UDPv4 traffic to 127.0.0.1 so SPDP
+      # multicast never floods the ad-hoc mesh (eno1) or Ouster VLAN (eno1.2).
+      # See deploy/dds/fastdds_local_large_data.xml.
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     volumes:
       - /dev:/dev
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
@@ -129,7 +164,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/ouster/points'
@@ -158,6 +193,7 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     volumes:
       # /dev/vectornav is a udev symlink to ttyUSB0; the whole of /dev is bound
       # so the link resolves inside the container.
@@ -170,8 +206,10 @@ services:
       - /app/swarmdeck/adapters/adapter_ros2/launch/botman_vectornav.launch.py
     restart: unless-stopped
 
+  # Botman's odometry (/laser_odometry): UltraFusion (swarmdeck-ultrafusion:local)
+  # or SuperOdometry (bunker_super_odom:dev), selected by BOTMAN_ODOMETRY_BACKEND.
   slam:
-    image: bunker_super_odom:dev
+    image: ${BOTMAN_ODOMETRY_IMAGE:-swarmdeck-ultrafusion:local}
     container_name: swarmdeck-botman-slam
     network_mode: host
     ipc: host
@@ -180,11 +218,17 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      LD_LIBRARY_PATH: "/usr/local/lib:${LD_LIBRARY_PATH:-}"
       # Raises the FastDDS shared-memory segment from its 512 KiB default to
-      # 16 MB. A 1.57 MB /ouster/points sample does not fit the default, which
-      # held the cloud to 2-5 Hz against a configured 10 Hz and starved
-      # SuperOdometry with it. See deploy/dds/fastdds_large_data.xml.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      # 16 MB and confines single-robot UDPv4 traffic to 127.0.0.1.
+      # See deploy/dds/fastdds_local_large_data.xml.
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      BOTMAN_ODOMETRY_BACKEND: ${BOTMAN_ODOMETRY_BACKEND:-ultrafusion}
+      BOTMAN_ULTRAFUSION_MODE: ${BOTMAN_ULTRAFUSION_MODE:-lvwio}
+      BOTMAN_SUPERODOM_CONFIG: ${BOTMAN_SUPERODOM_CONFIG:-botman_superodom.yaml}
+      BOTMAN_SUPERODOM_CALIB: ${BOTMAN_SUPERODOM_CALIB:-botman_superodom_calibration.yaml}
     depends_on:
       lidar:
         condition: service_healthy
@@ -194,28 +238,17 @@ services:
       - /dev:/dev
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/docker/ultrafusion:/uf_cfg:ro
     command:
       - bash
-      - -c
-      - >-
-        export LD_LIBRARY_PATH=/usr/local/lib:$${LD_LIBRARY_PATH:-} &&
-        . /workspace/install/setup.bash 2>/dev/null || true &&
-        ros2 launch
-        /app/swarmdeck/adapters/adapter_ros2/launch/botman_bunker.launch.py
-        start_base:=false
-        start_lidar:=false
-        start_slam:=true
-        start_imu:=true
-        start_vectornav:=false
-        imu_topic:=/vectornav/imu
-        config_file:=/app/swarmdeck/adapters/adapter_ros2/config/${BOTMAN_SUPERODOM_CONFIG:-botman_superodom.yaml}
-        calibration_file:=/app/swarmdeck/adapters/adapter_ros2/config/${BOTMAN_SUPERODOM_CALIB:-botman_superodom_calibration.yaml}
+      - /app/swarmdeck/adapters/adapter_ros2/launch/botman_odometry.sh
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
+          . /uf_ws/install/setup.sh 2>/dev/null || true &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/laser_odometry'
       interval: 20s
@@ -236,9 +269,14 @@ services:
     network_mode: host
     ipc: host
     privileged: true
+    environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     volumes:
       - /dev:/dev
       - ${BOTMAN_WORKSPACE:-/ssd/mist_ws}:/workspace:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
       # RGBD by default, which is what lets duck detections become map
       # markers; see botman_oak_rgbd.yaml for the USB/CPU bandwidth it costs
       # and what remains unverified about it. `BOTMAN_OAK_PARAMS=botman_oak_rgb.yaml`
@@ -282,9 +320,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -323,20 +364,23 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
       - tf2_ros
       - static_transform_publisher
       - --x
-      - "${BOTMAN_OUSTER_X:-0.16}"
+      - "${BOTMAN_OUSTER_X:-0.0}"
       - --y
       - "${BOTMAN_OUSTER_Y:-0.0}"
       - --z
-      - "${BOTMAN_OUSTER_Z:-0.244}"
+      - "${BOTMAN_OUSTER_Z:--0.03618}"
       - --qx
       - "0"
       - --qy
@@ -375,9 +419,12 @@ services:
         condition: service_started
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -420,7 +467,7 @@ services:
       # took the whole robot off the dashboard: no telemetry, no map, no camera,
       # and — the part that matters — no teleop. A detector that cannot reach
       # Ultralytics to fetch its weights on a site with no internet never
-      # reports healthy, and a bt_navigator that will not reach `active` never
+      # reports healthy, and a controller_server that will not reach `active` never
       # does either. "Nav2 won't come up, drive it manually" is exactly the
       # fallback that gate foreclosed.
       #
@@ -453,11 +500,11 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       SWARMDECK_DETECTOR_URL: http://127.0.0.1:8091
       # The adapter also consumes full clouds; use the same SHM budget as SLAM.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
-      SWARMDECK_ODOMETRY_BACKEND: ${BOTMAN_ODOMETRY_BACKEND:-superodometry}
-      LD_LIBRARY_PATH: "/workspace/install/bunker_msgs/lib:/workspace/install/super_odometry_msgs/lib:${LD_LIBRARY_PATH:-}"
-      PYTHONPATH: "/workspace/install/bunker_msgs/local/lib/python3.10/dist-packages:/workspace/install/super_odometry_msgs/local/lib/python3.10/dist-packages:/app/swarmdeck/adapters/protocol:/app/swarmdeck:/app/adapters/protocol:/app"
-      AMENT_PREFIX_PATH: "/workspace/install/bunker_msgs:/workspace/install/super_odometry_msgs:/opt/ros/humble"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
+      SWARMDECK_ODOMETRY_BACKEND: ${BOTMAN_ODOMETRY_BACKEND:-ultrafusion}
+      LD_LIBRARY_PATH: "/workspace/install/bunker_msgs/lib:/workspace/install/super_odometry_msgs/lib:/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH:-}"
+      PYTHONPATH: "/workspace/install/bunker_msgs/local/lib/python3.10/dist-packages:/workspace/install/super_odometry_msgs/local/lib/python3.10/dist-packages:/app/swarmdeck/adapters/protocol:/app/swarmdeck:/app/adapters/protocol:/app:/opt/swarmdeck-mgg-msgs/local/lib/python3.10/dist-packages:/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages"
+      AMENT_PREFIX_PATH: "/workspace/install/bunker_msgs:/workspace/install/super_odometry_msgs:/opt/swarmdeck-mgg-msgs:/opt/ros/humble"
     command:
       - python3
       - /app/swarmdeck/adapters/adapter_ros2/adapter_ros2.py
@@ -512,6 +559,7 @@ services:
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - python3
       - /app/swarmdeck/adapters/media/ros2_rtsp.py
@@ -531,7 +579,7 @@ services:
       - "${VIDEO_HEIGHT:-480}"
     restart: unless-stopped
 
-  # SuperOdometry publishes /laser_odometry but not map -> base TF. Despite
+  # SuperOdometry publishes /laser_odometry but not continuous odometry -> base TF. Despite
   # naming os_lidar as the message child, its pose is the physical-forward
   # frame; botman.launch.py adds the measured pi-yaw edge to raw os_lidar.
   # Keep one bridge independent of Nav2 so costmaps still get a pose if Nav2
@@ -544,9 +592,12 @@ services:
       - slam
     network_mode: host
     ipc: host
+    volumes:
+      - ${ROBOT_REPO:-/ssd/swarmdeck}/deploy/dds:/app/swarmdeck/deploy/dds:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml
     command:
       - ros2
       - run
@@ -558,19 +609,21 @@ services:
       - -p
       - odom_topic:=/laser_odometry
       - -p
-      - parent_frame:=map
+      - navigation_frame:=map
       - -p
       - child_frame:=botman_base_link
       - -p
-      - planar:=true
+      - planar:=false
       - -p
-      - use_receive_time:=true
+      - use_receive_time:=${BOTMAN_ODOM_TF_RECEIVE_TIME:-false}
+    healthcheck:
+      disable: true
     restart: unless-stopped
 
   # Reuses swarmdeck_ros/src/swarmdeck_nav, with Botman-specific frames,
   # odometry and Ouster scan configuration. Nav2 writes only cmd_vel_nav;
   # the adapter remains the sole publisher to the real Bunker /cmd_vel and
-  # relays autonomy only while its NavigateToPose goal is active.
+  # relays autonomy only while its FollowPath goal is active.
   nav2:
     build:
       context: ../..
@@ -592,7 +645,7 @@ services:
       ROS_DOMAIN_ID: *ros_domain
       # footprint_cloud_to_scan reads the 1.57 MB /ouster/points RELIABLE, so it
       # needs the same enlarged segment as the writer. See the lidar service.
-      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_local_large_data.xml
     command:
       - ros2
       - launch
@@ -609,11 +662,11 @@ services:
       test:
         - CMD-SHELL
         - >-
-          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_udp_only.xml &&
+          export FASTRTPS_DEFAULT_PROFILES_FILE=/app/swarmdeck/deploy/dds/fastdds_local_udp_only.xml &&
           . /opt/ros/humble/setup.sh &&
           . /nav_ws/install/setup.sh &&
-          timeout --signal=SIGINT --kill-after=1s 4s ros2 action list | grep -qx '/botman_0/navigate_to_pose' &&
-          timeout --signal=SIGINT --kill-after=1s 4s ros2 lifecycle get /botman_0/bt_navigator | grep -q '^active'
+          timeout --signal=SIGINT --kill-after=1s 4s ros2 action list | grep -qx '/botman_0/follow_path' &&
+          timeout --signal=SIGINT --kill-after=1s 4s ros2 lifecycle get /botman_0/controller_server | grep -q '^active'
       interval: 20s
       timeout: 12s
       retries: 12
@@ -622,3 +675,4 @@ services:
 
 volumes:
   duck_detector_models:
+  onboard_peer_maps:

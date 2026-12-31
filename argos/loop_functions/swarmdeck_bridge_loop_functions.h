@@ -24,15 +24,19 @@
 #include <argos3/core/utility/math/quaternion.h>
 #include <argos3/core/utility/math/vector3.h>
 
+#include "realtime_pacer.h"
+
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 class CSwarmdeckRobotController;
+class CSwarmdeckMeshMedium;
 
 namespace argos {
    class CComposableEntity;
+   class CDroneFlightSystemEntity;
    class CEmbodiedEntity;
 }
 
@@ -46,6 +50,7 @@ public:
    virtual ~CSwarmdeckBridgeLoopFunctions() {}
 
    virtual void Init(TConfigurationNode& t_tree) override;
+   virtual void PreStep() override;
    virtual void PostStep() override;
    virtual void Reset() override;
    virtual void Destroy() override;
@@ -56,6 +61,7 @@ private:
    void SendAll(const void* pt_data, size_t un_size);
    void RecvAll(void* pt_data, size_t un_size);
    void Append(const void* pt_data, size_t un_size);
+   void AppendMesh();
    bool HasDataToRead();
 
    void HandleCommands(UInt32 un_tick);
@@ -78,12 +84,21 @@ private:
     * `speed` attribute does this), and an unpaced run either sprints away
     * from the video or crawls behind it. */
    Real m_fRealtimeFactor = 1.0;
-   std::chrono::steady_clock::time_point m_tStart;
-   bool m_bStarted = false;
+   swarmdeck::RealtimePacer m_cPacer;
+
+   struct SPatrol {
+      CEmbodiedEntity* Body;
+      CVector3 Start;
+      CVector3 Delta;
+      Real Step;
+      Real Fraction = 0.0;
+   };
+   std::vector<SPatrol> m_vecPatrols;
 
    std::vector<std::string> m_vecRobotIds;
    std::vector<CSwarmdeckRobotController*> m_vecControllers;
    std::vector<CEmbodiedEntity*> m_vecEmbodiedEntities;
+   std::vector<CDroneFlightSystemEntity*> m_vecFlightSystems;
    std::vector<CVector3> m_vecInitialPositions;
    std::vector<CQuaternion> m_vecInitialOrientations;
 
@@ -98,6 +113,7 @@ private:
    bool m_bHavePrevPose = false;
    UInt32 m_unPrevTick = 0;
 
+   CSwarmdeckMeshMedium* m_pcMesh = nullptr;
    std::vector<UInt8> m_vecSendBuffer;
 };
 

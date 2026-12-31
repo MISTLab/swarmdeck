@@ -473,3 +473,188 @@ def test_cross_class_merge_suppresses_across_classes():
     outcome, target = s.observe("robot_1", "disc_cone", 4.1, 4.05, 0.8)
     assert outcome == "suppressed"
     assert target is None
+
+
+def test_reproject_moves_pre_merge_sightings_and_ignore_zones_into_cslam_component():
+    """Sightings recorded before C-SLAM merges robots move cleanly once aligned."""
+    s = store()
+    # Botman sees a filament spool in its local frame before C-SLAM merges it.
+    _, prop = s.observe(
+        "botman_0",
+        "filament_spool",
+        8.465,
+        -1.208,
+        0.79,
+        local_position=(8.465, -1.208),
+    )
+    entity = s.accept(prop.id)
+    assert entity is not None
+    assert entity.as_dict()["robot_positions"] == {
+        "botman_0": {"x": 8.465, "y": -1.208, "count": 1}
+    }
+
+    # An ignored false positive also carries its local coordinates.
+    _, junk = s.observe(
+        "botman_0",
+        "wooden_block",
+        2.0,
+        0.0,
+        0.5,
+        local_position=(2.0, 0.0),
+    )
+    assert s.ignore(junk.id) is True
+
+    # C-SLAM merges botman_0 into aslan_0's component (measured live on benchbot).
+    yaw_b = math.radians(122.51)
+    transforms = {
+        "aslan_0": (-0.024, 0.022, math.radians(0.46)),
+        "botman_0": (7.734, -17.496, yaw_b),
+    }
+    assert s.reproject(transforms) is True
+
+    c, sn = math.cos(yaw_b), math.sin(yaw_b)
+    exp_x = 7.734 + 8.465 * c - (-1.208) * sn
+    exp_y = -17.496 + 8.465 * sn + (-1.208) * c
+    assert math.isclose(entity.acc.x, exp_x, abs_tol=1e-6)
+    assert math.isclose(entity.acc.y, exp_y, abs_tol=1e-6)
+
+    # Ignore zone moved with the transform, suppressing at the merged coordinate.
+    ign_x = 7.734 + 2.0 * c
+    ign_y = -17.496 + 2.0 * sn
+    outcome, _ = s.observe("aslan_0", "wooden_block", ign_x, ign_y, 0.6)
+    assert outcome == "suppressed"
+
+    # Persistence round-trips by_robot and ignore-zone local coordinates.
+    restored = store()
+    restored.load_dict(s.to_dict())
+    re_entity = restored.entities[entity.id]
+    assert re_entity.as_dict()["robot_positions"] == {
+        "botman_0": {"x": 8.465, "y": -1.208, "count": 1}
+    }
+    assert restored.reproject({"botman_0": (1.0, 2.0, 0.0)}) is True
+    assert math.isclose(re_entity.acc.x, 9.465, abs_tol=1e-6)
+    assert math.isclose(re_entity.acc.y, 0.792, abs_tol=1e-6)
+
+
+def test_state_detection_position_uses_cslam_component_transform(monkeypatch):
+    """Real C-SLAM robots absent from map_service.transforms project via T_component_navigation."""
+    import asyncio
+    from swarmdeck_server.api import state
+    from swarmdeck_server.fleet.registry import Robot
+
+    def se3_planar(tx: float, ty: float, yaw: float) -> list[list[float]]:
+        c, sn = math.cos(yaw), math.sin(yaw)
+        return [
+            [c, -sn, 0.0, tx],
+            [sn, c, 0.0, ty],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "m-live")
+    old_robots = dict(state.registry.robots)
+    old_transforms = dict(state.map_service.transforms)
+    old_review = state.review_store.to_dict()
+    old_dets = dict(state._detections)
+    old_local = dict(state._detection_local_positions)
+    old_last = dict(state._last_detection_transforms)
+    old_applied = dict(state._applied_detection_transforms)
+    try:
+        state.registry.robots.clear()
+        state.map_service.transforms.clear()
+        state.review_store.reset()
+        state._detections.clear()
+        state._detection_local_positions.clear()
+        state._last_detection_transforms.clear()
+        state._applied_detection_transforms.clear()
+
+        aslan = Robot(robot_id="aslan_0", adapter="ros2", coordinate_frame="local")
+        botman = Robot(robot_id="botman_0", adapter="ros2", coordinate_frame="local")
+        aslan.live_mapping = {
+            "mission_id": "m-live",
+            "component_id": "component:merged",
+            "T_component_navigation": se3_planar(-0.024, 0.022, math.radians(0.46)),
+        }
+        # Before merge: botman is in its own component at identity.
+        botman.live_mapping = {
+            "mission_id": "m-live",
+            "component_id": "component:botman_solo",
+            "T_component_navigation": se3_planar(0.0, 0.0, 0.0),
+        }
+        state.registry.robots["aslan_0"] = aslan
+        state.registry.robots["botman_0"] = botman
+
+        # Botman observes an object in local coords before merge.
+        raw_local = {"x": 7.975, "y": -2.807}
+        pre_pos = state.detection_position("botman_0", raw_local)
+        assert pre_pos is not None
+        assert math.isclose(pre_pos["x"], 7.975, abs_tol=1e-6)
+        assert math.isclose(pre_pos["y"], -2.807, abs_tol=1e-6)
+        _, prop = state.review_store.observe(
+            "botman_0",
+            "disc_cone",
+            pre_pos["x"],
+            pre_pos["y"],
+            0.8,
+            local_position=(raw_local["x"], raw_local["y"]),
+        )
+        entity = state.review_store.accept(prop.id)
+
+        # C-SLAM merges botman into aslan's component.
+        yaw_b = math.radians(122.51)
+        botman.live_mapping = {
+            "mission_id": "m-live",
+            "component_id": "component:merged",
+            "T_component_navigation": se3_planar(7.734, -17.496, yaw_b),
+        }
+        moved = asyncio.run(state.sync_detection_transforms())
+        assert moved is True
+
+        post_pos = state.detection_position("botman_0", raw_local)
+        assert post_pos is not None
+        assert math.isclose(post_pos["x"], 5.815, abs_tol=0.01)
+        assert math.isclose(post_pos["y"], -9.263, abs_tol=0.01)
+        assert math.isclose(entity.acc.x, post_pos["x"], abs_tol=1e-6)
+        assert math.isclose(entity.acc.y, post_pos["y"], abs_tol=1e-6)
+
+        # Aslan sees the same object from its own frame -> lands within 0.2 m and folds!
+        aslan_pos = state.detection_position("aslan_0", {"x": 5.791, "y": -9.1})
+        assert aslan_pos is not None
+        outcome, target = state.review_store.observe(
+            "aslan_0",
+            "disc_cone",
+            aslan_pos["x"],
+            aslan_pos["y"],
+            0.85,
+            local_position=(5.791, -9.1),
+        )
+        assert outcome == "folded"
+        assert target is entity
+        assert entity.acc.robots == {"aslan_0", "botman_0"}
+
+        # Single-robot component with a surveyed map_service placement keeps its
+        # deployment-composite transform until merged with a peer.
+        solo = Robot(robot_id="robot_0", adapter="sim", coordinate_frame="local")
+        solo.live_mapping = {
+            "mission_id": "m-live",
+            "component_id": "component:r0_solo",
+            "T_component_navigation": se3_planar(0.0, 0.0, 0.0),
+        }
+        state.registry.robots["robot_0"] = solo
+        state.map_service.set_transform("robot_0", -9.0, 0.0, 0.0)
+        solo_pos = state.detection_position("robot_0", {"x": 1.0, "y": 2.0})
+        assert solo_pos == {"x": -8.0, "y": 2.0}
+    finally:
+        state.registry.robots.clear()
+        state.registry.robots.update(old_robots)
+        state.map_service.transforms.clear()
+        state.map_service.transforms.update(old_transforms)
+        state.review_store.load_dict(old_review)
+        state._detections.clear()
+        state._detections.update(old_dets)
+        state._detection_local_positions.clear()
+        state._detection_local_positions.update(old_local)
+        state._last_detection_transforms.clear()
+        state._last_detection_transforms.update(old_last)
+        state._applied_detection_transforms.clear()
+        state._applied_detection_transforms.update(old_applied)

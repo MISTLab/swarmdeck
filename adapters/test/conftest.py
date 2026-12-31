@@ -31,7 +31,14 @@ class _Cv2Stub:
 
     @staticmethod
     def cvtColor(frame, code):
-        return frame
+        """The three conversions image_to_bgr uses, with OpenCV's channel order."""
+        if code == _Cv2Stub.COLOR_RGB2BGR:
+            return np.ascontiguousarray(frame[..., ::-1])
+        if code == _Cv2Stub.COLOR_RGBA2BGR:
+            return np.ascontiguousarray(frame[..., 2::-1])
+        if code == _Cv2Stub.COLOR_BGRA2BGR:
+            return np.ascontiguousarray(frame[..., :3])
+        raise NotImplementedError(f"cv2 stub has no conversion {code}")
 
     @staticmethod
     def imencode(ext, frame, params=None):
@@ -56,6 +63,8 @@ STUBBED_ROS_MODULES = [
     "geometry_msgs.msg",
     "nav_msgs",
     "nav_msgs.msg",
+    "rosgraph_msgs",
+    "rosgraph_msgs.msg",
     "nav2_msgs",
     "nav2_msgs.action",
     "nav2_msgs.srv",
@@ -70,8 +79,8 @@ STUBBED_ROS_MODULES = [
     # Not imported at module scope — the SLAM reset resolves whichever back end
     # is running through importlib. Stubbed anyway, because without them that
     # lookup silently finds nothing and the reset "fails" for the wrong reason.
-    "slam_toolbox",
-    "slam_toolbox.srv",
+    "peer_slam",
+    "peer_slam.srv",
     "std_srvs",
     "std_srvs.srv",
 ]
@@ -83,12 +92,25 @@ def sim_module():
     saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES}
     for name in STUBBED_ROS_MODULES:
         sys.modules[name] = MagicMock()
+        # Real attributes survive monkeypatch teardown across module-scoped tests.
+        if name == "action_msgs.msg":
+            sys.modules[name].GoalStatus = type(
+                "GoalStatus",
+                (),
+                {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6},
+            )
+        elif name == "rclpy.node":
+            sys.modules[name].Node = type("Node", (), {})
+        elif name == "geometry_msgs.msg":
+            sys.modules[name].Twist = MagicMock()
     sys.path.insert(0, str(REPO / "adapters" / "adapter_sim"))
     try:
         yield importlib.import_module("adapter_sim")
     finally:
         sys.path.remove(str(REPO / "adapters" / "adapter_sim"))
-        for name in ("adapter_sim", "sim_cslam", "sim_reset"):
+        # drone_bridge subclasses adapter_sim.RobotBridge (possibly a test's
+        # stand-in for it), so it goes with the module it was built on.
+        for name in ("adapter_sim", "sim_cslam", "drone_bridge"):
             sys.modules.pop(name, None)
         for name, value in saved.items():
             if value is None:
