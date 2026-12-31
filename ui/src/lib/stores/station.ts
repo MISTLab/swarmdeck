@@ -111,15 +111,23 @@ export function connect(code: string, report: (message: string) => void) {
   let queue = Promise.resolve();
   const pending: Array<{ seq: number; kind: string; data: unknown; utc: number; ms: number }> = [];
   async function send(path: string, data: unknown) {
-    const response = await fetch('http://127.0.0.1:' + port + path, {
-      method: 'POST', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(4000),
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    if (response.status === 403) throw new PairingExpired();
-    if (response.status === 400) throw new EventRejected();
-    if (!response.ok) throw Error('Station rejected request');
-    return response.json();
+    // Retry only initial verification when the gateway signals a temporary
+    // telemetry gap. Never replay a command or replace a rejected pairing.
+    const retries = path === '/status' && !trialId ? 2 : 0;
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch('http://127.0.0.1:' + port + path, {
+        method: 'POST', redirect: 'error', credentials: 'same-origin', signal: AbortSignal.timeout(4000),
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      if (response.ok) return response.json();
+      if (response.status === 403) throw new PairingExpired();
+      if (response.status === 400) throw new EventRejected();
+      if (attempt >= retries || response.status !== 503 || response.headers.get('Retry-After') !== '1') {
+        throw Error('Station rejected request');
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
   }
   // A lost response may follow a committed write. Retry the original event
   // unchanged, in order, and retain it until a later poll can confirm the ack.

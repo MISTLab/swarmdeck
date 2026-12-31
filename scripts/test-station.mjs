@@ -40,11 +40,15 @@ try {
   await request('start',{},admin,dashboard,403);
   await request('status',{},key,'http://localhost:8080',403);
   const native = globalThis.fetch;
-  let replay, receiptAttempts=0;
+  let replay, receiptAttempts=0, initialProbes=0;
   globalThis.fetch = async (input,options) => {
     if (typeof input==='string' && options?.redirect==='error') {
       options.headers.Origin=dashboard;
       assert.equal(options.credentials, 'same-origin');
+      if (input.endsWith('/status') && options.headers.Authorization==='Bearer '+key &&
+          ++initialProbes===1) {
+        return new Response(null,{status:503,headers:{'Retry-After':'1'}});
+      }
       const response=await native(input,options);
       if(input.endsWith('/receipt') && ++receiptAttempts===1) throw Error('Lost final response');
       if(input.endsWith('/event') && !replay) {
@@ -61,6 +65,7 @@ try {
   const station=connect(' '+url.port+'.'+key+'\n',e=>errors.push(e));
   setRecorder(station.record);
   assert.equal((await station.status()).phase,'ready');
+  assert.equal(initialProbes,2);
   const image=new Blob([Uint8Array.from([255,216,255,217])],{type:'image/jpeg'});
   const signal=new AbortController().signal;
   await station.mirror(image,signal); // Must not POST to the ready station.
