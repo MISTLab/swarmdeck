@@ -14,6 +14,11 @@ Without `--benchbot`, the gateway connects to an existing online simulated fleet
 
 ## Interpreting interruptions
 
+The gateway uses `GET /api/fleet?identity_only=true` to verify online
+adapters and mission IDs. It keeps every fleet member in the check and
+omits path and loop-closure histories. The default endpoint still returns
+full telemetry. A compact response provides no map accuracy evidence.
+
 A temporary loss of simulator verification pauses access to fleet resources
 (HTTP 503, retry after one second). The gateway still checks identity and
 freshness before forwarding a command. A different fleet, mission or

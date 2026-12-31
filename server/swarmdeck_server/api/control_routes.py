@@ -67,8 +67,22 @@ async def put_settings(request: Request) -> dict[str, Any]:
     return message
 
 
-async def get_fleet() -> dict[str, Any]:
-    return {"robots": state.fleet_snapshot()}
+async def get_fleet(*, identity_only: bool = False) -> dict[str, Any]:
+    robots = state.fleet_snapshot()
+    if not identity_only:
+        return {"robots": robots}
+    # Keep every member, including offline or unqualified ones. A supervisor
+    # must be able to reject a mixed fleet without downloading paths and
+    # accumulated closure histories on each identity check.
+    identities = []
+    for robot in robots:
+        identity = {k: robot.get(k) for k in ("robot_id", "adapter", "online")}
+        for source in ("live_mapping", "peer_slam"):
+            value = robot.get(source)
+            if isinstance(value, dict):
+                identity[source] = {k: value[k] for k in ("mission_id",) if k in value}
+        identities.append(identity)
+    return {"robots": identities}
 
 
 async def delete_fleet_robot(robot_id: str) -> dict[str, Any]:

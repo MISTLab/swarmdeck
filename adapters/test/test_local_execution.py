@@ -1208,19 +1208,25 @@ def test_turn_on_the_spot_is_driven_here(local_rig):
     assert bridge.pub_cmd.publish.call_count == published
 
 
-def test_turn_on_the_spot_that_never_gets_round_fails(local_rig):
+def test_turn_on_the_spot_that_never_gets_round_fails(local_rig, monkeypatch):
     bridge, executor, _ = local_rig
+    now = 100.0
+    monkeypatch.setattr("adapters.local_execution.time", NS(monotonic=lambda: now))
     begin(local_rig)
     yaw = [0.0]
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": yaw[0]}
     bridge.pub_cmd = Mock()
     executor.on_local_path(turn_wire(executor, -1.0))
-    executor.tick(time.monotonic())
+    executor.tick(now)
     assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.85
-    start = time.monotonic()
-    for tenth in range(1, 160):  # The turn's 15 s, seen pass.
-        yaw[0] = (tenth % 3) * 0.5  # Slipping the other way: moving, never turned.
-        executor.tick(start + tenth * 0.1)
+    # Exact eighths keep the two-second motion window at 16 steps. With
+    # tenths it could span 21 steps, seven full cycles of this slipping
+    # pose, triggering blocked recovery before the turn timeout.
+    for step in range(1, 121):
+        assert executor.active and executor.path is not None
+        yaw[0] = (step % 3) * 0.5  # Slipping the other way: moving, never turned.
+        now += 0.125
+        executor.tick(now)
     assert bridge.nav_status == "failed" and not executor.active
     assert executor.reason == "turn on the spot timed out"
 

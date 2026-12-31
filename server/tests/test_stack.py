@@ -50,6 +50,39 @@ def _cfg(monkeypatch, tmp_path):
     app_module._alerts.clear()
 
 
+def test_compact_fleet_retains_every_identity_and_conflicting_mission(monkeypatch):
+    from swarmdeck_server.api import state
+
+    robots = [
+        dict(
+            robot_id="robot_0",
+            adapter="adapter_sim/1",
+            online=True,
+            live_mapping=dict(mission_id="a", pose={"x": 1}),
+            peer_slam=dict(mission_id="b", closures=["x"] * 2000),
+        ),
+        dict(robot_id="other", adapter="hardware", online=False),
+    ]
+    monkeypatch.setattr(state, "fleet_snapshot", lambda: robots)
+    with TestClient(app) as client:
+        full = client.get("/api/fleet")
+        short = client.get("/api/fleet?identity_only=true")
+        assert short.status_code == 200
+        assert short.json()["robots"] == [
+            dict(
+                robot_id="robot_0",
+                adapter="adapter_sim/1",
+                online=True,
+                live_mapping=dict(mission_id="a"),
+                peer_slam=dict(mission_id="b"),
+            ),
+            robots[1],
+        ]
+        assert len(short.content) < len(full.content)
+        assert full.json() == client.get("/api/fleet").json() == {"robots": robots}
+        assert client.get("/api/fleet?identity_only=bad").status_code == 422
+
+
 def test_registry_preserves_capabilities_frame_and_footprint():
     reg = Registry()
     footprint = [[0.5, 0.3], [0.5, -0.3], [-0.5, -0.3], [-0.5, 0.3]]

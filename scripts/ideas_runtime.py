@@ -36,6 +36,7 @@ def command(action):
 
 # Transport freshness bounds for a pretest, independent of mission rules.
 FRESH = 2.0
+FLEET_IDENTITY = "/api/fleet?identity_only=true"
 
 
 class Runtime:
@@ -74,7 +75,7 @@ class Runtime:
                 started = self.clock()
                 try:
                     data = (
-                        client.get(self.backend + "/api/fleet")
+                        client.get(self.backend + FLEET_IDENTITY)
                         .raise_for_status()
                         .json()
                     )

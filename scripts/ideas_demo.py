@@ -29,7 +29,7 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
 import ideas_console  # noqa: E402
-from ideas_runtime import FRESH  # noqa: E402
+from ideas_runtime import FLEET_IDENTITY, FRESH  # noqa: E402
 
 READ = re.compile(
     r"/api/(?:map/(?:status|optimized(?:/[\w:.-]+)?|gaussians)"
@@ -272,7 +272,7 @@ def create_app(console, backend, dist, client, media):
             verified = None
             try:
                 frame = (
-                    (await client.get(backend + "/api/fleet", timeout=3))
+                    (await client.get(backend + FLEET_IDENTITY, timeout=3))
                     .raise_for_status()
                     .json()
                 )
@@ -310,7 +310,7 @@ def create_app(console, backend, dist, client, media):
                 started = time.monotonic()
                 try:
                     frame = (
-                        (await client.get(backend + "/api/fleet", timeout=3))
+                        (await client.get(backend + FLEET_IDENTITY, timeout=3))
                         .raise_for_status()
                         .json()
                     )
@@ -595,7 +595,7 @@ def main():
     with httpx.Client(trust_env=False, timeout=5) as probe:
         try:
             names, _ = validate_fleet(
-                probe.get(backend + "/api/fleet").raise_for_status().json()
+                probe.get(backend + FLEET_IDENTITY).raise_for_status().json()
             )
         except (
             httpx.HTTPError,

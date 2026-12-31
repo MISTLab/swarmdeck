@@ -54,6 +54,7 @@ def gate(tmp_path, monkeypatch):
     def upstream(request):
         simulator.requests.append(request)
         if request.url.path == "/api/fleet":
+            assert request.url.params.get("identity_only") == "true"
             if simulator.fleet is None:
                 raise httpx.ConnectError("offline")
             return httpx.Response(200, json=simulator.fleet)

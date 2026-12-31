@@ -41,10 +41,10 @@ async def put_settings(request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/fleet")
-async def get_fleet() -> dict[str, Any]:
+async def get_fleet(identity_only: bool = False) -> dict[str, Any]:
     from .control_routes import get_fleet as handler
 
-    return await handler()
+    return await handler(identity_only=identity_only)
 
 
 @router.delete("/api/fleet/{robot_id}")
